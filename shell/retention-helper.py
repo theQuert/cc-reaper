@@ -307,14 +307,15 @@ def cmd_projects(a):
 # and a letter, so `0930.log` and `001.png` name nothing. Any other entry that begins with a bare
 # number (`7881.md`, `404.html`, `404/`, `6126-other.md`) can only keep a directory (it may name an
 # open issue); it never makes one removable. A number that begins a date, a year followed by a
-# separator and a month (`2026-11`, `2026_11`, `2026.11`, also after i/issue-/#), is not one, and a
-# bare year (1900 to 2099: `2026-Q4-review/`, `2026.md`) names nothing in either form.
+# separator and a month (`2026-11`, `2026_11`, `2026.11`, also after i/issue-/#), is not one. A bare
+# year (1900 to 2099: `2026-Q4-review/`) is never the evidence that removes; like any bare number it
+# still keeps the directory while an issue of that number is open.
 _NOT_DATE = r"(?!(?:19|20)\d{2}[-_.](?:0[1-9]|1[0-2])(?!\d))"
 _NUM = _NOT_DATE + r"(\d{3,6})(?![0-9A-Za-z])"
 _NOT_YEAR = r"(?!(?:19|20)\d{2}(?!\d))"
 ENTRY_ISSUE = re.compile(r"^(?:i|issue-?|#)" + _NUM)
 BARE_ISSUE = re.compile(r"^" + _NOT_YEAR + r"([1-9]\d{2,5})-[A-Za-z]")
-WEAK_ISSUE = re.compile(r"^" + _NOT_YEAR + r"([1-9]\d{2,5})(?![0-9A-Za-z])")
+WEAK_ISSUE = re.compile(r"^" + _NOT_DATE + r"([1-9]\d{2,5})(?![0-9A-Za-z])")
 NAME_ISSUE = re.compile(r"(?:^|[-_.])(?:i|issue-?|#)" + _NUM)
 MANIFEST_ISSUE = re.compile(r'stima-api#(\d{3,6})|"issue(?:_number)?"\s*:\s*(\d{3,6})')
 SQLITE_NAME = re.compile(r"\.sqlite3?(?:-wal|-shm|-journal)?$", re.I)
@@ -424,9 +425,10 @@ def codex_worktree_verdict(top):
         g = os.path.join(d, ".git")
         if os.path.islink(g):
             return False, ".git in %s is a symlink" % d
-        linked = os.path.join(g, "worktrees")
-        if os.path.isdir(g) and os.path.isdir(linked) and os.listdir(linked):
-            return False, "%s has linked worktrees, which are not judged here" % d
+        for sub in ("worktrees", "modules"):
+            inner = os.path.join(g, sub)
+            if os.path.isdir(g) and os.path.isdir(inner) and os.listdir(inner):
+                return False, "%s has linked worktrees or submodules (.git/%s), which are not judged here" % (d, sub)
         rc, out = git_ro(d, "status", "--porcelain", "-unormal")
         if rc != 0:
             return False, "git status failed in %s" % d

@@ -899,18 +899,21 @@ t_retention_off() {
 # descriptor, so a component that became a symlink cannot move the rmdir outside the root.
 t_prune_parents() {
   local sd="$1" r=0 root
-  begin; root="$T/root"; mkdir -p "$root/real/a/b" "$T/outside/b" "$root/full/a"; echo x > "$root/full/keep"
+  begin; root="$T/root"; mkdir -p "$root/real/a/b" "$T/outside/b" "$T/outside/c" "$root/full/a" "$T/only/a/b"; echo x > "$root/full/keep"
   ln -s "$T/outside" "$root/link"
-  python3 -I - "$sd/retention-helper.py" "$root" > "$T/out" 2>&1 <<'PY' || { echo "  the helper raised: $(tail -1 "$T/out")"; r=1; }
+  python3 -I - "$sd/retention-helper.py" "$root" "$T/only" > "$T/out" 2>&1 <<'PY' || { echo "  the helper raised: $(tail -1 "$T/out")"; r=1; }
 import importlib.util, sys
 spec = importlib.util.spec_from_file_location("rh", sys.argv[1])
 rh = importlib.util.module_from_spec(spec); spec.loader.exec_module(rh)
 root = sys.argv[2]
-for leaf in ("link/b/f.log", "real/a/b/f.log", "full/a/f.log", "real/../../outside/b/f.log"):
+for leaf in ("real/../../outside/c/f.log", "link/b/f.log", "real/a/b/f.log", "full/a/f.log"):
     rh.prune_empty_parents(root, root + "/" + leaf)
 rh.prune_empty_parents(root, root + "/f.log")
+rh.prune_empty_parents(sys.argv[3], sys.argv[3] + "/a/b/f.log")
 PY
   [ -d "$T/outside/b" ] || { echo "  an empty directory outside the root was removed through a symlinked component"; r=1; }
+  [ -d "$T/outside/c" ] || { echo "  an empty directory outside the root was removed through a .. component"; r=1; }
+  [ ! -d "$T/only/a" ] && [ -d "$T/only" ] || { echo "  a root left empty by the walk was not kept, or its chain was not removed"; r=1; }
   [ -L "$root/link" ] || { echo "  the symlink was removed"; r=1; }
   [ ! -d "$root/real" ] || { echo "  control: a chain of empty directories inside the root was not removed"; r=1; }
   [ ! -d "$root/full/a" ] && [ -f "$root/full/keep" ] || { echo "  the walk did not stop at the first directory that still holds an entry"; r=1; }
@@ -939,13 +942,22 @@ t_evidence_year_names() {
 t_evidence_weak_keeps() {
   local sd="$1" r=0 E
   begin; E="$T/helm"
-  mkdir -p "$E/2026-10-31-w1/6125-pg" "$E/2026-10-31-w2/6125-pg" "$E/2026-10-31-w2/7881" "$E/2026-10-31-w3/6125-pg" "$E/2026-10-31-w4"
+  mkdir -p "$E/2026-10-31-w1/6125-pg" "$E/2026-10-31-w2/6125-pg" "$E/2026-10-31-w2/7881" "$E/2026-10-31-w3/6125-pg" "$E/2026-10-31-w4" \
+    "$E/2026-10-31-w5/6125-pg" "$E/2026-10-31-w5/2051-followup" "$E/2026-10-31-w6/6125-pg" "$E/2026-10-31-w7/6125-pg" "$E/2026-10-31-w8/6125-pg"
+  echo x > "$E/2026-10-31-w5/6125-pg/f"; echo x > "$E/2026-10-31-w5/2051-followup/f"
+  echo x > "$E/2026-10-31-w6/6125-pg/f"; echo x > "$E/2026-10-31-w6/2051-notes.md"
+  echo x > "$E/2026-10-31-w7/6125-pg/f"; ln -s "$T/outside" "$E/2026-10-31-w7/2051-link"
+  echo x > "$E/2026-10-31-w8/6125-pg/f"; echo x > "$E/2026-10-31-w8/2051-11-10T0930.log"
   echo x > "$E/2026-10-31-w1/6125-pg/f"; echo x > "$E/2026-10-31-w1/7881.md"
   echo x > "$E/2026-10-31-w2/6125-pg/f"; echo x > "$E/2026-10-31-w2/7881/f"
   echo x > "$E/2026-10-31-w3/6125-pg/f"; echo x > "$E/2026-10-31-w3/6125.md"; echo x > "$E/2026-10-31-w3/2026.md"
   echo x > "$E/2026-10-31-w4/6125-notes.md"; echo x > "$E/2026-10-31-w4/6125.md"
-  printf '6125\n' > "$T/gh.closed"            # #6125 closed, #7881 open
+  printf '6125\n2026\n' > "$T/gh.closed"      # #6125 and #2026 closed, #7881 and #2051 open
   run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HELMWAY_DIR="$E"
+  [ -d "$E/2026-10-31-w5" ] || { echo "  a 2051-followup/ directory did not keep the directory while #2051 is open"; r=1; }
+  [ -d "$E/2026-10-31-w6" ] || { echo "  2051-notes.md did not keep the directory while #2051 is open"; r=1; }
+  [ -d "$E/2026-10-31-w7" ] || { echo "  a 2051-link symlink did not keep the directory while #2051 is open"; r=1; }
+  [ ! -d "$E/2026-10-31-w8" ] || { echo "  control: a date-named log (2051-11-10T0930.log) kept the directory"; r=1; }
   [ -d "$E/2026-10-31-w1" ] || { echo "  7881.md beside a closed 6125-pg/ did not keep the directory while #7881 is open"; r=1; }
   [ -d "$E/2026-10-31-w2" ] || { echo "  a 7881/ directory beside a closed 6125-pg/ did not keep the directory"; r=1; }
   grep -q 'KEEP .*2026-10-31-w1 0 issue not closed (#7881)' "$T/spot.log" || { echo "  no KEEP line naming the open issue"; r=1; }
@@ -961,11 +973,13 @@ t_codex_linked_worktrees() {
   begin; codex_fixture; : > "$T/lsof.extra"; printf '100\n' > "$T/gh.closed"
   cwt_full linked "ref: refs/heads/main"; w="$C/worktrees/linked/repo/.git/worktrees/other"
   mkdir -p "$w"; printf '%s\n' "$T/elsewhere/.git" > "$w/gitdir"; printf '%s\n' "$C1" > "$w/HEAD"; printf '../..\n' > "$w/commondir"
-  cwt_full nolinks "ref: refs/heads/main"; mkdir -p "$C/worktrees/nolinks/repo/.git/worktrees"
+  cwt_full nolinks "ref: refs/heads/main"; mkdir -p "$C/worktrees/nolinks/repo/.git/worktrees" "$C/worktrees/nolinks/repo/.git/modules"
+  cwt_full withmods "ref: refs/heads/main"; mkdir -p "$C/worktrees/withmods/repo/.git/modules/m"
   codexrun "$sd" apply
   [ -d "$C/worktrees/linked" ] || { echo "  a full clone with a linked worktree elsewhere was removed"; r=1; }
   grep -q 'KEEP .*worktrees/linked 0 .*has linked worktrees' "$T/spot.log" || { echo "  no KEEP line naming the linked worktrees"; r=1; }
-  [ ! -d "$C/worktrees/nolinks" ] || { echo "  control: a clean full clone with an empty worktrees directory survived"; r=1; }
+  [ -d "$C/worktrees/withmods" ] || { echo "  a full clone with a submodule repository under .git/modules was removed"; r=1; }
+  [ ! -d "$C/worktrees/nolinks" ] || { echo "  control: a clean full clone with empty worktrees and modules directories survived"; r=1; }
   return $r
 }
 
@@ -1059,9 +1073,12 @@ mutant "evidence: the year guard also takes five-digit numbers (#7911 N-4)" $H '
 mutant "evidence: a bare number with no slug keeps nothing (#7911 N-5)" $H '                    if m:
                         weak.add(int(m.group(1)))' '                    if False:
                         weak.add(int(m.group(1)))' t_evidence_weak_keeps t_evidence_bare_names
-mutant "evidence: the keep-only form is as narrow as the removing form (#7911 N-5)" $H 'WEAK_ISSUE = re.compile(r"^" + _NOT_YEAR + r"([1-9]\d{2,5})(?![0-9A-Za-z])")' 'WEAK_ISSUE = re.compile(r"^" + _NOT_YEAR + r"([1-9]\d{2,5})-[A-Za-z]")' t_evidence_weak_keeps
-mutant "codex: a full clone with linked worktrees goes (#7911 P-2)" $H '        if os.path.isdir(g) and os.path.isdir(linked) and os.listdir(linked):' '        if False:' t_codex_linked_worktrees
-mutant "codex: an empty worktrees directory keeps a full clone (#7911 P-2)" $H '        if os.path.isdir(g) and os.path.isdir(linked) and os.listdir(linked):' '        if os.path.isdir(g) and os.path.isdir(linked):' t_codex_linked_worktrees
+mutant "evidence: the keep-only form is as narrow as the removing form (#7911 N-5)" $H 'WEAK_ISSUE = re.compile(r"^" + _NOT_DATE + r"([1-9]\d{2,5})(?![0-9A-Za-z])")' 'WEAK_ISSUE = re.compile(r"^" + _NOT_DATE + r"([1-9]\d{2,5})-[A-Za-z]")' t_evidence_weak_keeps
+mutant "evidence: a year-numbered entry keeps nothing (#7911 review F1)" $H 'WEAK_ISSUE = re.compile(r"^" + _NOT_DATE + r"([1-9]\d{2,5})(?![0-9A-Za-z])")' 'WEAK_ISSUE = re.compile(r"^" + _NOT_YEAR + r"([1-9]\d{2,5})(?![0-9A-Za-z])")' t_evidence_weak_keeps
+mutant "evidence: a date-named file keeps a directory (#7911 review F1)" $H 'WEAK_ISSUE = re.compile(r"^" + _NOT_DATE + r"([1-9]\d{2,5})(?![0-9A-Za-z])")' 'WEAK_ISSUE = re.compile(r"^([1-9]\d{2,5})(?![0-9A-Za-z])")' t_evidence_weak_keeps t_evidence_bare_names
+mutant "codex: a full clone with linked worktrees or submodules goes (#7911 P-2)" $H '            if os.path.isdir(g) and os.path.isdir(inner) and os.listdir(inner):' '            if False:' t_codex_linked_worktrees
+mutant "codex: an empty worktrees directory keeps a full clone (#7911 P-2)" $H '            if os.path.isdir(g) and os.path.isdir(inner) and os.listdir(inner):' '            if os.path.isdir(g) and os.path.isdir(inner):' t_codex_linked_worktrees
+mutant "codex: submodule repositories are not looked at (#7911 review)" $H '        for sub in ("worktrees", "modules"):' '        for sub in ("worktrees",):' t_codex_linked_worktrees
 mutant "prune: parents are opened by path (#7911 P-1)" $H '            fd, leaf = _open_parent(root, d)
         except OSError:
             return
@@ -1128,7 +1145,7 @@ mutant "root trust: owner and mode unchecked (helper)" $H 'return st.st_uid == w
 mutant "removal: root descriptor not re-checked" $H '        if not trusted_stat(os.fstat(fd)):' '        if False:' t_safe_rmtree
 mutant "removal: components followed through symlinks" $H 'flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW' 'flags = os.O_RDONLY | os.O_DIRECTORY' t_safe_rmtree t_swap_after_listing t_remove_guards
 mutant "removal: unsafe rmtree allowed" $H 'if not getattr(shutil.rmtree, "avoids_symlink_attacks", False):' 'if False:' t_safe_rmtree
-mutant "removal: .. components allowed" $H 'if any(p in ("", ".", "..") for p in parts):' 'if False:' t_safe_rmtree
+mutant "removal: .. components allowed" $H 'if any(p in ("", ".", "..") for p in parts):' 'if False:' t_safe_rmtree t_prune_parents
 mutant "removal: the tree is removed by shutil.rmtree(dir_fd=), absent before Python 3.11" $H '        _rmtree_at(leaf, fd)' '        shutil.rmtree(leaf, dir_fd=fd)' t_safe_rmtree
 mutant "removal: a symlink to a directory inside the tree is entered" $H '            if e.is_dir(follow_symlinks=False):' '            if e.is_dir():' t_safe_rmtree
 mutant "not wired into --check" $J '  _cc_dj_retention
