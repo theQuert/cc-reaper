@@ -171,9 +171,30 @@ def safe_unlink(root, path):
         os.close(fd)
 
 
+def prune_empty_parents(root, path):
+    """rmdir every directory between `path` and the root that is now empty, nearest first, each by
+    name inside its parent's descriptor (the walk of _open_parent): a component swapped for a
+    symlink fails the open, and rmdir never follows a symlink leaf. Stops at the first that stays."""
+    root = root.rstrip("/")
+    d = os.path.dirname(path)
+    while d.startswith(root + "/"):
+        try:
+            fd, leaf = _open_parent(root, d)
+        except OSError:
+            return
+        try:
+            os.rmdir(leaf, dir_fd=fd)
+        except OSError:
+            return
+        finally:
+            os.close(fd)
+        d = os.path.dirname(d)
+
+
 def cmd_remove(a):
-    """Remove each directory tree (--kind d) or regular file (--kind f) in the NUL-separated list under
-    the verified root, by explicit path, within the time budget. One line per path: REMOVED or REFUSED with the reason."""
+    """Remove each directory tree (--kind d) or regular file (--kind f, with the directories the
+    removal emptied) in the NUL-separated list under the verified root, by explicit path, within the
+    time budget. One line per path: REMOVED or REFUSED with the reason."""
     root = real_root(a.root)
     if root is None:
         print("ERR\troot %s is missing, a symlink, or not owned by us / writable by others" % a.root)
@@ -188,6 +209,8 @@ def cmd_remove(a):
         try:
             (safe_unlink if a.kind == "f" else safe_rmtree)(root, p)
             print("REMOVED\t%s" % p)
+            if a.kind == "f":
+                prune_empty_parents(root, p)
         except OSError as e:
             print("REFUSED\t%s\t%s" % (p, e))
     return 0
@@ -281,14 +304,18 @@ def cmd_projects(a):
 
 # An issue is named `i<N>`, `issue-<N>` or `#<N>`; inside an evidence directory also by a bare
 # `<N>-<letter>...` entry (the real layout is `<date>-<kind>/<N>-<slug>/`): no leading zero, a hyphen
-# and a letter, so `0930.log`, `001.png`, `404.html` and `2026.md` name nothing. A bare number in a FILE
-# name can only keep a directory (it may name an open issue); it never makes one removable. A number
-# that begins a date, a year followed by a separator and a month (`2026-11`, `2026_11`, `2026.11`,
-# also after i/issue-/#), is not one.
+# and a letter, so `0930.log` and `001.png` name nothing. Any other entry that begins with a bare
+# number (`7881.md`, `404.html`, `404/`, `6126-other.md`) can only keep a directory (it may name an
+# open issue); it never makes one removable. A number that begins a date, a year followed by a
+# separator and a month (`2026-11`, `2026_11`, `2026.11`, also after i/issue-/#), is not one. A bare
+# year (1900 to 2099: `2026-Q4-review/`) is never the evidence that removes; like any bare number it
+# still keeps the directory while an issue of that number is open.
 _NOT_DATE = r"(?!(?:19|20)\d{2}[-_.](?:0[1-9]|1[0-2])(?!\d))"
 _NUM = _NOT_DATE + r"(\d{3,6})(?![0-9A-Za-z])"
+_NOT_YEAR = r"(?!(?:19|20)\d{2}(?!\d))"
 ENTRY_ISSUE = re.compile(r"^(?:i|issue-?|#)" + _NUM)
-BARE_ISSUE = re.compile(r"^([1-9]\d{2,5})-[A-Za-z]")
+BARE_ISSUE = re.compile(r"^" + _NOT_YEAR + r"([1-9]\d{2,5})-[A-Za-z]")
+WEAK_ISSUE = re.compile(r"^" + _NOT_DATE + r"([1-9]\d{2,5})(?![0-9A-Za-z])")
 NAME_ISSUE = re.compile(r"(?:^|[-_.])(?:i|issue-?|#)" + _NUM)
 MANIFEST_ISSUE = re.compile(r'stima-api#(\d{3,6})|"issue(?:_number)?"\s*:\s*(\d{3,6})')
 SQLITE_NAME = re.compile(r"\.sqlite3?(?:-wal|-shm|-journal)?$", re.I)
@@ -299,8 +326,8 @@ def issues_of(kind, path):
     """(found, weak): the issue numbers a directory names. `found` is evidence that may remove it:
     handoffs by `i<N>` in the name; helmway-evidence by `i<N>`/`issue-<N>`/`#<N>` in the name, by a
     top-level entry named that way or a bare `<N>-<letter>` DIRECTORY, or by a top-level manifest file
-    naming `stima-api#N`. `weak` are bare numbers in file names: they can keep the directory (an open
-    issue) but never supply the evidence that removes it."""
+    naming `stima-api#N`. `weak` are the other entries that begin with a bare number: they can keep
+    the directory (an open issue) but never supply the evidence that removes it."""
     base = os.path.basename(path)
     found = set()
     weak = set()
@@ -314,10 +341,14 @@ def issues_of(kind, path):
             if m:
                 found.add(int(m.group(1)))
             else:
+                full = os.path.join(path, entry)
                 m = BARE_ISSUE.match(entry)
-                if m:
-                    full = os.path.join(path, entry)
-                    (found if os.path.isdir(full) and not os.path.islink(full) else weak).add(int(m.group(1)))
+                if m and os.path.isdir(full) and not os.path.islink(full):
+                    found.add(int(m.group(1)))
+                else:
+                    m = WEAK_ISSUE.match(entry)
+                    if m:
+                        weak.add(int(m.group(1)))
             if entry.lower().startswith("manifest") and os.path.isfile(os.path.join(path, entry)) \
                     and not os.path.islink(os.path.join(path, entry)):
                 with open(os.path.join(path, entry), "rb") as f:
@@ -394,6 +425,10 @@ def codex_worktree_verdict(top):
         g = os.path.join(d, ".git")
         if os.path.islink(g):
             return False, ".git in %s is a symlink" % d
+        for sub in ("worktrees", "modules"):
+            inner = os.path.join(g, sub)
+            if os.path.isdir(g) and os.path.isdir(inner) and os.listdir(inner):
+                return False, "%s has linked worktrees or submodules (.git/%s), which are not judged here" % (d, sub)
         rc, out = git_ro(d, "status", "--porcelain", "-unormal")
         if rc != 0:
             return False, "git status failed in %s" % d

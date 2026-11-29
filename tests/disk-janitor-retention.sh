@@ -108,20 +108,27 @@ UUID_H=88888888-8888-4888-8888-888888888888
 # returns 0 when every property holds.
 
 t_gcloud() {
-  local sd="$1" L r=0
+  local sd="$1" L NL r=0
   begin; L="$T/gcloud/logs"
   mkdir -p "$L/2026.10.01" "$L/2026.11.11" "$L/2026.11.01"
   echo old > "$L/2026.10.01/a.log"; echo new > "$L/2026.11.11/b.log"; echo ten > "$L/2026.11.01/c.log"; echo keepme > "$T/outside/keep.txt"
+  NL="$L/"$'two\nlines'; mkdir -p "$L/deep/x/y" "$NL" "$L/part/gone"
+  echo old > "$L/deep/x/y/d.log"; echo old > "$NL/e.log"; echo old > "$L/part/gone/f.log"; echo new > "$L/part/stay.log"
+  age "$L/deep" 20; age "$NL" 20; age "$L/part/gone" 20
   ln -s "$T/outside" "$L/linkdir"; ln -s "$T/outside/keep.txt" "$L/linkfile"
   age "$L/2026.10.01" 20; age "$L/2026.11.01" 10; age "$T/outside" 40
   # Shadow lists exactly the one real old file: a symlinked directory or file is not a candidate.
   run "$sd" CC_DJ_RET_GCLOUD_MODE=shadow CC_DJ_RET_GCLOUD_DIR="$L"
-  has 'rule=gcloud-logs mode=shadow candidates=1 bytes=4 ' || { echo "  shadow count/bytes wrong"; r=1; }
+  has 'rule=gcloud-logs mode=shadow candidates=4 bytes=16 ' || { echo "  shadow count/bytes wrong"; r=1; }
   [ -f "$L/2026.10.01/a.log" ] || { echo "  shadow removed a file"; r=1; }
   run "$sd" CC_DJ_RET_GCLOUD_MODE=apply CC_DJ_RET_GCLOUD_DIR="$L"
-  has 'rule=gcloud-logs mode=apply candidates=1 bytes=4 .* removed=1' || { echo "  apply line wrong"; r=1; }
+  has 'rule=gcloud-logs mode=apply candidates=4 bytes=16 .* removed=4' || { echo "  apply line wrong"; r=1; }
   [ ! -e "$L/2026.10.01/a.log" ] || { echo "  old file survived"; r=1; }
   [ ! -d "$L/2026.10.01" ] || { echo "  emptied dir survived"; r=1; }
+  [ ! -d "$L/deep" ] || { echo "  a chain of emptied directories survived"; r=1; }
+  [ ! -d "$NL" ] || { echo "  an emptied directory with a newline in its name survived"; r=1; }
+  [ ! -d "$L/part/gone" ] && [ -f "$L/part/stay.log" ] || { echo "  a directory that still holds a file was not left with it"; r=1; }
+  [ -d "$L" ] || { echo "  the root itself was removed"; r=1; }
   [ -f "$L/2026.11.11/b.log" ] && [ -f "$L/2026.11.01/c.log" ] || { echo "  a file younger than the window was removed"; r=1; }
   [ -f "$T/outside/keep.txt" ] || { echo "  file outside the root removed through a symlink"; r=1; }
   [ -L "$L/linkdir" ] && [ -L "$L/linkfile" ] || { echo "  symlink removed"; r=1; }
@@ -888,7 +895,95 @@ t_retention_off() {
   return $r
 }
 
-CASES="t_gcloud t_gcloud_root_symlink t_gcloud_default_apply t_release t_scratch t_scratch_unknown_keeps
+# stima-api#7911 P-1: the directories a file removal emptied go by name inside their parent's
+# descriptor, so a component that became a symlink cannot move the rmdir outside the root.
+t_prune_parents() {
+  local sd="$1" r=0 root
+  begin; root="$T/root"; mkdir -p "$root/real/a/b" "$T/outside/b" "$T/outside/c" "$root/full/a" "$T/only/a/b"; echo x > "$root/full/keep"
+  ln -s "$T/outside" "$root/link"
+  python3 -I - "$sd/retention-helper.py" "$root" "$T/only" > "$T/out" 2>&1 <<'PY' || { echo "  the helper raised: $(tail -1 "$T/out")"; r=1; }
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("rh", sys.argv[1])
+rh = importlib.util.module_from_spec(spec); spec.loader.exec_module(rh)
+root = sys.argv[2]
+for leaf in ("real/../../outside/c/f.log", "link/b/f.log", "real/a/b/f.log", "full/a/f.log"):
+    rh.prune_empty_parents(root, root + "/" + leaf)
+rh.prune_empty_parents(root, root + "/f.log")
+rh.prune_empty_parents(sys.argv[3], sys.argv[3] + "/a/b/f.log")
+PY
+  [ -d "$T/outside/b" ] || { echo "  an empty directory outside the root was removed through a symlinked component"; r=1; }
+  [ -d "$T/outside/c" ] || { echo "  an empty directory outside the root was removed through a .. component"; r=1; }
+  [ ! -d "$T/only/a" ] && [ -d "$T/only" ] || { echo "  a root left empty by the walk was not kept, or its chain was not removed"; r=1; }
+  [ -L "$root/link" ] || { echo "  the symlink was removed"; r=1; }
+  [ ! -d "$root/real" ] || { echo "  control: a chain of empty directories inside the root was not removed"; r=1; }
+  [ ! -d "$root/full/a" ] && [ -f "$root/full/keep" ] || { echo "  the walk did not stop at the first directory that still holds an entry"; r=1; }
+  [ -d "$root" ] || { echo "  the root was removed"; r=1; }
+  return $r
+}
+
+# stima-api#7911 N-4: a bare year is no issue number, as a directory (`2026-Q4-review/`) or a file.
+t_evidence_year_names() {
+  local sd="$1" r=0 E
+  begin; E="$T/helm"
+  mkdir -p "$E/2026-11-01-yr/2026-Q4-review" "$E/2026-11-01-yr2/1999-archive" "$E/2026-11-01-ok/2100-x" "$E/2026-11-01-ok2/20261-x"
+  echo x > "$E/2026-11-01-yr/2026-Q4-review/f"; echo x > "$E/2026-11-01-yr2/1999-archive/f"
+  echo x > "$E/2026-11-01-ok/2100-x/f"; echo x > "$E/2026-11-01-ok2/20261-x/f"
+  printf '2026\n1999\n2100\n20261\n' > "$T/gh.closed"
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HELMWAY_DIR="$E"
+  [ -d "$E/2026-11-01-yr" ] || { echo "  2026-Q4-review/ was read as issue #2026 and removed"; r=1; }
+  [ -d "$E/2026-11-01-yr2" ] || { echo "  1999-archive/ was read as issue #1999 and removed"; r=1; }
+  [ ! -d "$E/2026-11-01-ok" ] || { echo "  control: 2100-x/ of a closed issue did not remove"; r=1; }
+  [ ! -d "$E/2026-11-01-ok2" ] || { echo "  control: 20261-x/ (five digits) of a closed issue did not remove"; r=1; }
+  return $r
+}
+
+# stima-api#7911 N-5: any entry that begins with a bare number keeps the directory while that issue
+# is open, and never supplies the evidence that removes it.
+t_evidence_weak_keeps() {
+  local sd="$1" r=0 E
+  begin; E="$T/helm"
+  mkdir -p "$E/2026-10-31-w1/6125-pg" "$E/2026-10-31-w2/6125-pg" "$E/2026-10-31-w2/7881" "$E/2026-10-31-w3/6125-pg" "$E/2026-10-31-w4" \
+    "$E/2026-10-31-w5/6125-pg" "$E/2026-10-31-w5/2051-followup" "$E/2026-10-31-w6/6125-pg" "$E/2026-10-31-w7/6125-pg" "$E/2026-10-31-w8/6125-pg"
+  echo x > "$E/2026-10-31-w5/6125-pg/f"; echo x > "$E/2026-10-31-w5/2051-followup/f"
+  echo x > "$E/2026-10-31-w6/6125-pg/f"; echo x > "$E/2026-10-31-w6/2051-notes.md"
+  echo x > "$E/2026-10-31-w7/6125-pg/f"; ln -s "$T/outside" "$E/2026-10-31-w7/2051-link"
+  echo x > "$E/2026-10-31-w8/6125-pg/f"; echo x > "$E/2026-10-31-w8/2051-11-10T0930.log"
+  echo x > "$E/2026-10-31-w1/6125-pg/f"; echo x > "$E/2026-10-31-w1/7881.md"
+  echo x > "$E/2026-10-31-w2/6125-pg/f"; echo x > "$E/2026-10-31-w2/7881/f"
+  echo x > "$E/2026-10-31-w3/6125-pg/f"; echo x > "$E/2026-10-31-w3/6125.md"; echo x > "$E/2026-10-31-w3/2026.md"
+  echo x > "$E/2026-10-31-w4/6125-notes.md"; echo x > "$E/2026-10-31-w4/6125.md"
+  printf '6125\n2026\n' > "$T/gh.closed"      # #6125 and #2026 closed, #7881 and #2051 open
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HELMWAY_DIR="$E"
+  [ -d "$E/2026-10-31-w5" ] || { echo "  a 2051-followup/ directory did not keep the directory while #2051 is open"; r=1; }
+  [ -d "$E/2026-10-31-w6" ] || { echo "  2051-notes.md did not keep the directory while #2051 is open"; r=1; }
+  [ -d "$E/2026-10-31-w7" ] || { echo "  a 2051-link symlink did not keep the directory while #2051 is open"; r=1; }
+  [ ! -d "$E/2026-10-31-w8" ] || { echo "  control: a date-named log (2051-11-10T0930.log) kept the directory"; r=1; }
+  [ -d "$E/2026-10-31-w1" ] || { echo "  7881.md beside a closed 6125-pg/ did not keep the directory while #7881 is open"; r=1; }
+  [ -d "$E/2026-10-31-w2" ] || { echo "  a 7881/ directory beside a closed 6125-pg/ did not keep the directory"; r=1; }
+  grep -q 'KEEP .*2026-10-31-w1 0 issue not closed (#7881)' "$T/spot.log" || { echo "  no KEEP line naming the open issue"; r=1; }
+  [ ! -d "$E/2026-10-31-w3" ] || { echo "  control: every named issue closed (and a year-named file) did not remove"; r=1; }
+  [ -d "$E/2026-10-31-w4" ] || { echo "  file names alone (6125-notes.md, 6125.md) made a directory removable"; r=1; }
+  return $r
+}
+
+# stima-api#7911 P-2: a full clone that has linked worktrees elsewhere is kept: their uncommitted
+# changes and ignored files are not looked at here.
+t_codex_linked_worktrees() {
+  local sd="$1" r=0 C M C1 C2 w
+  begin; codex_fixture; : > "$T/lsof.extra"; printf '100\n' > "$T/gh.closed"
+  cwt_full linked "ref: refs/heads/main"; w="$C/worktrees/linked/repo/.git/worktrees/other"
+  mkdir -p "$w"; printf '%s\n' "$T/elsewhere/.git" > "$w/gitdir"; printf '%s\n' "$C1" > "$w/HEAD"; printf '../..\n' > "$w/commondir"
+  cwt_full nolinks "ref: refs/heads/main"; mkdir -p "$C/worktrees/nolinks/repo/.git/worktrees" "$C/worktrees/nolinks/repo/.git/modules"
+  cwt_full withmods "ref: refs/heads/main"; mkdir -p "$C/worktrees/withmods/repo/.git/modules/m"
+  codexrun "$sd" apply
+  [ -d "$C/worktrees/linked" ] || { echo "  a full clone with a linked worktree elsewhere was removed"; r=1; }
+  grep -q 'KEEP .*worktrees/linked 0 .*has linked worktrees' "$T/spot.log" || { echo "  no KEEP line naming the linked worktrees"; r=1; }
+  [ -d "$C/worktrees/withmods" ] || { echo "  a full clone with a submodule repository under .git/modules was removed"; r=1; }
+  [ ! -d "$C/worktrees/nolinks" ] || { echo "  control: a clean full clone with empty worktrees and modules directories survived"; r=1; }
+  return $r
+}
+
+CASES="t_prune_parents t_evidence_year_names t_evidence_weak_keeps t_codex_linked_worktrees t_gcloud t_gcloud_root_symlink t_gcloud_default_apply t_release t_scratch t_scratch_unknown_keeps
 t_scratch_lsof_unknown_keeps t_scratch_default_shadow t_projects t_projects_default_shadow t_gocache
 t_evidence t_evidence_gh_failure t_dev t_dev_sigkill t_dev_young_keeps t_dev_active_worktree_keeps
 t_dev_merged_worktree_stops t_dev_primary_keeps t_dev_live_session_keeps t_dev_claude_ancestor_keeps
@@ -969,10 +1064,40 @@ mutant "evidence: default mode is apply" $J 'CC_DJ_RET_EVIDENCE_MODE:-shadow' 'C
 mutant "evidence: the old entry regex reads a date as an issue" $H 'ENTRY_ISSUE = re.compile(r"^(?:i|issue-?|#)" + _NUM)' 'ENTRY_ISSUE = re.compile(r"^(?:i)?(\d{3,6})(?:[-_.]|$)")' t_evidence_date_names
 mutant "evidence: a date counts as a number" $H '_NOT_DATE = r"(?!(?:19|20)\d{2}[-_.](?:0[1-9]|1[0-2])(?!\d))"' '_NOT_DATE = r""' t_evidence_date_names
 mutant "evidence: #<N> and issue-<N> are not names" $H 'ENTRY_ISSUE = re.compile(r"^(?:i|issue-?|#)" + _NUM)' 'ENTRY_ISSUE = re.compile(r"^(?:i)" + _NUM)' t_evidence_date_names
-mutant "evidence: a bare <N>-slug is not a name" $H 'BARE_ISSUE = re.compile(r"^([1-9]\d{2,5})-[A-Za-z]")' 'BARE_ISSUE = re.compile(r"^(?!)(\d)")' t_evidence_bare_names t_evidence
-mutant "evidence: a bare number may start with a zero" $H 'BARE_ISSUE = re.compile(r"^([1-9]\d{2,5})-[A-Za-z]")' 'BARE_ISSUE = re.compile(r"^(\d{3,6})-[A-Za-z]")' t_evidence_bare_numbers_keep
-mutant "evidence: a bare number needs no letter after it" $H 'BARE_ISSUE = re.compile(r"^([1-9]\d{2,5})-[A-Za-z]")' 'BARE_ISSUE = re.compile(r"^([1-9]\d{2,5})(?!\d)")' t_evidence_bare_numbers_keep
-mutant "evidence: a bare number in a file name can remove" $H '(found if os.path.isdir(full) and not os.path.islink(full) else weak).add(int(m.group(1)))' 'found.add(int(m.group(1)))' t_evidence_bare_numbers_keep
+mutant "evidence: a bare <N>-slug is not a name" $H 'BARE_ISSUE = re.compile(r"^" + _NOT_YEAR + r"([1-9]\d{2,5})-[A-Za-z]")' 'BARE_ISSUE = re.compile(r"^(?!)(\d)")' t_evidence_bare_names t_evidence
+mutant "evidence: a bare number may start with a zero" $H 'BARE_ISSUE = re.compile(r"^" + _NOT_YEAR + r"([1-9]\d{2,5})-[A-Za-z]")' 'BARE_ISSUE = re.compile(r"^(\d{3,6})-[A-Za-z]")' t_evidence_bare_numbers_keep
+mutant "evidence: a bare number needs no letter after it" $H 'BARE_ISSUE = re.compile(r"^" + _NOT_YEAR + r"([1-9]\d{2,5})-[A-Za-z]")' 'BARE_ISSUE = re.compile(r"^([1-9]\d{2,5})(?!\d)")' t_evidence_bare_numbers_keep
+mutant "evidence: a bare number in a file name can remove" $H '                if m and os.path.isdir(full) and not os.path.islink(full):' '                if m:' t_evidence_weak_keeps
+mutant "evidence: a bare year directory is an issue (#7911 N-4)" $H 'BARE_ISSUE = re.compile(r"^" + _NOT_YEAR + r"([1-9]\d{2,5})-[A-Za-z]")' 'BARE_ISSUE = re.compile(r"^([1-9]\d{2,5})-[A-Za-z]")' t_evidence_year_names
+mutant "evidence: the year guard also takes five-digit numbers (#7911 N-4)" $H '_NOT_YEAR = r"(?!(?:19|20)\d{2}(?!\d))"' '_NOT_YEAR = r"(?!(?:19|20)\d{2})"' t_evidence_year_names
+mutant "evidence: a bare number with no slug keeps nothing (#7911 N-5)" $H '                    if m:
+                        weak.add(int(m.group(1)))' '                    if False:
+                        weak.add(int(m.group(1)))' t_evidence_weak_keeps t_evidence_bare_names
+mutant "evidence: the keep-only form is as narrow as the removing form (#7911 N-5)" $H 'WEAK_ISSUE = re.compile(r"^" + _NOT_DATE + r"([1-9]\d{2,5})(?![0-9A-Za-z])")' 'WEAK_ISSUE = re.compile(r"^" + _NOT_DATE + r"([1-9]\d{2,5})-[A-Za-z]")' t_evidence_weak_keeps
+mutant "evidence: a year-numbered entry keeps nothing (#7911 review F1)" $H 'WEAK_ISSUE = re.compile(r"^" + _NOT_DATE + r"([1-9]\d{2,5})(?![0-9A-Za-z])")' 'WEAK_ISSUE = re.compile(r"^" + _NOT_YEAR + r"([1-9]\d{2,5})(?![0-9A-Za-z])")' t_evidence_weak_keeps
+mutant "evidence: a date-named file keeps a directory (#7911 review F1)" $H 'WEAK_ISSUE = re.compile(r"^" + _NOT_DATE + r"([1-9]\d{2,5})(?![0-9A-Za-z])")' 'WEAK_ISSUE = re.compile(r"^([1-9]\d{2,5})(?![0-9A-Za-z])")' t_evidence_weak_keeps t_evidence_bare_names
+mutant "codex: a full clone with linked worktrees or submodules goes (#7911 P-2)" $H '            if os.path.isdir(g) and os.path.isdir(inner) and os.listdir(inner):' '            if False:' t_codex_linked_worktrees
+mutant "codex: an empty worktrees directory keeps a full clone (#7911 P-2)" $H '            if os.path.isdir(g) and os.path.isdir(inner) and os.listdir(inner):' '            if os.path.isdir(g) and os.path.isdir(inner):' t_codex_linked_worktrees
+mutant "codex: submodule repositories are not looked at (#7911 review)" $H '        for sub in ("worktrees", "modules"):' '        for sub in ("worktrees",):' t_codex_linked_worktrees
+mutant "prune: parents are opened by path (#7911 P-1)" $H '            fd, leaf = _open_parent(root, d)
+        except OSError:
+            return
+        try:
+            os.rmdir(leaf, dir_fd=fd)' '            fd, leaf = os.open(os.path.dirname(d), os.O_RDONLY), os.path.basename(d)
+        except OSError:
+            return
+        try:
+            os.rmdir(leaf, dir_fd=fd)' t_prune_parents
+mutant "prune: emptied directories are left (#7911 P-1)" $H '            if a.kind == "f":
+                prune_empty_parents(root, p)' '            if False:
+                prune_empty_parents(root, p)' t_gcloud
+mutant "prune: only the nearest directory goes (#7911 P-1)" $H '        d = os.path.dirname(d)
+
+
+def cmd_remove(a):' '        return
+
+
+def cmd_remove(a):' t_gcloud t_prune_parents
 mutant "codex: a nested repository is not judged" $H '        for n in sorted(os.listdir(top)):       # a repository nested in a child, ignored by the outer one' '        for n in []:       # a repository nested in a child, ignored by the outer one' t_codex_nested_repo
 # F2 codex age
 mutant "codex: CODEX_DAYS does not reach worktrees and archived sessions" $H 'return a.codex_days if kind in ("helmway", "worktrees", "archived") else a.days' 'return a.codex_days if kind == "helmway" else a.days' t_codex_days
@@ -1020,7 +1145,7 @@ mutant "root trust: owner and mode unchecked (helper)" $H 'return st.st_uid == w
 mutant "removal: root descriptor not re-checked" $H '        if not trusted_stat(os.fstat(fd)):' '        if False:' t_safe_rmtree
 mutant "removal: components followed through symlinks" $H 'flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW' 'flags = os.O_RDONLY | os.O_DIRECTORY' t_safe_rmtree t_swap_after_listing t_remove_guards
 mutant "removal: unsafe rmtree allowed" $H 'if not getattr(shutil.rmtree, "avoids_symlink_attacks", False):' 'if False:' t_safe_rmtree
-mutant "removal: .. components allowed" $H 'if any(p in ("", ".", "..") for p in parts):' 'if False:' t_safe_rmtree
+mutant "removal: .. components allowed" $H 'if any(p in ("", ".", "..") for p in parts):' 'if False:' t_safe_rmtree t_prune_parents
 mutant "removal: the tree is removed by shutil.rmtree(dir_fd=), absent before Python 3.11" $H '        _rmtree_at(leaf, fd)' '        shutil.rmtree(leaf, dir_fd=fd)' t_safe_rmtree
 mutant "removal: a symlink to a directory inside the tree is entered" $H '            if e.is_dir(follow_symlinks=False):' '            if e.is_dir():' t_safe_rmtree
 mutant "not wired into --check" $J '  _cc_dj_retention
