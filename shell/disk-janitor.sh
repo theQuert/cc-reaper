@@ -1140,7 +1140,8 @@ _cc_dj_ret_bytes_of() {  # <path>: allocated bytes, 0 when unreadable
 }
 
 # Removes the paths in NUL-separated $2 under canonical root $1, one explicit path at a time, by
-# retention-helper.py: kind d removes a directory tree, f a single regular file. Both walk fd-relative
+# retention-helper.py: kind d removes a directory tree, f a single regular file and the directories
+# that removal emptied. Both walk fd-relative
 # (O_NOFOLLOW on every component, root ownership and mode re-checked on the descriptor), so a parent
 # swapped for a symlink after the listing cannot redirect the delete; bash only hands over the list.
 # Sets _CC_DJ_RET_REMOVED.
@@ -1165,7 +1166,7 @@ _cc_dj_ret_remove_list() {  # <root> <list> <kind>
 }
 
 _cc_dj_ret_gcloud() {
-  local mode days root list n bytes=0 d parents
+  local mode days root list n bytes=0
   mode="$(_cc_dj_ret_mode "$CC_DJ_RET_GCLOUD_MODE")"; [ "$mode" = off ] && return 0
   days="$(_cc_dj_ret_num CC_DJ_RET_GCLOUD_DAYS "$CC_DJ_RET_GCLOUD_DAYS" 1)" || return 0
   _cc_dj_ret_root gcloud-logs "$CC_DJ_RET_GCLOUD_DIR" || return 0
@@ -1181,14 +1182,7 @@ _cc_dj_ret_gcloud() {
   fi
   _cc_dj_ret_spot gcloud-logs "mode=$mode count=$n bytes=$bytes root=$root"
   if [ "$mode" = apply ] && [ "$n" -gt 0 ]; then
-    parents="$CC_DJ_STATE_DIR/retention.$$.gcloud.dirs"
-    tr '\000' '\n' < "$list" | sed 's|/[^/]*$||' | sort -u -r > "$parents"
     _cc_dj_ret_remove_list "$root" "$list" f
-    # Directories the removal emptied: rmdir takes an empty one only, by explicit path.
-    while IFS= read -r d; do
-      case "$d" in "$root"/?*) rmdir -- "$d" 2>/dev/null || true ;; esac
-    done < "$parents"
-    rm -f "$parents"
     _cc_dj_ret_report gcloud-logs apply "$n" "$bytes" "$_CC_DJ_RET_REMOVED" "older_than=${days}d"
   else
     _cc_dj_ret_report gcloud-logs "$mode" "$n" "$bytes" 0 "older_than=${days}d"
