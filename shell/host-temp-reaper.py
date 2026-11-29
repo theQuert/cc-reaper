@@ -74,7 +74,11 @@ Eight kinds, each proved abandoned before it is touched:
   earlier kind does not own it; and, as the proof,
   nothing under it changed (mtime or ctime, which `tar -x`, `cp -Rp` and `mv` cannot carry in) for
   AGED_IDLE_SECONDS (7 days), no socket is inside it (lsof +D cannot see a listening Unix socket), and
-  the same holder checks as `tmpdir`, `lsof +D` just before each removal included. It shares
+  the same holder checks as `tmpdir`, `lsof +D` just before each removal included. An empty
+  directory born AGED_IDLE_SECONDS ago needs only AGED_SHELL_IDLE_SECONDS (24 h) without a change:
+  the system's daily temp cleaner removes the files and so restarts the clock of the shell it
+  leaves (2026-11-29: a shell lived 11 to 13 days). The shorter bound still keeps a directory a
+  process empties and refills, and one just copied in with its old times. It shares
   `--tmpdir-budget-seconds` with `tmpdir` (that kind first), oldest first, and what the budget does not
   reach is left for the next run and logged as `not reached`.
 
@@ -145,6 +149,7 @@ BARE_TMP = re.compile(r"\.tmp[A-Za-z0-9]{6}")
 REVERSE_DNS = re.compile(r"(com|org|net|io|dev|app)\.[A-Za-z0-9_-]+\.", re.IGNORECASE)
 AGED_MIN_SIBLINGS = 20
 AGED_IDLE_SECONDS = 7 * 24 * 3600
+AGED_SHELL_IDLE_SECONDS = 24 * 3600
 TMPDIR_BUDGET_SECONDS = 600
 # A fresh picture of what is open, at least this often while removing.
 HOLDERS_MAX_AGE = 60
@@ -350,6 +355,15 @@ def newest_change(path, why=None):
     except OSError:
         return None
     return newest
+
+
+def aged_shell(path, now):
+    """True for an empty directory born AGED_IDLE_SECONDS ago: the shorter idle bound applies to it."""
+    try:
+        born = getattr(os.lstat(path), "st_birthtime", None)
+        return born is not None and now - born >= AGED_IDLE_SECONDS and not os.listdir(path)
+    except OSError:
+        return False
 
 
 def _raise(error):
@@ -568,7 +582,10 @@ def reap(root, logs_dir, clean=False, idle_seconds=3600, now=None, send=os.kill,
             try:
                 if not wanted(path.name):
                     continue
-                if path.is_symlink() or not path.is_dir() or now - path.lstat().st_mtime < limit:
+                if path.is_symlink() or not path.is_dir():
+                    continue
+                bound = AGED_SHELL_IDLE_SECONDS if kind == "aged" and aged_shell(path, now) else limit
+                if now - path.lstat().st_mtime < bound:
                     continue
                 if time.monotonic() > deadline:
                     deferred += 1
@@ -577,7 +594,7 @@ def reap(root, logs_dir, clean=False, idle_seconds=3600, now=None, send=os.kill,
                 newest = newest_change(path, why)
                 if why:
                     print(f"KEEP {kind} {path.name} ({why[0]})")
-                if newest is None or now - newest < limit:
+                if newest is None or now - newest < bound:
                     continue
                 if held_names is None or rows_now is None or time.time() - held_at > HOLDERS_MAX_AGE:
                     rows_now = processes(env=True)
