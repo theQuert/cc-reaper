@@ -437,6 +437,27 @@ class ReaperTest(unittest.TestCase):
             self.assertFalse(path.exists(), path)
         self.assertEqual(counts["aged"], [20, 20])
 
+    def test_an_emptied_aged_dir_is_judged_by_its_birth(self):
+        self.crowd("restart")
+        def made(name, born, touched, fill=False):
+            path = self.root / name
+            path.mkdir()
+            self.aged(path, born)                    # an earlier mtime moves the birth time back with it
+            if fill:
+                (path / "f").write_text("x")
+            return self.aged(path, touched)
+        gone = made("restart-shEll1", 9 * DAY, HOUR)
+        young = made("restart-shEll2", 6 * DAY, HOUR)
+        filled = made("restart-shEll3", 9 * DAY, HOUR, fill=True)
+        held = made("restart-shEll4", 9 * DAY, HOUR)
+        self.holders.add(held)
+        counts, out = self.run_quiet()
+        self.assertFalse(gone.exists())
+        for path in (young, filled, held):
+            self.assertTrue(path.exists(), path)
+        self.assertEqual(counts["aged"], [1, 1])
+        self.assertIn("REMOVED aged restart-shEll1 bytes=", out)
+
     def test_a_tree_with_an_old_mtime_and_a_fresh_ctime_is_kept(self):
         self.crowd("restart")
         carried = self.leftover("restart-carried1", 9 * DAY)        # a file unpacked with its old mtime

@@ -74,7 +74,10 @@ Eight kinds, each proved abandoned before it is touched:
   earlier kind does not own it; and, as the proof,
   nothing under it changed (mtime or ctime, which `tar -x`, `cp -Rp` and `mv` cannot carry in) for
   AGED_IDLE_SECONDS (7 days), no socket is inside it (lsof +D cannot see a listening Unix socket), and
-  the same holder checks as `tmpdir`, `lsof +D` just before each removal included. It shares
+  the same holder checks as `tmpdir`, `lsof +D` just before each removal included. An empty
+  directory is judged by its birth instead of its last change: the system's daily temp cleaner
+  removes the files and so restarts the clock of the shell it leaves (2026-11-29: a shell lived
+  11 to 13 days). It shares
   `--tmpdir-budget-seconds` with `tmpdir` (that kind first), oldest first, and what the budget does not
   reach is left for the next run and logged as `not reached`.
 
@@ -352,6 +355,16 @@ def newest_change(path, why=None):
     return newest
 
 
+def aged_shell(path, now):
+    """True for an empty directory born AGED_IDLE_SECONDS ago: its last change protects nothing."""
+    try:
+        born = getattr(os.lstat(path), "st_birthtime", None)
+        return (born is not None and now - born >= AGED_IDLE_SECONDS
+                and not os.path.ismount(path) and not os.listdir(path))
+    except OSError:
+        return False
+
+
 def _raise(error):
     raise error
 
@@ -568,16 +581,19 @@ def reap(root, logs_dir, clean=False, idle_seconds=3600, now=None, send=os.kill,
             try:
                 if not wanted(path.name):
                     continue
-                if path.is_symlink() or not path.is_dir() or now - path.lstat().st_mtime < limit:
+                if path.is_symlink() or not path.is_dir():
+                    continue
+                shell = kind == "aged" and aged_shell(path, now)
+                if not shell and now - path.lstat().st_mtime < limit:
                     continue
                 if time.monotonic() > deadline:
                     deferred += 1
                     continue
                 why = []
-                newest = newest_change(path, why)
+                newest = None if shell else newest_change(path, why)
                 if why:
                     print(f"KEEP {kind} {path.name} ({why[0]})")
-                if newest is None or now - newest < limit:
+                if not shell and (newest is None or now - newest < limit):
                     continue
                 if held_names is None or rows_now is None or time.time() - held_at > HOLDERS_MAX_AGE:
                     rows_now = processes(env=True)
