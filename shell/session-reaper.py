@@ -25,6 +25,11 @@ so the finished comment and its release still come when the resumed session is c
 
 Shadow verdict (#6477): a kept session that a person would also call finished gets the outcome
 `would-close` in the report. It is never acted on: reap() runs only for a session with no keep reason.
+
+stima-api#11279: /rename and /remote-control no longer move the idle clock or void SESSION-DONE (quiet_since); the
+bare shell of an `exiting` record whose comment never confirms is closed; a slow oracle stops at
+ORACLE_DEADLINE_SECONDS; background `loop #N` sessions have their own path (BG_STOP); every round reports each close
+path's mode and candidates, and alerts when finished sessions stay alive or a shadow path keeps finding candidates.
 """
 
 import argparse
@@ -122,6 +127,28 @@ DEFAULTS = {
     # and a pane holding a CC_NEVER_KILL_PIDS pid are never touched.
     "BARE_TMUX": "shadow",
     "BARE_TMUX_HOURS": "6",
+    # stima-api#11279: seconds from the start of a run after which no oracle read (`delivery_state.py --json` / `--brief`)
+    # starts, and to which each read's own timeout is cut. A read that cannot run is unread: its session is kept. 0: off.
+    # Nine rounds hit `Timeout (0:20:00)` inside _fetch_oracle_json at load 27-50: 60 s per read, unbounded per round.
+    "ORACLE_DEADLINE_SECONDS": "900",
+    # stima-api#11279 alerts (alert(): a notification, a TRACKING_ISSUE comment, a log line and a report section), each
+    # sent again at most every ALERT_REPEAT_HOURS while it holds: a session alive DONE_ALERT_HOURS after its own
+    # SESSION-DONE with every claim closed; 2 rounds in a row that closed nothing while a path had candidates; a shadow
+    # path with candidates 2 rounds in a row (it reports, it does not act).
+    "DONE_ALERT_HOURS": "2",
+    "ALERT_REPEAT_HOURS": "6",
+    # stima-api#11279: background (`kind:bg`) sessions the daemon keeps alive. `shadow` lists `would stop`, `apply` runs
+    # `claude stop <short>` (the transcript stays; never a signal), `off` neither. Only a worker of the daemon roster
+    # whose pid and start time match ps, whose name matches BG_STOP_NAMES (comma-separated fnmatch) and none of
+    # BG_STOP_NEVER, PROTECT or NEVER_CLOSE, that no `claude attach` holds and that is not pinned, and whose job state is
+    # done or failed, blocked on a usage limit, or working with no update for BG_STOP_STALE_MINUTES. At most BG_STOP_MAX a
+    # round. Anything unreadable stops nothing.
+    "BG_STOP": "shadow",
+    # the stranded-step dispatcher's own names: PREFIX `loop #` and HELPERS (skills hooks/stranded-step-dispatcher.py)
+    "BG_STOP_NAMES": "loop #*,hannah-pending *,ci-route *,tracker-*,cve-triage *,incident-sre *",
+    "BG_STOP_NEVER": "release-owner*",
+    "BG_STOP_STALE_MINUTES": "120",
+    "BG_STOP_MAX": "10",
 }
 BARE_SHELLS = {"zsh", "bash", "sh", "fish", "-zsh", "-bash", "-sh", "login"}
 STATUS_SESSION_RE = re.compile(r"^\s*session:\s*`?([^`\s]+)`?\s*$", re.I)
@@ -470,13 +497,37 @@ _checkby_cache = {}
 _oracle_json_cache = {}
 
 
+ORACLE_SKIPPED = [0]  # oracle reads this run did not start because ORACLE_DEADLINE_SECONDS had passed
+
+
+def oracle_deadline(cfg):
+    """The monotonic time past which no oracle read starts (RUN_START + ORACLE_DEADLINE_SECONDS), or None when off."""
+    try:
+        limit = float(cfg.get("ORACLE_DEADLINE_SECONDS", DEFAULTS["ORACLE_DEADLINE_SECONDS"]) or 0)
+    except ValueError:
+        limit = float(DEFAULTS["ORACLE_DEADLINE_SECONDS"])
+    return RUN_START + limit if limit > 0 else None
+
+
+def oracle_timeout(cfg, per_call):
+    """The timeout of one oracle read: its own, cut to the time left before oracle_deadline(); 0 when none is left (the
+    read is not started: unread, so the session it was for is kept)."""
+    end = oracle_deadline(cfg)
+    left = per_call if end is None else min(per_call, end - time.monotonic())
+    if left < 1:
+        ORACLE_SKIPPED[0] += 1
+        return 0
+    return left
+
+
 def _fetch_oracle_json(repo, num, cfg):
     """One `delivery_state.py N --json` call, shared with oracle_json(); None when it cannot say or for another repo."""
     d = None
-    if repo == cfg["CHECKBY_REPO"]:  # the oracle would read another repo's issue with this number
+    timeout = oracle_timeout(cfg, 60) if repo == cfg["CHECKBY_REPO"] else 0
+    if timeout:  # another repo: the oracle would read another repo's issue with this number
         oracle = os.path.expanduser(cfg["CHECKBY_ORACLE"])
         root = os.path.dirname(os.path.dirname(os.path.dirname(oracle)))
-        rc, out = run(["python3", oracle, str(num), "--json"], 60, cwd=root)
+        rc, out = run(["python3", oracle, str(num), "--json"], timeout, cwd=root)
         try:
             d = json.loads(out) if rc == 0 else None
         except ValueError:
@@ -522,7 +573,9 @@ def _read_brief(repo, num, cfg, now):
     key = (repo, str(num))
     cache = Path(os.path.expanduser(cfg["ORACLE_CACHE_DIR"])) / f"{repo.replace('/', '_')}-{num}.json"
     root = os.path.expanduser(cfg["ORACLE_ROOT"])
-    rc, out = run(["python3", "scripts/ci/delivery_state.py", str(num), "--brief", "--repo", repo], float(cfg["ORACLE_TIMEOUT_SECONDS"]), cwd=root)
+    timeout = oracle_timeout(cfg, float(cfg["ORACLE_TIMEOUT_SECONDS"]))
+    rc, out = run(["python3", "scripts/ci/delivery_state.py", str(num), "--brief", "--repo", repo], timeout,
+                  cwd=root) if timeout else (1, "")
     brief = out if rc == 0 and out.startswith("delivery #") else None
     if brief is not None:
         try:
@@ -862,8 +915,58 @@ def ts(entry):
         return 0
 
 
+# stima-api#11279: inputs the harness types or injects that are not a prompt. After an account switch rc-reconnect types
+# `/remote-control` and `/rename <name>` into every pane; each moved statusUpdatedAt (the idle clock) and the rename's
+# injected reminder read as a prompt, which voided said_done(). The shapes are copied from a real transcript (Claude
+# Code 2.1.323, session 7d0b5a89, lines 10373-10381), nothing is matched on a guess:
+#   {"type":"system","subtype":"local_command","content":"<command-name>/rename</command-name>\n   <command-message>rename
+#     </command-message>\n   <command-args>credit-alerts</command-args>"}            (the same for /remote-control)
+#   {"type":"system","subtype":"local_command","content":"<local-command-stdout>...","commandRun":{"command":"rename",...}}
+#   {"type":"system","subtype":"bridge_status","content":"/remote-control is active · Continue here, ..."}
+#   {"type":"user","isMeta":true,"message":{"content":"<system-reminder>\nThe user named this session \"credit-alerts\".
+#     This may indicate the session's focus or intent.\n</system-reminder>"}}          (no `origin`: a peer message has one)
+SYSTEM_COMMANDS = ("rename", "remote-control")
+LOCAL_COMMAND_RE = re.compile(r"\A<command-name>/(rename|remote-control)</command-name>\s*"
+                              r"<command-message>\1</command-message>\s*<command-args>[^<]*</command-args>\s*\Z")
+SESSION_NAMED_RE = re.compile(r"\A<system-reminder>\nThe user named this session \"[^\n]*\"\. This may indicate the "
+                              r"session's focus or intent\.\n</system-reminder>\Z")
+SYSTEM_INPUT_SLACK = 120  # seconds between a system input and the statusUpdatedAt it moved (measured: 0-1 s)
+
+
+def system_input(e):
+    """True for a transcript record that is one of the harness inputs above: never a prompt, never activity."""
+    if e.get("isSidechain"):
+        return False
+    content = e.get("content") if isinstance(e.get("content"), str) else ""
+    if e.get("type") == "system":
+        if e.get("subtype") == "bridge_status":
+            return content.startswith("/remote-control is active")
+        if e.get("subtype") == "local_command":
+            cmd = e.get("commandRun") if isinstance(e.get("commandRun"), dict) else {}
+            return bool(LOCAL_COMMAND_RE.match(content)) or (
+                cmd.get("command") in SYSTEM_COMMANDS and content.startswith("<local-command-stdout>"))
+        return False
+    if e.get("type") == "user" and e.get("isMeta") is True and not e.get("origin"):
+        c = (e.get("message") or {}).get("content") if isinstance(e.get("message"), dict) else None
+        return isinstance(c, str) and bool(SESSION_NAMED_RE.match(c))
+    return False
+
+
+def quiet_since(status, status_at, facts):
+    """(epoch the session last did something, why) for the idle clock. statusUpdatedAt, except for an idle session whose
+    status was last moved by a system input (stima-api#11279): the newest system input is newer than the newest real
+    record (a prompt, a reply, a tool result) and statusUpdatedAt sits on it (within SYSTEM_INPUT_SLACK). Then the
+    clock runs from the real record. Anything else, an unreadable transcript included, keeps statusUpdatedAt."""
+    act, sysin = facts.get("activity_at") or 0, facts.get("sysinput_at") or 0
+    if (status == "idle" and isinstance(status_at, (int, float)) and act and sysin > act
+            and sysin - 5 <= status_at <= sysin + SYSTEM_INPUT_SLACK):
+        return act, "system-input"
+    return status_at, ""
+
+
 def transcript_facts(path, now):
-    facts = {"loop": False, "crons": 0, "last_text": "", "text_at": 0, "asking": False, "prompt_at": 0}
+    facts = {"loop": False, "crons": 0, "last_text": "", "text_at": 0, "asking": False, "prompt_at": 0,
+             "activity_at": 0, "sysinput_at": 0}
     if not path:
         return facts
     with open(path, "rb") as f:
@@ -897,6 +1000,11 @@ def transcript_facts(path, now):
             e = json.loads(line)
         except ValueError:
             continue
+        if not isinstance(e, dict):
+            continue
+        if system_input(e):  # stima-api#11279: neither a prompt nor activity
+            facts["sysinput_at"] = max(facts["sysinput_at"], ts(e))
+            continue
         if e.get("type") == "user" and not e.get("isSidechain"):
             # A prompt: a person's or a peer's message, anything but a tool result. Meta entries count too (a peer
             # message is one), which only makes a prompt look newer: fail-closed for the done-grace and state gates.
@@ -904,9 +1012,11 @@ def transcript_facts(path, now):
             if isinstance(c, str) or any(isinstance(b, dict) and b.get("type") != "tool_result"
                                          for b in (c if isinstance(c, list) else [])):
                 facts["prompt_at"] = max(facts["prompt_at"], ts(e))
+            facts["activity_at"] = max(facts["activity_at"], ts(e))
             continue
         if e.get("type") != "assistant" or e.get("isSidechain"):
             continue
+        facts["activity_at"] = max(facts["activity_at"], ts(e))
         last = e
         text = "\n".join(b.get("text", "") for b in blocks(e) if b.get("type") == "text").strip()
         if text:
@@ -1080,6 +1190,12 @@ def _record(cfg, now, table, wts, f, d, pane, state, attach_pid):
         repos.append(claim[0] if claim else "")
         if claim and claim not in claims:
             claims.append(claim)
+    facts = transcript_facts(transcript_path(sid), now)
+    status_at = d.get("statusUpdatedAt")
+    # stima-api#11279: the idle clock runs from the last real activity when only a system input (rc-reconnect's
+    # /remote-control and /rename) moved statusUpdatedAt; quiet_since() keeps statusUpdatedAt in every other case
+    active_at, idle_from = quiet_since(d.get("status"), status_at / 1000 if isinstance(status_at, (int, float)) else None,
+                                       facts)
     s = {
         "kind": kind, "attach_pid": attach_pid,
         "file": str(f), "pid": pid, "sid": sid, "cwd": cwd, "name": d.get("name", ""),
@@ -1088,7 +1204,8 @@ def _record(cfg, now, table, wts, f, d, pane, state, attach_pid):
         "status_at": d.get("statusUpdatedAt"), "start": table[pid][1],
         "fg": foreground(attach_pid if kind == "bg" else pid) if state else False,
         "vim": vim_mode(),
-        "idle_min": (now - d.get("statusUpdatedAt", now * 1000) / 1000) / 60,
+        "idle_min": (now - (active_at if isinstance(active_at, (int, float)) else now)) / 60,
+        "active_at": active_at, "idle_from": idle_from,
         "bg_shells": [p for p, (pp, _, cmd) in table.items()
                       if pp == pid and "shell-snapshots/" in cmd],
         "scheduled": (Path(cwd) / ".claude" / "scheduled_tasks.json").exists(),
@@ -1097,7 +1214,7 @@ def _record(cfg, now, table, wts, f, d, pane, state, attach_pid):
         "owned": owned, "claims": claims, "descendants": len(descendants(table, pid)),
         "claim_why": "" if claims else claim_why(owned, repos),
         "never_kill": never_kill_hit(table, state["pane_pid"] if state else pid, pid, cfg),
-        **transcript_facts(transcript_path(sid), now),
+        **facts,
     }
     if state is None:
         s["unattached"] = True
@@ -1328,7 +1445,10 @@ def decide(s, cfg, now=None):
 STATE_SOFT = ("claim-unknown", "issue-unknown:", "issue-open:", "check-by-", "open-pr", "alarm-passed",
               "named-claim:")
 # Each shadow source has its own clean-round counter and flips only its own flag (stima-api #7061 review, finding 9).
-SHADOW_SOURCES = ("STATE_DONE", "ORACLE_NOT_MINE")
+# stima-api#11279: DONE_GRACE, BARE_TMUX and BG_STOP had no counter, so nothing could ever promote them. The first three
+# are kept sessions (keyed by session id); BARE_TMUX (tmux session id) and BG_STOP (daemon short id) are passed in.
+SHADOW_SOURCES = ("STATE_DONE", "ORACLE_NOT_MINE", "DONE_GRACE", "BARE_TMUX", "BG_STOP")
+EXTERNAL_SOURCES = ("BARE_TMUX", "BG_STOP")
 ROUND_MIN_SECONDS = 25 * 60  # a round counts only this long after the last counted one (launchd runs every 30 min)
 ROUND_MIN_SESSIONS = 3  # distinct candidate sessions a streak must have seen before its flag flips
 
@@ -1457,7 +1577,8 @@ def produce_state(cfg, gathered, now, sdir, live=False):
     ss, why = load_session_state()
     if not ss:
         return [f"session_state unavailable ({why}): every session decided without a state"]
-    records = ss.judge_all(types.SimpleNamespace(**globals()), gathered, cfg, now, int(cfg.get("PREFETCH_WORKERS", "8")))
+    records = ss.judge_all(types.SimpleNamespace(**globals()), gathered, cfg, now, int(cfg.get("PREFETCH_WORKERS", "8")),
+                           deadline=oracle_deadline(cfg))
     for s, rec in zip(gathered, records):
         s["state"] = rec
     STATE_ROWS.extend(records)
@@ -1498,10 +1619,18 @@ def round_refused(cfg, config_path, idle_override):
 def _source_hit(s, src):
     if src == "STATE_DONE":
         return s.get("state_shadow") == "STATE_DONE"
+    if src == "DONE_GRACE":
+        return bool(s.get("done_grace_shadow"))
     return bool(s.get("oracle_not_mine_shadow"))
 
 
-def shadow_rounds(cfg, config_path, seen, sdir, now, idle_override=False):
+def _active_mark(s):
+    """What a later round compares to tell whether a candidate was used: the effective activity time (stima-api#11279:
+    a /rename moves statusUpdatedAt and is not use), else statusUpdatedAt for a record that has none."""
+    return s.get("active_at", s.get("status_at"))
+
+
+def shadow_rounds(cfg, config_path, seen, sdir, now, idle_override=False, external=None):
     """The clean-round counter of each SHADOW_SOURCES flag still at `shadow` (SCRIPT-SAFE-RULE, stima-api #7061).
 
     A round counts only on the live CONFIG at APPLY=1 with no --idle-minutes (round_refused()), and only
@@ -1528,16 +1657,29 @@ def shadow_rounds(cfg, config_path, seen, sdir, now, idle_override=False):
                 f"(needs {ROUND_MIN_SECONDS // 60})"]
     need = int(cfg.get("SHADOW_CLEAN_ROUNDS") or 5)
     current = {s["sid"]: s for s, _, _ in seen}
+    external = external or {}
     lines, stamp = [], time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(now))
     for col in SHADOW_SOURCES:
-        if cfg.get(col, "shadow") != "shadow":
+        if cfg.get(col, DEFAULTS.get(col, "shadow")) != "shadow":
+            continue
+        if col in EXTERNAL_SOURCES and (col not in external or external[col][1] is None):
+            lines.append(f"- {col}=shadow: no round counted: its candidates could not be read this run")
             continue
         c = data.get(col) if isinstance(data.get(col), dict) else {}
         data[col] = c
         prev, misses = c.get("last") or {}, []
-        for sid, was in prev.items():
+        if col in EXTERNAL_SOURCES:
+            # BARE_TMUX / BG_STOP (stima-api#11279): {key: name} of this round's candidates and the keys alive now. A
+            # candidate still alive but no longer one (a tmux attached or written to, a background job working again)
+            # was in use after it was called finished: a miss. One gone counts nothing against the path.
+            ext_would, alive = external[col]
+            for key, was in prev.items():
+                if key in alive and key not in ext_would:
+                    misses.append({"at": stamp, "sid": str(key)[:12], "name": was.get("name"),
+                                   "was": "candidate", "now": "in use"})
+        for sid, was in ({} if col in EXTERNAL_SOURCES else prev).items():
             s = current.get(sid)
-            if s and (s["status"] != "idle" or s.get("status_at") != was.get("status_at")):
+            if s and (s["status"] != "idle" or _active_mark(s) != was.get("active_at", was.get("status_at"))):
                 misses.append({"at": stamp, "sid": sid[:8], "name": was.get("name"),
                                "was": f"idle {was.get('idle_min')}m", "now": f"{s['status']} {s['idle_min']:.0f}m"})
         if misses:
@@ -1547,9 +1689,12 @@ def shadow_rounds(cfg, config_path, seen, sdir, now, idle_override=False):
             c["streak"] = int(c.get("streak") or 0) + 1
             c["sessions"] = sorted(set(c.get("sessions") or ()) | set(prev))
         would = {}
-        for s, keep, outcome in seen:
+        if col in EXTERNAL_SOURCES:
+            would = {str(k): {"name": n} for k, n in external[col][0].items()}
+        for s, keep, outcome in ([] if col in EXTERNAL_SOURCES else seen):
             if _source_hit(s, col) and keep and outcome != "error":
-                would[s["sid"]] = {"name": s["tmux"], "status_at": s.get("status_at"), "idle_min": round(s["idle_min"])}
+                would[s["sid"]] = {"name": s["tmux"], "status_at": s.get("status_at"), "active_at": _active_mark(s),
+                                   "idle_min": round(s["idle_min"])}
         c["last"] = would
         streak, distinct = int(c.get("streak") or 0), len(c.get("sessions") or ())
         missed = "; ".join(f"{m['name']} ({m['was']} -> {m['now']})" for m in misses) or "none"
@@ -2263,6 +2408,27 @@ def claude_under(table, root):
     return False
 
 
+def close_bare_pane(rec, pane, cfg):
+    """Kill the pane (its tmux session when it is the only pane) an `exiting` record names, only when it is that
+    record's own tmux session (name and id), no client is attached, its process is a bare shell with nothing below it,
+    and it holds no never-kill pid. True when killed."""
+    if not pane or not pane_exists(pane):
+        return False
+    st = pane_state(pane)
+    if not st or st["session"] != rec.get("tmux") or st["session_id"] != rec.get("session_id"):
+        return False
+    rc, attached = tmux("display", "-p", "-t", pane, "#{session_attached}")
+    if rc != 0 or attached.strip() != "0":
+        return False
+    table = ps_table()
+    pp = st["pane_pid"]
+    cmd = os.path.basename(table[pp][2].split(" ", 1)[0]) if pp in table else ""
+    if cmd not in BARE_SHELLS or descendants(table, pp) or never_kill_hit(table, pp, rec.get("pid") or pp, cfg):
+        return False
+    rc = tmux("kill-session", "-t", st["session_id"])[0] if st["alone"] else tmux("kill-pane", "-t", pane)[0]
+    return rc == 0
+
+
 def recover_exiting(cfg, now):
     """A crash after /exit leaves reaped/<tmux>.json at "exiting": finish those whose claude is gone.
     Never comments on or kills a session that is alive; returns report lines for stale records."""
@@ -2292,6 +2458,12 @@ def recover_exiting(cfg, now):
         claims = [tuple(c.rsplit("#", 1)) for c in rec.get("claims", []) if "#" in c]
         if not finish_close(rec["tmux"], rec["sid"], rec["cwd"], claims, (rec.get("last_text") or "").strip()[:120],
                             pane, rec.get("session_id"), True, cfg, now, pid, rec.get("oracle_not_mine"), close=rec.get("close")):
+            # stima-api#11279: the close was decided and claude has exited; only its comment is unconfirmed (a claim on
+            # a number its repo has no issue for never confirms: machb-10692's shell stood 97 h). The record stays
+            # `exiting`, so the comment is retried every run, but the bare shell it left is closed now.
+            if close_bare_pane(rec, pane, cfg):
+                notes.append(f"{rec['tmux']} ({rec['sid']}): claude had exited; its bare shell closed, issue comment "
+                             "still unconfirmed")
             try:
                 if now - path.stat().st_mtime > STALE_EXITING_SECONDS:
                     notes.append(f"{rec['tmux']} ({rec['sid']}): record exiting over 24h, issue comment unconfirmed")
@@ -2394,12 +2566,11 @@ def reap(s, cfg, now):
     return "reaped", verify(s, snapshot)
 
 
-def alert(cfg, lines):
+def alert(cfg, lines, title="session-reaper verification failed:"):
     msg = "; ".join(lines)
     notify(msg[:200])
     m = re.fullmatch(r"([^#\s]+)#(\d+)", cfg["TRACKING_ISSUE"])
-    if m and not comment((m.group(1), m.group(2)),
-                         "session-reaper verification failed:\n\n" + "\n".join(f"- {l}" for l in lines)):
+    if m and not comment((m.group(1), m.group(2)), title + "\n\n" + "\n".join(f"- {l}" for l in lines)):
         notify("session-reaper could not post the failure to " + cfg["TRACKING_ISSUE"])
 
 
@@ -2743,12 +2914,13 @@ def bare_tmux_sessions(cfg, now, table=None):
     return found
 
 
-def close_bare_tmux(cfg, now, apply):
-    """Kill the sessions bare_tmux_sessions() names (apply), or list them. Returns report notes."""
+def close_bare_tmux(cfg, now, apply, found=False):
+    """Kill the sessions bare_tmux_sessions() names (apply), or list them. Returns report notes. `found`: the list a caller
+    already read (None: tmux was not readable)."""
     mode = cfg.get("BARE_TMUX", DEFAULTS["BARE_TMUX"])
     if mode == "off":
         return []
-    found = bare_tmux_sessions(cfg, now)
+    found = bare_tmux_sessions(cfg, now) if found is False else found
     if found is None:
         return ["bare tmux: tmux not readable; closed nothing"]
     notes = []
@@ -2760,6 +2932,201 @@ def close_bare_tmux(cfg, now, apply):
         else:
             notes.append(f"bare tmux: could not close {name}")
     return notes
+
+
+def read_tmux_ids():
+    """The ids of the live tmux sessions, or None when tmux cannot say."""
+    rc, out = tmux("list-sessions", "-F", "#{session_id}")
+    return {x for x in out.split() if x.startswith("$")} if rc == 0 else None
+
+
+# ---------- background sessions (stima-api#11279) ----------
+# The `loop #N ...` sessions the stranded-step dispatcher and event-router start with `claude --bg` are workers of the
+# Claude Code daemon. Its own 60-minute idle retire skipped every one with a Remote Control bridge (42 of 42), so they sat
+# for hours, blocked on a weekly limit or done, each burning CPU. Identity is the daemon's roster (pid, start time) and
+# the job's own state file, never argv (`--bg-spare` cannot tell a spare from a claimed session). A spare is not in the
+# roster and is never touched. The stop is `claude stop <short>`, which keeps the transcript: never a signal.
+ROSTER = HOME / ".claude" / "daemon" / "roster.json"
+BG_LIMIT_RE = re.compile(r"rate limited|weekly limit|usage limit|hit your [\w ]*limit", re.I)
+
+
+def bg_attach_targets(table):
+    """The session ids or shorts some `claude attach <target>` process holds."""
+    out = set()
+    for _, (_, _, command) in table.items():
+        try:
+            args = shlex.split(command)
+        except ValueError:
+            continue
+        if len(args) >= 3 and CLAUDE_CMD.search(args[0]) and args[1] == "attach":
+            out.add(args[2])
+    return out
+
+
+def bg_judge(short, worker, job, table, attach, cfg, now):
+    """(why it may stop, "") or ("", why it is kept) for one roster worker and its job state (None: unreadable)."""
+    if not isinstance(worker, dict) or not isinstance(job, dict):
+        return "", "unknown:unreadable"
+    pid, start = worker.get("pid"), " ".join(str(worker.get("procStart") or "").split())
+    if not isinstance(pid, int) or pid not in table or table[pid][1] != start:
+        return "", "unknown:pid-or-start-changed"
+    name = str(job.get("name") or "")
+    allow = [p.strip() for p in cfg.get("BG_STOP_NAMES", DEFAULTS["BG_STOP_NAMES"]).split(",") if p.strip()]
+    never = [p.strip() for p in cfg.get("BG_STOP_NEVER", DEFAULTS["BG_STOP_NEVER"]).split(",") if p.strip()]
+    if not name or not any(fnmatch.fnmatch(name.lower(), p.lower()) for p in allow):
+        return "", "not-allowlisted"
+    if any(fnmatch.fnmatch(name.lower(), p.lower()) for p in never) or protected(cfg, name) \
+            or never_close({"name": name}, cfg):
+        return "", "protected"
+    sid = str(job.get("sessionId") or worker.get("sessionId") or "")
+    if any(t == short or t == sid or (len(t) >= 8 and sid.startswith(t)) for t in attach):
+        return "", "attached"
+    if job.get("pinned") or worker.get("pinned"):
+        return "", "pinned"
+    if never_kill_pids(cfg) & {pid, *(p for p, _ in descendants(table, pid))}:
+        return "", "never-kill"
+    state = job.get("state")
+    if state in ("done", "failed"):
+        return f"state {state}", ""
+    if state == "blocked" and BG_LIMIT_RE.search(f"{job.get('needs') or ''} {job.get('detail') or ''}"):
+        return "blocked on a usage limit", ""
+    updated = _iso_epoch(job.get("updatedAt"))
+    stale = float(cfg.get("BG_STOP_STALE_MINUTES") or DEFAULTS["BG_STOP_STALE_MINUTES"])
+    if state == "working" and updated is not None and now - updated >= stale * 60:
+        return f"working, no update for {(now - updated) / 60:.0f} min", ""
+    return "", f"state {state}"
+
+
+def bg_stop_candidates(cfg, now, table=None):
+    """([(short, name, why)] to stop, {short alive in the roster: name}), or (None, None) when the roster is unreadable.
+    Read-only."""
+    try:
+        workers = json.loads(ROSTER.read_text())["workers"]
+        if not isinstance(workers, dict):
+            raise ValueError("shape")
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, None
+    table = ps_table() if table is None else table
+    attach = bg_attach_targets(table)
+    jobs = Path(os.path.expanduser(cfg.get("JOBS_DIR") or DEFAULTS["JOBS_DIR"]))
+    found, alive = [], {}
+    for short, worker in sorted(workers.items()):
+        try:
+            job = json.loads((jobs / str(short) / "state.json").read_text())
+        except (OSError, ValueError):
+            job = None
+        name = str((job or {}).get("name") or "") if isinstance(job, dict) else ""
+        alive[str(short)] = name
+        why, _ = bg_judge(str(short), worker, job, table, attach, cfg, now)
+        if why:
+            found.append((str(short), name, why))
+    return found, alive
+
+
+def stop_bg(cfg, now, apply, found):
+    """Stop (BG_STOP=apply on an applying live run) or list the bg_stop_candidates() sessions, at most BG_STOP_MAX.
+    Returns (notes, number stopped)."""
+    mode = cfg.get("BG_STOP", DEFAULTS["BG_STOP"])
+    if mode == "off":
+        return [], 0
+    if found is None:
+        return ["bg stop: daemon roster unreadable; stopped nothing"], 0
+    cap = int(cfg.get("BG_STOP_MAX") or DEFAULTS["BG_STOP_MAX"])
+    notes, stopped = [], 0
+    for i, (short, name, why) in enumerate(found):
+        if i >= cap:
+            notes.append(f"bg stop: deferred {short} {name} (per-round cap {cap})")
+        elif mode != "apply" or not apply:
+            notes.append(f"bg stop: would stop {short} {name} ({why})")
+        elif run(["claude", "stop", short], 60)[0] == 0:
+            stopped += 1
+            notes.append(f"bg stop: stopped {short} {name} ({why})")
+        else:
+            notes.append(f"bg stop: could not stop {short} {name}")
+    return notes, stopped
+
+
+# ---------- close paths and alerts (stima-api#11279) ----------
+# A report that says `would-close` reads like work done. Every round states, per close path, whether it acts or only
+# reports and how many candidates it had, and an alert fires when a path that only reports keeps having candidates.
+ALERTS_FILE = "session-reaper-alerts.json"
+
+
+def path_rows(cfg, apply, seen, bare, bare_closed, bg, bg_stopped):
+    """{path: (mode, candidates, acted)} for this round. IDLE is the base close (every gate passes: a reap)."""
+    def mode(key):
+        m = cfg.get(key, DEFAULTS.get(key, "off"))
+        return m if m != "apply" or apply else "apply (report-only run)"
+    closable = [o for s, keep, o in seen if not keep and o != "error"]
+    return {
+        "IDLE": ("apply" if apply else "report-only", len(closable), sum(o.startswith("reaped") for o in closable)),
+        "DONE_GRACE": (mode("DONE_GRACE"), sum(bool(s.get("done_grace_shadow")) for s, _, _ in seen), 0),
+        "STATE_DONE": (mode("STATE_DONE"), sum(bool(s.get("state_shadow")) for s, _, _ in seen),
+                       sum(bool(s.get("state_close")) and o.startswith("reaped") for s, _, o in seen)),
+        "ORACLE_NOT_MINE": (mode("ORACLE_NOT_MINE"), sum(bool(s.get("oracle_not_mine_shadow")) for s, _, _ in seen), 0),
+        "SHADOW_VERDICT": ("report-only", sum(bool(s.get("would_close")) for s, _, _ in seen), 0),
+        "BARE_TMUX": (mode("BARE_TMUX"), len(bare or ()), bare_closed),
+        "BG_STOP": (mode("BG_STOP"), len(bg or ()), bg_stopped),
+    }
+
+
+def path_lines(rows):
+    return [f"- {p}: {m}; candidates {c}; acted {a}" + (" (reports only, closes nothing)" if m != "apply" and c else "")
+            for p, (m, c, a) in rows.items()]
+
+
+def done_alive(seen, cfg, now):
+    """`tmux (sid)` of interactive sessions alive DONE_ALERT_HOURS after their own SESSION-DONE reply (nobody prompted
+    them since) with every claim CLOSED, not PROTECT: the sessions this reaper exists to close."""
+    hours = float(cfg.get("DONE_ALERT_HOURS") or DEFAULTS["DONE_ALERT_HOURS"])
+    out = []
+    for s, _, outcome in seen:
+        if outcome.startswith("reaped") or s.get("kind") == "bg" or protected(cfg, s["tmux"], s.get("name")):
+            continue
+        if not said_done(s) or now - (s.get("text_at") or now) < hours * 3600:
+            continue
+        if all(issue_state(r, n) == "CLOSED" for r, n in s.get("claims") or ()):
+            out.append(f"{s['tmux']} ({s['sid'][:8]}, SESSION-DONE {(now - s['text_at']) / 3600:.1f} h ago)")
+    return out
+
+
+def round_alerts(cfg, rows, alive_done, sdir, now, persist):
+    """(alert lines this round, the ones due to send). The streak counters live in sdir/ALERTS_FILE and move only when
+    `persist` (the live policy's own run); a preview judges this round alone. Each alert is sent again at most every
+    ALERT_REPEAT_HOURS while it holds; the lines are logged every round."""
+    path = sdir / ALERTS_FILE
+    try:
+        data = json.loads(path.read_text()) if persist else {}
+        if not isinstance(data, dict):
+            raise ValueError("shape")
+    except (OSError, ValueError):
+        data = {}
+    candidates = sum(c for _, c, _ in rows.values())
+    acted = sum(a for _, _, a in rows.values())
+    zero = int(data.get("zero_streak") or 0) + 1 if candidates and not acted else 0
+    shadow = data.get("shadow_streak") if isinstance(data.get("shadow_streak"), dict) else {}
+    shadow = {p: int(shadow.get(p) or 0) + 1 for p, (m, c, _) in rows.items() if m != "apply" and c and p != "IDLE"}
+    lines = {}
+    if alive_done:
+        lines["done-alive"] = (f"{len(alive_done)} session(s) alive over {cfg.get('DONE_ALERT_HOURS') or 2} h after "
+                               f"SESSION-DONE with every claim closed: {', '.join(alive_done)}")
+    if zero >= 2:
+        lines["zero-reap"] = f"{zero} rounds in a row closed nothing while {candidates} candidate(s) existed"
+    for p, n in sorted(shadow.items()):
+        if n >= 2:
+            lines[f"shadow-{p}"] = (f"{p} is {rows[p][0]} and had candidates {n} rounds in a row "
+                                    f"({rows[p][1]} now): it reports, it closes nothing")
+    sent = data.get("sent") if isinstance(data.get("sent"), dict) else {}
+    repeat = float(cfg.get("ALERT_REPEAT_HOURS") or DEFAULTS["ALERT_REPEAT_HOURS"]) * 3600
+    due = [k for k in lines if not isinstance(sent.get(k), (int, float)) or now - sent[k] >= repeat]
+    if persist:
+        data.update(zero_streak=zero, shadow_streak=shadow,
+                    sent={**{k: v for k, v in sent.items() if k in lines}, **{k: now for k in due}})
+        sdir.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(data, indent=1) + "\n")
+        os.replace(tmp, path)
+    return list(lines.values()), [lines[k] for k in due]
 
 
 def dead_claim_lines(res, stamp=lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))):
@@ -2793,7 +3160,8 @@ def report_line(s, keep, outcome):
     if s.get("claim_why"):  # name why no claim was found
         keep = [f"claim-unknown({s['claim_why']})" if k == "claim-unknown" else k for k in keep]
     blocked = [", ".join(f"blocked: #{n}" for n in s["blocked"])] if s.get("blocked") else []
-    return (f"| {s['tmux']} | `{s['sid'][:8]}` | {s['status']} {s['idle_min']:.0f}m | {issues} | "
+    since = " (since last activity; system input ignored)" if s.get("idle_from") else ""
+    return (f"| {s['tmux']} | `{s['sid'][:8]}` | {s['status']} {s['idle_min']:.0f}m{since} | {issues} | "
             f"{outcome} | {', '.join([*keep, *why, *blocked]) or '-'} | {background_only} | {new_only} | {plan} |")
 
 
@@ -2921,9 +3289,27 @@ def main(argv=None):
         swept = True
     except Exception as e:
         failures.append(f"sweep aborted: {type(e).__name__}: {e}")
+    # stima-api#11279: the bare-tmux and background candidates are read (read-only) before the shadow counter, which
+    # counts them, and listed in previews too; only the live policy's own run acts on them, further down.
+    bare = bg = bg_alive = tmux_ids = None
+    bare_closed = bg_stopped = 0
+    if not args.only:
+        try:
+            if cfg.get("BARE_TMUX", DEFAULTS["BARE_TMUX"]) != "off":
+                bare, tmux_ids = bare_tmux_sessions(cfg, now), read_tmux_ids()
+        except Exception as e:
+            notes.append(f"bare tmux: {type(e).__name__}: {e}")
+        try:
+            if cfg.get("BG_STOP", DEFAULTS["BG_STOP"]) != "off":
+                bg, bg_alive = bg_stop_candidates(cfg, now)
+        except Exception as e:
+            notes.append(f"bg stop: {type(e).__name__}: {e}")
     try:
         if swept and state_on and not args.only:  # one round per whole sweep that had a state
-            rounds = shadow_rounds(cfg, args.config, seen, sdir, now, args.idle_minutes is not None)
+            external = {"BARE_TMUX": (None if bare is None else {sid: name for name, sid, _ in bare}, tmux_ids),
+                        "BG_STOP": (None if bg is None else {short: name for short, name, _ in bg},
+                                    None if bg_alive is None else set(bg_alive))}
+            rounds = shadow_rounds(cfg, args.config, seen, sdir, now, args.idle_minutes is not None, external)
     except Exception as e:  # the counter must not stop the report
         failures.append(f"shadow rounds: {type(e).__name__}: {e}")
     try:
@@ -2949,10 +3335,27 @@ def main(argv=None):
     except Exception as e:  # a claim left held is the state before this pass: never fail the sweep over it
         notes.append(f"dead claims: {type(e).__name__}: {e}")
     try:
-        if live_run and not args.only:
-            notes += close_bare_tmux(cfg, now, apply)
+        if not args.only and cfg.get("BARE_TMUX", DEFAULTS["BARE_TMUX"]) != "off":
+            got = close_bare_tmux(cfg, now, apply and live_run, bare)
+            bare_closed = sum(n.startswith("bare tmux: closed ") for n in got)
+            notes += got
     except Exception as e:  # a shell left open is the state before this pass
         notes.append(f"bare tmux: {type(e).__name__}: {e}")
+    try:
+        if not args.only and cfg.get("BG_STOP", DEFAULTS["BG_STOP"]) != "off":
+            got, bg_stopped = stop_bg(cfg, now, apply and live_run, bg)
+            notes += got
+    except Exception as e:  # a background session left running is the state before this pass
+        notes.append(f"bg stop: {type(e).__name__}: {e}")
+    if ORACLE_SKIPPED[0]:
+        notes.append(f"oracle: {ORACLE_SKIPPED[0]} read(s) skipped past ORACLE_DEADLINE_SECONDS; those sessions kept")
+    paths, alerts, due = {}, [], []
+    try:
+        if not args.only:
+            paths = path_rows(cfg, apply and live_run, seen, bare, bare_closed, bg, bg_stopped)
+            alerts, due = round_alerts(cfg, paths, done_alive(seen, cfg, now), sdir, now, live_run)
+    except Exception as e:  # an alert that could not be judged is reported, never a reason to drop the report
+        failures.append(f"alerts: {type(e).__name__}: {e}")
     signal.alarm(0)
     faulthandler.cancel_dump_traceback_later()
     mode = "apply" if apply else "report-only"
@@ -2971,6 +3374,10 @@ def main(argv=None):
     dead = sum(1 for _, _, is_live in SKIPPED if not is_live)
     report += ["", "## Skipped live sessions (not judged)", *(live or ["none"]),
                f"({dead} session files with no live process not listed)"]
+    if paths:  # stima-api#11284: every path says whether it acts; a shadow path never reads as closing anything
+        report += ["", "## Close paths (mode; candidates this round; acted)", *path_lines(paths)]
+    if alerts:
+        report += ["", "## Alerts", *[f"- {a}" for a in alerts]]
     if STATE_ROWS:
         report += ["", "## Session state (session_state.py, stima-api #7061)", "", *state_table()]
     if rounds:
@@ -2988,6 +3395,15 @@ def main(argv=None):
     out.write_text("\n".join(report) + "\n")
     print(f"session-reaper {mode}: {len(rows)} sessions, {reaped} reaped, "
           f"{len(failures)} verification failures; report {out}")
+    if paths:
+        print("session-reaper paths: " + "; ".join(f"{p}={m} {c} candidates {a} acted" for p, (m, c, a) in paths.items()))
+    for a in alerts:
+        print(f"session-reaper ALERT: {a}")
+    if due:
+        if live_run:
+            alert(cfg, due, "session-reaper: sessions are not being closed:")
+        else:
+            print("session-reaper: would alert (not the live policy run): " + "; ".join(due))
     if failures:
         alert(cfg, failures)
         return 1

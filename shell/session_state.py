@@ -240,17 +240,19 @@ def _state(s, rec, thr, own, person, unknown, ahead, dirty):
     return "DONE", why + ([f"idle {rec['idle_min']:.0f}>={thr:g}min"])
 
 
-def judge_all(r, sessions, cfg, now, workers=8):
+def judge_all(r, sessions, cfg, now, workers=8, deadline=None):
     """Judge every session, `workers` at a time (each claim may cost an oracle call; the reaper's caches are shared).
-    The sessions that can close go first, longest idle first, so a run cut short has read the ones that matter; the
-    records come back in the order of `sessions`."""
+    The sessions that can close go first, interactive ones (the only kind the reaper's tmux path closes) before
+    background ones, longest idle first, so a run cut short has read the ones that matter; the records come back in the
+    order of `sessions`. `deadline` (time.monotonic(), stima-api#11279): past it no judgement starts and every one still
+    running is abandoned, each an UNKNOWN `round-deadline` record (kept), so the round goes on to its report."""
     def key(i):
         s = sessions[i]
         try:
             closable = s.get("status") == "idle" and float(s.get("idle_min") or 0) >= r.idle_threshold(s, cfg)
         except Exception:  # judge() turns the same failure into an UNKNOWN record
             closable = True
-        return (0 if closable else 1, -float(s.get("idle_min") or 0))
+        return (0 if closable else 1, 1 if s.get("kind") == "bg" else 0, -float(s.get("idle_min") or 0))
     order = sorted(range(len(sessions)), key=key)
     out = [None] * len(sessions)
     limit = float(cfg.get("JUDGE_TIMEOUT_SECONDS") or 0) or None
@@ -273,6 +275,11 @@ def judge_all(r, sessions, cfg, now, workers=8):
     # one hung read cannot cost the round (cc-reaper#173).
     pending, live, threads = list(order), set(), {}
     while pending or live:
+        if deadline is not None and time.monotonic() > deadline:
+            with lock:
+                for i in [*live, *pending]:
+                    out[i] = done[i] if i in done else _timeout_record(sessions[i], r, cfg, "round-deadline")
+            break
         while pending and len(live) < max(1, workers):
             i = pending.pop(0)
             th = threading.Thread(target=work, args=(i,), daemon=True)

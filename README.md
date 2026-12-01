@@ -802,9 +802,30 @@ every 30 minutes from `com.cc-reaper.session-reaper` and calls no model. **It on
 the deployed config sets `APPLY=1`.**
 
 - **Considered:** sessions in `~/.claude/sessions/*.json` with `kind: interactive` and a `tmux`
-  pane that still holds the same pid and start time. Background sessions are never touched: every
-  live session it does not judge (`kind:bg`, `pane-missing`, ...) is an `unjudged` row with its idle
-  minutes and the reason.
+  pane that still holds the same pid and start time. The tmux path never closes a background
+  session: every live session it does not judge (`kind:bg`, `pane-missing`, ...) is an `unjudged`
+  row with its idle minutes and the reason. Background `loop #N` sessions have their own path,
+  `BG_STOP` (below).
+- **Idle clock:** `statusUpdatedAt`, except when only `/rename` or `/remote-control` (as typed by
+  rc-reconnect after an account switch) moved it: then the clock runs from the transcript's last real
+  record, and the rename's injected "The user named this session" reminder is not a prompt, so it
+  does not void `SESSION-DONE`. The report marks such rows `(since last activity; system input ignored)`.
+- **Close paths:** each round's report has a `Close paths` section and the launchd log a
+  `session-reaper paths:` line: every path (`IDLE`, `DONE_GRACE`, `STATE_DONE`, `ORACLE_NOT_MINE`,
+  `BARE_TMUX`, `BG_STOP`) with its mode, its candidates and what it acted on. A `shadow` path only
+  reports. Each shadow path is promoted to `apply` by its own clean-round counter
+  (`SHADOW_CLEAN_ROUNDS`).
+- **Background stop (`BG_STOP`, shadow by default):** a `claude --bg` worker in the daemon's roster
+  (pid and start time must match), named by `BG_STOP_NAMES`, not attached, pinned or protected,
+  whose job state is done or failed, blocked on a usage limit, or working with no update for
+  `BG_STOP_STALE_MINUTES`. At `apply` it is stopped with `claude stop <short>`, at most
+  `BG_STOP_MAX` a round; a spare is never in the roster and never touched.
+- **Alerts:** a session alive `DONE_ALERT_HOURS` after its `SESSION-DONE` with every claim closed,
+  two rounds in a row that closed nothing while there were candidates, or a shadow path with
+  candidates two rounds in a row: a `session-reaper ALERT:` log line every round, a notification and
+  a `TRACKING_ISSUE` comment at most every `ALERT_REPEAT_HOURS`.
+- **Oracle deadline:** no oracle read starts `ORACLE_DEADLINE_SECONDS` after the run began; the
+  sessions it was for are kept and the round still writes its report.
 - **Kept** when any gate holds; the report names it: `protected`, `status:<busy|shell>`,
   `idle:<n><threshold`, `shell-child`, `loop-pending`, `scheduled-task`, `waiting`,
   `claim-unknown`, `issue-open:#n`, `uncommitted:<worktree>`, `unpushed:<worktree>`,

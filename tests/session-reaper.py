@@ -20,6 +20,7 @@ spec = importlib.util.spec_from_file_location("session_reaper", SOURCE)
 reaper = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(reaper)
 reaper.held_checkbys = lambda *a: []  # no GitHub search here; test_session_reaper_oracle_gate.py covers it
+reaper.ROSTER = Path("/nonexistent/cc-reaper-test/roster.json")  # never the live daemon roster (stima-api#11279)
 
 CFG = dict(reaper.DEFAULTS, PROTECT="keep-* ci", IDLE_MINUTES="60", DISPATCH_FILE="")
 
@@ -1792,7 +1793,7 @@ class NoClaimDone(unittest.TestCase):
         self.assertFalse(hasattr(reaper, "noclaim_done"))
         self.assertNotIn("NOCLAIM_DONE", reaper.DEFAULTS)
         self.assertNotIn("NOCLAIM_DONE", reaper.SHADOW_SOURCES)
-        self.assertEqual(reaper.SHADOW_SOURCES, ("STATE_DONE", "ORACLE_NOT_MINE"))
+        self.assertEqual(reaper.SHADOW_SOURCES, ("STATE_DONE", "ORACLE_NOT_MINE", "DONE_GRACE", "BARE_TMUX", "BG_STOP"))
 
     def test_a_done_inbox_header_does_not_close_a_claim_less_session_and_nothing_reads_it(self):
         real_open = open
@@ -2501,6 +2502,15 @@ class RetiredStallMark(unittest.TestCase):
             keep = reaper.decide(session(), cfg)
         self.assertFalse([k for k in keep if str(k).startswith("stalled:")], keep)
         self.assertNotIn("STALL_MARK_DIR", reaper.DEFAULTS)
+
+
+# stima-api#11279's tests live in their own file; CI runs this one, so its test cases run here too.
+_done_close = importlib.util.spec_from_file_location(
+    "test_session_reaper_done_close", Path(__file__).resolve().parent / "test_session_reaper_done_close.py")
+_done_close_mod = importlib.util.module_from_spec(_done_close)
+_done_close.loader.exec_module(_done_close_mod)
+globals().update({f"DoneClose{k}": v for k, v in vars(_done_close_mod).items()
+                  if isinstance(v, type) and issubclass(v, unittest.TestCase) and v.__module__ == _done_close_mod.__name__})
 
 
 if __name__ == "__main__":
