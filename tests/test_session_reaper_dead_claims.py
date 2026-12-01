@@ -23,6 +23,7 @@ spec = importlib.util.spec_from_file_location("session_reaper_dead_claims", SOUR
 reaper = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(reaper)
 reaper.held_checkbys = lambda *a: []  # no GitHub search here; test_session_reaper_oracle_gate.py covers it
+reaper.ROSTER = Path("/nonexistent/cc-reaper-test/roster.json")  # never the live daemon roster (stima-api#11279)
 
 REPO = "theQuert/stima-api"
 NOW = 1794121000  # 2026-11-08T07:16:40Z

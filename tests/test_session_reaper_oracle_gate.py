@@ -47,6 +47,9 @@ WAIT_NO_CHECK_BY = ("delivery #4: pr-open -> wait merge-gate  [d]\n  wake: merge
                     "(AGENTS.md, \"Deferred checks\"). Do not poll.")
 DUE = "2026-11-03T06:00:00Z"
 CLAIM = {"createdAt": "2026-11-02T10:00:00Z", "body": f"Claimed by claude session {SID[:8]} (work)\n\nworking on it"}
+# stima-api#11279: a done line closes only once the card reads back closed or released; the done-line tests below give
+# the claim a release so they still test the gate they are about.
+RELEASED = {"createdAt": "2026-11-02T13:00:00Z", "body": f"Released by work session {SID} (reaped x); next: y"}
 CHECK = {"createdAt": "2026-11-02T12:00:00Z",
          "body": f"check-by {DUE}: merge-gate on the head pass-when: green on-fail: repair"}
 MINE_JSON = {"claimant": {"session": SID[:8], "name": "work", "harness": "claude"}, "pending_check_by": DUE,
@@ -237,8 +240,10 @@ class Gate(unittest.TestCase):
         due = dict(MINE_JSON, pending_check_by="", due_check="2026-11-18T05:00:00Z")
         self.assertEqual(held(["8741"], js=due, idx={"9843"})[0], ["check-by-open"])
         docs = [("apertis-ai/docs", "61")]
+        self.assertEqual(held(["9843"], claims=docs, owned=[{"path": Path("/w/d"), "marker": SID}],
+                              comments=(CLAIM, CHECK, RELEASED))[0], ["check-by-open"])
         self.assertEqual(held(["9843"], claims=docs, owned=[{"path": Path("/w/d"), "marker": SID}])[0],
-                         ["check-by-open"])
+                         ["card-open:#61", "check-by-open"])  # stima-api#11279: the open card keeps it too
 
     def test_a_busy_or_recently_idle_session_keeps(self):
         self.assertIn("status:busy", self.decide({"2": STOP}, status="busy")[0])
@@ -250,16 +255,20 @@ class Gate(unittest.TestCase):
 
     def test_done_line_session_at_a_stop_with_a_pending_check_by_keeps(self):
         # review P2-3: the not-mine stop still runs checkby_state()
-        keep, s = self.decide({"2": STOP}, last_text="SESSION-DONE: handed to the founder", checkby="OPEN")
+        keep, _ = self.decide({"2": STOP}, last_text="SESSION-DONE: handed to the founder", checkby="CLEAR")
+        self.assertEqual(keep, ["card-open:#2"])  # stima-api#11279: the card is still open and not released
+        keep, s = self.decide({"2": STOP}, last_text="SESSION-DONE: handed to the founder", checkby="OPEN",
+                              comments=(CLAIM, CHECK, RELEASED))
         self.assertEqual(keep, ["check-by-open"])
         self.assertFalse(s.get("oracle_not_mine"))
-        keep, s = self.decide({"2": STOP}, last_text="SESSION-DONE: handed to the founder", checkby="CLEAR")
+        keep, s = self.decide({"2": STOP}, last_text="SESSION-DONE: handed to the founder", checkby="CLEAR",
+                              comments=(CLAIM, CHECK, RELEASED))
         self.assertEqual(keep, [])
         self.assertTrue(s["oracle_not_mine"])
-        keep, s = self.decide({"2": WAIT_CHECK_BY}, last_text="SESSION-DONE: x",
+        keep, s = self.decide({"2": WAIT_CHECK_BY}, last_text="SESSION-DONE: x", comments=(CLAIM, CHECK, RELEASED),
                               checkby=lambda r, n, c: self.fail("the brief names the check-by"))
         self.assertEqual(keep, [])
-        keep, _ = self.decide({"2": AGENT}, last_text="SESSION-DONE: x", checkby="OPEN")
+        keep, _ = self.decide({"2": AGENT}, last_text="SESSION-DONE: x", checkby="OPEN", comments=(CLAIM, CHECK, RELEASED))
         self.assertEqual(keep, ["check-by-open"])
 
     def test_off_and_shadow_keep(self):

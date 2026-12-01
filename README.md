@@ -802,9 +802,35 @@ every 30 minutes from `com.cc-reaper.session-reaper` and calls no model. **It on
 the deployed config sets `APPLY=1`.**
 
 - **Considered:** sessions in `~/.claude/sessions/*.json` with `kind: interactive` and a `tmux`
-  pane that still holds the same pid and start time. Background sessions are never touched: every
-  live session it does not judge (`kind:bg`, `pane-missing`, ...) is an `unjudged` row with its idle
-  minutes and the reason.
+  pane that still holds the same pid and start time. The tmux path never closes a background
+  session: every live session it does not judge (`kind:bg`, `pane-missing`, ...) is an `unjudged`
+  row with its idle minutes and the reason. Background `loop #N` sessions have their own path,
+  `BG_STOP` (below).
+- **Idle clock:** `statusUpdatedAt`, except when only `/rename` or `/remote-control` (as typed by
+  rc-reconnect after an account switch) moved it: then the clock runs from the transcript's last real
+  record, and the rename's injected "The user named this session" reminder is not a prompt, so it
+  does not void `SESSION-DONE`. The report marks such rows `(since last activity; system input ignored)`.
+- **Close paths:** each round's report has a `Close paths` section and the launchd log a
+  `session-reaper paths:` line: every path (`IDLE`, `DONE_GRACE`, `STATE_DONE`, `ORACLE_NOT_MINE`,
+  `BARE_TMUX`, `BG_STOP`, and `EXITING_SHELL` for the bare shell an unconfirmed `exiting` record
+  left) with its mode, its candidates and what it acted on. A `shadow` path only
+  reports. Each shadow path is promoted to `apply` by its own clean-round counter
+  (`SHADOW_CLEAN_ROUNDS`).
+- **Background stop (`BG_STOP`, shadow by default):** a `claude --bg` worker in the daemon's roster
+  (pid and start time must match), named by `BG_STOP_NAMES`, not attached, pinned or protected,
+  whose job state is done or failed or blocked on a usage limit, with nothing in flight (no
+  background task, no queued prompt, tempo not `active`; no `inFlight` field is unknown) and an idle
+  REPL session file whose pid and start time still match the roster. A `working`
+  job is never stopped. At `apply` each is judged again from a fresh roster, job state and `ps`, then
+  stopped with `claude stop <short>`, at most `BG_STOP_MAX` a round; a spare is never in the roster
+  and never touched. `BARE_TMUX` likewise re-reads tmux right before each close.
+- **Alerts:** a session alive `DONE_ALERT_HOURS` after its `SESSION-DONE` with every claim closed
+  (or, with no card open, one card unreadable for `DONE_ALERT_HOURS`),
+  two rounds in a row in which the acting paths had candidates and closed none, or a shadow path with
+  candidates two rounds in a row: a `session-reaper ALERT:` log line every round, a notification and
+  a `TRACKING_ISSUE` comment at most every `ALERT_REPEAT_HOURS`.
+- **Oracle deadline:** no oracle read starts `ORACLE_DEADLINE_SECONDS` after the run began; the
+  sessions it was for are kept and the round still writes its report.
 - **Kept** when any gate holds; the report names it: `protected`, `status:<busy|shell>`,
   `idle:<n><threshold`, `shell-child`, `loop-pending`, `scheduled-task`, `waiting`,
   `claim-unknown`, `issue-open:#n`, `uncommitted:<worktree>`, `unpushed:<worktree>`,
@@ -815,7 +841,12 @@ the deployed config sets `APPLY=1`.**
   whose pane tree (the pane's process, everything below it, and claude's own descendants) holds one is
   kept, and reap and the recovery of an `exiting` record re-check it before typing or killing.
 - **Done** means the latest assistant text has a `SESSION-DONE: <summary>` line or says the topic
-  is finished, or every issue the session claimed is closed. Claims come from worktrees whose
+  is finished, or every issue the session claimed is closed. A done line closes a claimed session only
+  once every claimed issue reads back closed, or released by this session's `Released by` comment
+  newer than its claim (`card-open:#n`, `card-unknown:#n` otherwise). A pull request merged or closed
+  is closed. A number GitHub has no issue for in another repo is read as that `CHECKBY_REPO` issue (a
+  `claude/<n>-x` branch in a cc-reaper worktree); missing there too, it is no card. A failed read is
+  remembered for the run and cut to the oracle deadline. Claims come from worktrees whose
   `claude-task-worktree` marker names the session; the issue number is read from the branch.
 - **Reap:** first it re-checks that the session file is unchanged since the sweep read it, that
   claude is the pane's foreground process, and that the current tmux name is not protected.

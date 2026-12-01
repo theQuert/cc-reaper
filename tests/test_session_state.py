@@ -25,6 +25,7 @@ def load(name, path):
 
 reaper = load("session_reaper", ROOT / "shell" / "session-reaper.py")
 ss = load("session_state", ROOT / "shell" / "session_state.py")
+reaper.ROSTER = Path("/nonexistent/cc-reaper-test/roster.json")  # never the live daemon roster (stima-api#11279)
 REAL = json.loads((ROOT / "tests" / "fixtures" / "delivery-state-briefs.json").read_text())
 REPO = "theQuert/stima-api"
 CFG = dict(reaper.DEFAULTS, IDLE_MINUTES="60", DONE_GRACE_MINUTES="5",
