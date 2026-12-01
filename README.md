@@ -819,11 +819,13 @@ the deployed config sets `APPLY=1`.**
 - **Background stop (`BG_STOP`, shadow by default):** a `claude --bg` worker in the daemon's roster
   (pid and start time must match), named by `BG_STOP_NAMES`, not attached, pinned or protected,
   whose job state is done or failed or blocked on a usage limit, with nothing in flight (no
-  background task, no queued prompt, tempo not `active`) and an idle REPL session file. A `working`
+  background task, no queued prompt, tempo not `active`; no `inFlight` field is unknown) and an idle
+  REPL session file whose pid and start time still match the roster. A `working`
   job is never stopped. At `apply` each is judged again from a fresh roster, job state and `ps`, then
   stopped with `claude stop <short>`, at most `BG_STOP_MAX` a round; a spare is never in the roster
   and never touched. `BARE_TMUX` likewise re-reads tmux right before each close.
-- **Alerts:** a session alive `DONE_ALERT_HOURS` after its `SESSION-DONE` with every claim closed,
+- **Alerts:** a session alive `DONE_ALERT_HOURS` after its `SESSION-DONE` with every claim closed
+  (or, with no card open, one card unreadable for `DONE_ALERT_HOURS`),
   two rounds in a row in which the acting paths had candidates and closed none, or a shadow path with
   candidates two rounds in a row: a `session-reaper ALERT:` log line every round, a notification and
   a `TRACKING_ISSUE` comment at most every `ALERT_REPEAT_HOURS`.
@@ -841,7 +843,10 @@ the deployed config sets `APPLY=1`.**
 - **Done** means the latest assistant text has a `SESSION-DONE: <summary>` line or says the topic
   is finished, or every issue the session claimed is closed. A done line closes a claimed session only
   once every claimed issue reads back closed, or released by this session's `Released by` comment
-  newer than its claim (`card-open:#n`, `card-unknown:#n` otherwise). Claims come from worktrees whose
+  newer than its claim (`card-open:#n`, `card-unknown:#n` otherwise). A pull request merged or closed
+  is closed. A number GitHub has no issue for in another repo is read as that `CHECKBY_REPO` issue (a
+  `claude/<n>-x` branch in a cc-reaper worktree); missing there too, it is no card. A failed read is
+  remembered for the run and cut to the oracle deadline. Claims come from worktrees whose
   `claude-task-worktree` marker names the session; the issue number is read from the branch.
 - **Reap:** first it re-checks that the session file is unchanged since the sweep read it, that
   claude is the pane's foreground process, and that the current tmux name is not protected.

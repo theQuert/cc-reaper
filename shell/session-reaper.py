@@ -437,6 +437,7 @@ def branch_issue(branch, repo, checkby):
 
 
 _issue_cache = {}
+_issue_missing = set()  # (repo, number) GitHub answered with no such issue or pull request: a definite answer
 _issue_tried = set()
 _issue_fallbacks = [0]
 ISSUE_BATCH = 50  # aliases per GraphQL request
@@ -479,6 +480,7 @@ def batch_issue_states(refs):
                     _issue_cache[(repo, n)] = v["state"]
                 elif v is None:
                     _issue_cache[(repo, n)] = "UNKNOWN"  # GitHub has no such issue or pull request
+                    _issue_missing.add((repo, n))
 
 
 def issue_state(repo, num):
@@ -843,21 +845,24 @@ _claim_cache = {}
 _comments_cache = {}
 
 
-def issue_comments(repo, num):
+def issue_comments(repo, num, cfg=None):
     """The issue's comments from one `gh issue view` per issue and run, however many sessions ask; None when gh
-    could not say."""
+    could not say. A failure is remembered for the run as well (stima-api#11279): every _decide() trial and
+    done_alive() asks again, and each uncached failure could wait 60 s. With `cfg`, the read is also cut to the
+    oracle deadline (ORACLE_DEADLINE_SECONDS) and not started past it."""
     key = (repo, num)
     if key not in _comments_cache:
-        rc, out = run(["gh", "issue", "view", str(num), "-R", repo, "--json", "comments",
-                       "-q", ".comments"], 60)
-        try:
-            if rc != 0:
-                raise ValueError(rc)
-            comments = json.loads(out)
+        timeout = 60 if cfg is None else oracle_timeout(cfg, 60)
+        comments = None
+        if timeout:
+            rc, out = run(["gh", "issue", "view", str(num), "-R", repo, "--json", "comments",
+                           "-q", ".comments"], timeout)
+            try:
+                comments = json.loads(out) if rc == 0 else None
+            except (ValueError, TypeError):
+                comments = None
             if not isinstance(comments, list):
-                raise ValueError("shape")
-        except (ValueError, TypeError):
-            return None  # not cached: a later ask retries
+                comments = None
         _comments_cache[key] = comments
     return _comments_cache[key]
 
@@ -1904,7 +1909,7 @@ def _decide(s, cfg, now=None):
             # stima-api#11279: a done reply closes only once every claimed card reads back closed (or released by
             # this session); an open card keeps it, and one gh cannot read keeps it as unknown.
             for r, n in s["claims"]:
-                card = claim_card_state(r, n, s["sid"])
+                card = claim_card_state(r, n, s["sid"], cfg)
                 if card == "open":
                     keep.append(f"card-open:#{n}")
                 elif card == "unknown":
@@ -2312,16 +2317,23 @@ def claims_session(body, sid):
 RELEASED_BY_RE = re.compile(r"\A\s*Released by[^\n]*?session\s+`?([0-9a-f]{8,}(?:-[0-9a-f-]+)?)`?", re.I)
 
 
-def claim_card_state(repo, num, sid):
-    """closed, released, open or unknown: the claimed issue read back before a close (stima-api#11279, Leo:
+def claim_card_state(repo, num, sid, cfg):
+    """closed, released, open, unknown or none: the claimed issue read back before a close (stima-api#11279, Leo:
     「關前 REST 讀回卡 closed」). `released`: an open issue whose newest `Released by ... session <id>` first line for this
-    session is newer than its newest claim for it. Anything gh cannot say is unknown, which keeps the session."""
+    session is newer than its newest claim for it. A pull request MERGED or CLOSED is closed. A number GitHub has no
+    issue for in another repo is the CHECKBY_REPO card of that number (branch `claude/11279-x` in a cc-reaper
+    worktree); missing there too, it is no card (`none`). Anything gh cannot say is unknown, which keeps the session."""
+    home = cfg.get("CHECKBY_REPO") or ""
     state = issue_state(repo, num)
-    if state == "CLOSED":
+    if (repo, str(num)) in _issue_missing and home and repo != home:
+        repo, state = home, issue_state(home, num)
+    if (repo, str(num)) in _issue_missing:
+        return "none"
+    if state in ("CLOSED", "MERGED"):
         return "closed"
     if state != "OPEN":
         return "unknown"
-    comments = issue_comments(repo, num)
+    comments = issue_comments(repo, num, cfg)
     if comments is None:
         return "unknown"
     bodies = [str(c.get("body") or "") for c in comments if isinstance(c, dict)]
@@ -3028,7 +3040,7 @@ def bg_judge(short, worker, job, table, attach, cfg, now):
         return "", "never-kill"
     # Work the state word does not show (2026-12-02, live): `loop #7823` sat `working` for hours with tempo `active` and
     # inFlight {"tasks": 1, "kinds": ["local_bash"]}, a background `gh run watch`; a `done` job can have a prompt queued.
-    flight = job.get("inFlight", {})
+    flight = job.get("inFlight")  # absent is unknown, not idle
     if not isinstance(flight, dict):
         return "", "unknown:inFlight"
     try:
@@ -3043,6 +3055,9 @@ def bg_judge(short, worker, job, table, attach, cfg, now):
     # The REPL's own session file (~/.claude/sessions/<replPid>.json) must say idle too, when the roster names one.
     repl = worker.get("replPid")
     if repl is not None:
+        rstart = " ".join(str(worker.get("replProcStart") or "").split())
+        if not isinstance(repl, int) or repl not in table or table[repl][1] != rstart:
+            return "", "unknown:repl-pid-or-start-changed"  # a reused pid's session file is another session's
         try:
             sf = json.loads((SESSIONS_DIR / f"{int(repl)}.json").read_text())
             status = sf.get("status") if isinstance(sf, dict) else None
@@ -3157,9 +3172,11 @@ def path_lines(rows):
             for p, (m, c, a) in rows.items()]
 
 
-def done_alive(seen, cfg, now):
+def done_alive(seen, cfg, now, unknown=None):
     """`tmux (sid)` of interactive sessions alive DONE_ALERT_HOURS after their own SESSION-DONE reply (nobody prompted
-    them since) with every claim CLOSED, not PROTECT: the sessions this reaper exists to close."""
+    them since) with every claim CLOSED, not PROTECT: the sessions this reaper exists to close. Such a session whose
+    cards include one gh cannot read (and none open) goes to `unknown` {key: label} instead: round_alerts() alerts
+    once that card has stayed unknown DONE_ALERT_HOURS, or a card-unknown keep would hold it forever unseen."""
     hours = float(cfg.get("DONE_ALERT_HOURS") or DEFAULTS["DONE_ALERT_HOURS"])
     out = []
     for s, _, outcome in seen:
@@ -3168,12 +3185,18 @@ def done_alive(seen, cfg, now):
             continue
         if not said_done(s) or now - (s.get("text_at") or now) < hours * 3600:
             continue
-        if all(claim_card_state(r, n, s["sid"]) in ("closed", "released") for r, n in s.get("claims") or ()):
-            out.append(f"{s['tmux']} ({s['sid'][:8]}, SESSION-DONE {(now - s['text_at']) / 3600:.1f} h ago)")
+        cards = {(r, n): claim_card_state(r, n, s["sid"], cfg) for r, n in s.get("claims") or ()}
+        label = f"{s['tmux']} ({s['sid'][:8]}, SESSION-DONE {(now - s['text_at']) / 3600:.1f} h ago)"
+        if all(c in ("closed", "released", "none") for c in cards.values()):
+            out.append(label)
+        elif unknown is not None and "open" not in cards.values():
+            for (r, n), c in cards.items():
+                if c == "unknown":
+                    unknown[f"{s['sid']} {r}#{n}"] = f"{label} card {r}#{n}"
     return out
 
 
-def round_alerts(cfg, rows, alive_done, sdir, now, persist):
+def round_alerts(cfg, rows, alive_done, sdir, now, persist, unknown=None):
     """(alert lines this round, the ones due to send). The streak counters live in sdir/ALERTS_FILE and move only when
     `persist` (the live policy's own run); a preview judges this round alone. Each alert is sent again at most every
     ALERT_REPEAT_HOURS while it holds; the lines are logged every round."""
@@ -3192,7 +3215,14 @@ def round_alerts(cfg, rows, alive_done, sdir, now, persist):
     shadow = data.get("shadow_streak") if isinstance(data.get("shadow_streak"), dict) else {}
     shadow = {p: int(shadow.get(p) or 0) + 1 for p, (m, c, _) in rows.items()
               if p in SHADOW_SOURCES and m == "shadow" and c}
+    hours = float(cfg.get("DONE_ALERT_HOURS") or DEFAULTS["DONE_ALERT_HOURS"])
+    since = data.get("card_unknown_since") if isinstance(data.get("card_unknown_since"), dict) else {}
+    since = {k: since[k] if isinstance(since.get(k), (int, float)) else now for k in unknown or {}}
+    stale = [unknown[k] for k in sorted(since) if now - since[k] >= hours * 3600]
     lines = {}
+    if stale:
+        lines["card-unknown"] = (f"{len(stale)} card(s) unreadable over {cfg.get('DONE_ALERT_HOURS') or 2} h on "
+                                 f"sessions done since: {', '.join(stale)}")
     if alive_done:
         lines["done-alive"] = (f"{len(alive_done)} session(s) alive over {cfg.get('DONE_ALERT_HOURS') or 2} h after "
                                f"SESSION-DONE with every claim closed: {', '.join(alive_done)}")
@@ -3206,7 +3236,7 @@ def round_alerts(cfg, rows, alive_done, sdir, now, persist):
     repeat = float(cfg.get("ALERT_REPEAT_HOURS") or DEFAULTS["ALERT_REPEAT_HOURS"]) * 3600
     due = [k for k in lines if not isinstance(sent.get(k), (int, float)) or now - sent[k] >= repeat]
     if persist:
-        data.update(zero_streak=zero, shadow_streak=shadow,
+        data.update(zero_streak=zero, shadow_streak=shadow, card_unknown_since=since,
                     sent={**{k: v for k, v in sent.items() if k in lines}, **{k: now for k in due}})
         sdir.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
@@ -3442,7 +3472,8 @@ def main(argv=None):
     try:
         if not args.only:
             paths = path_rows(cfg, apply and live_run, seen, bare, bare_closed, bg, bg_stopped, exiting_closed)
-            alerts, due = round_alerts(cfg, paths, done_alive(seen, cfg, now), sdir, now, live_run)
+            unknown = {}
+            alerts, due = round_alerts(cfg, paths, done_alive(seen, cfg, now, unknown), sdir, now, live_run, unknown)
     except Exception as e:  # an alert that could not be judged is reported, never a reason to drop the report
         failures.append(f"alerts: {type(e).__name__}: {e}")
     signal.alarm(0)

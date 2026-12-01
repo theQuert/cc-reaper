@@ -8,6 +8,8 @@ Each class is one root cause; every test here fails on the reaper before #11279:
 - OracleDeadline: a slow oracle made the round time out; now a deadline keeps the rest and the round reports.
 - Alerts: alive-after-done and zero-reap streaks, and a shadow path never reads as acting (#11284).
 - BackgroundStop: the `loop #N` background sessions, judged from the daemon roster and the job state only.
+- CardReadBack (review of 31112c1): a claim on another repo's number, a pull request, a card unreadable for hours,
+  and a failed comment read asked again by every decide trial.
 Run: python3 -I -B tests/test_session_reaper_done_close.py
 """
 import importlib.util
@@ -34,7 +36,8 @@ reaper = load("session_reaper_done_close", ROOT / "shell" / "session-reaper.py")
 ss = load("session_state_done_close", ROOT / "shell" / "session_state.py")
 reaper.held_checkbys = lambda *a: []  # no GitHub search here
 reaper.ROSTER = Path("/nonexistent/cc-reaper-test/roster.json")  # never the live daemon roster
-reaper.issue_comments = lambda repo, num: []  # no GitHub read here
+REAL_ISSUE_COMMENTS = reaper.issue_comments  # CardReadBack tests the reader itself
+reaper.issue_comments = lambda repo, num, cfg=None: []  # no GitHub read here
 CFG = dict(reaper.DEFAULTS, PROTECT="keep-* ci", IDLE_MINUTES="60", DISPATCH_FILE="")
 NOW = 1_800_000_000.0
 
@@ -374,11 +377,17 @@ class BackgroundStop(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+    IDLE = {"tasks": 0, "queued": 0, "kinds": [], "drainableMonitors": 0}
+
     def job(self, short, pid, name, state, needs="", updated=NOW - 60, repl=None, repl_status="idle", **extra):
         self.workers[short] = {"pid": pid, "procStart": self.START, "sessionId": f"{short}-0000-sid",
                                "dispatch": {"source": "shell"}}
+        extra.setdefault("inFlight", self.IDLE)
+        if extra["inFlight"] is None:
+            del extra["inFlight"]
         if repl is not None:  # the REPL's session file, ~/.claude/sessions/<replPid>.json
-            self.workers[short]["replPid"] = repl
+            self.workers[short].update(replPid=repl, replProcStart=self.START)
+            self.table[repl] = (pid, " ".join(self.START.split()), "claude --bg-repl")
             (self.d / "sessions").mkdir(exist_ok=True)
             if repl_status is not None:
                 (self.d / "sessions" / f"{repl}.json").write_text(json.dumps({"kind": "bg", "status": repl_status}))
@@ -452,6 +461,19 @@ class BackgroundStop(unittest.TestCase):
         self.job("d0000001", 401, "loop #9", "done", tempo="idle", inFlight=idle, repl=779)
         self.assertIn("d0000001", [s for s, _, _ in self.candidates()[0]])  # nothing in flight, session idle
 
+    def test_no_in_flight_field_or_a_reused_repl_pid_is_unknown(self):
+        # Review of 31112c1: a job without inFlight was read as idle, and sessions/<replPid>.json was trusted even
+        # when that pid now belongs to another process (its idle file would be another session's).
+        self.job("e0000001", 501, "loop #1", "done", tempo="idle", inFlight=None)
+        self.job("e0000002", 502, "loop #2", "done", tempo="idle", repl=880)
+        self.table[880] = (1, "Wed Dec 2 00:00:00 2026", "something else")  # the REPL pid was reused
+        self.job("e0000003", 503, "loop #3", "done", tempo="idle", repl=881)
+        del self.table[881]  # the REPL is gone
+        self.assertEqual(self.candidates()[0], [])
+        judge = [reaper.bg_judge(s, self.workers[s], reaper.read_job(self.cfg, s), self.table, set(), self.cfg, NOW)
+                 for s in ("e0000001", "e0000002", "e0000003")]
+        self.assertEqual(judge, [("", "unknown:inFlight")] + [("", "unknown:repl-pid-or-start-changed")] * 2)
+
     def test_a_candidate_that_changed_since_the_read_is_not_stopped(self):
         found = [("b0", "loop #0", "state done"), ("b1", "loop #1", "state done")]
         again = {"b0": ([], {"b0": "loop #0"}), "b1": ([("b1", "loop #1", "state done")], {"b1": "loop #1"})}
@@ -498,6 +520,132 @@ class ActAtCloseTime(unittest.TestCase):
         with mock.patch.object(reaper, "ORACLE_SKIPPED_LOCK", lock), mock.patch.object(reaper, "RUN_START", 0.0):
             self.assertEqual(reaper.oracle_timeout(dict(CFG, ORACLE_DEADLINE_SECONDS="1"), 60), 0)
         lock.__enter__.assert_called_once()
+
+
+class CardReadBack(unittest.TestCase):
+    """Review of 31112c1: claim_card_state() read a cc-reaper branch's number as a card that never exists, a merged
+    pull request as unknown, and kept asking gh after a failed comment read (each ask up to 60 s, unbounded)."""
+
+    SID = "0123abcd-0000-4000-8000-000000000000"
+    CFG = dict(CFG, CHECKBY_REPO="theQuert/stima-api", DONE_GRACE="shadow")
+
+    def setUp(self):
+        for c in (reaper._issue_cache, reaper._issue_missing, reaper._issue_tried, reaper._comments_cache):
+            c.clear()
+            self.addCleanup(c.clear)
+        reaper._issue_fallbacks[0] = 0
+        self.graph = {}  # repo -> {number: state or None (no such issue)}
+        self.comment_reads = []
+        for name, value in (("issue_comments", REAL_ISSUE_COMMENTS), ("RUN_START", time.monotonic())):
+            patcher = mock.patch.object(reaper, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def run_gh(self, cmd, timeout=30, cwd=None):
+        if cmd[:3] == ["gh", "api", "graphql"]:
+            repo = "/".join(a.split("=", 1)[1] for a in cmd if a.startswith(("o=", "n=")))
+            got = self.graph.get(repo, {})
+            nums = [m for m in got if f"i{m}:" in cmd[-1]]
+            return 0, json.dumps({"data": {"repository": {f"i{n}": (None if got[n] is None else {"state": got[n]})
+                                                          for n in nums}}})
+        if cmd[:3] == ["gh", "issue", "view"] and "comments" in cmd:
+            self.comment_reads.append(timeout)
+            return 1, ""  # gh failing (rate limit, network)
+        return 1, ""
+
+    def card(self, repo, num):
+        with mock.patch.object(reaper, "run", side_effect=self.run_gh):
+            return reaper.claim_card_state(repo, num, self.SID, self.CFG)
+
+    def test_a_number_missing_in_another_repo_is_the_checkby_repo_card_or_no_card(self):
+        # branch_issue('claude/11279-reaper-done-close', cc-reaper) names theQuert/cc-reaper#11279, which is a 404.
+        self.assertEqual(reaper.branch_issue("claude/11279-reaper-done-close", "theQuert/cc-reaper",
+                                             "theQuert/stima-api"), ("theQuert/cc-reaper", "11279"))
+        self.graph = {"theQuert/cc-reaper": {"11279": None, "40": None},
+                      "theQuert/stima-api": {"11279": "CLOSED", "40": None}}
+        self.assertEqual(self.card("theQuert/cc-reaper", "11279"), "closed")
+        self.assertEqual(self.card("theQuert/cc-reaper", "40"), "none")  # missing in both: not a card
+        reaper._issue_cache.clear(), reaper._issue_missing.clear(), reaper._issue_tried.clear()
+        self.graph["theQuert/stima-api"]["11279"] = "OPEN"
+        self.assertEqual(self.card("theQuert/cc-reaper", "11279"), "unknown")  # open there, comments unreadable
+        self.graph = {"theQuert/stima-api": {"77": None}}
+        self.assertEqual(self.card("theQuert/stima-api", "77"), "none")
+
+    def test_a_merged_or_closed_pull_request_is_a_closed_card(self):
+        self.graph = {"theQuert/cc-reaper": {"190": "MERGED", "191": "CLOSED", "192": "OPEN"}}
+        self.assertEqual([self.card("theQuert/cc-reaper", n) for n in ("190", "191", "192")],
+                         ["closed", "closed", "unknown"])
+
+    def test_a_read_failure_is_unknown_not_missing(self):
+        self.graph = {}  # the graphql call answers nothing for the number; the single fallback fails too
+        self.assertEqual(self.card("theQuert/cc-reaper", "5"), "unknown")
+
+    def session(self, idle_min, claims):
+        return {"tmux": "w", "name": "w", "sid": self.SID, "status": "idle", "idle_min": idle_min, "bg_shells": [],
+                "loop": False, "crons": 0, "scheduled": False, "asking": False, "kind": "interactive",
+                "last_text": "SESSION-DONE: shipped", "text_at": time.time() - 3 * 3600, "prompt_at": 0,
+                "claims": claims, "owned": []}
+
+    def decide_and_alert(self, claims):
+        with mock.patch.object(reaper, "run", side_effect=self.run_gh), \
+             mock.patch.object(reaper, "oracle_brief", return_value=None), \
+             mock.patch.object(reaper, "checkby_state", return_value="CLEAR"), \
+             mock.patch.object(reaper, "worktree_state", return_value=[]):
+            keep = reaper.decide(self.session(90, claims), self.CFG)
+            reaper.decide(self.session(30, claims), self.CFG)  # the DONE_GRACE trial asks again
+            unknown = {}
+            alive = reaper.done_alive([(self.session(90, claims), keep, "keep")], self.CFG, time.time(), unknown)
+        return keep, alive, unknown
+
+    def test_a_failed_comment_read_is_made_once_per_card_and_run(self):
+        claims = [("theQuert/stima-api", "2"), ("theQuert/stima-api", "3")]
+        self.graph = {"theQuert/stima-api": {"2": "OPEN", "3": "OPEN"}}
+        keep, alive, unknown = self.decide_and_alert(claims)
+        self.assertIn("card-unknown:#2", keep)
+        self.assertIn("card-unknown:#3", keep)
+        self.assertEqual(len(self.comment_reads), 2)  # was 7: 4 for the decide, 2 for the trial, 1 for done_alive
+        self.assertTrue(all(0 < t <= 60 for t in self.comment_reads))
+        self.assertEqual((alive, sorted(unknown)), ([], [f"{self.SID} theQuert/stima-api#2",
+                                                         f"{self.SID} theQuert/stima-api#3"]))
+
+    def test_no_comment_read_starts_past_the_oracle_deadline(self):
+        self.graph = {"theQuert/stima-api": {"2": "OPEN"}}
+        with mock.patch.object(reaper, "RUN_START", time.monotonic() - 10_000), \
+             mock.patch.object(reaper, "run", side_effect=self.run_gh):
+            self.assertEqual(reaper.claim_card_state("theQuert/stima-api", "2", self.SID, self.CFG), "unknown")
+        self.assertEqual(self.comment_reads, [])
+
+    def test_a_cross_repo_branch_number_that_is_no_card_does_not_hold_a_done_session(self):
+        self.graph = {"theQuert/cc-reaper": {"40": None}, "theQuert/stima-api": {"40": None}}
+        keep, alive, _ = self.decide_and_alert([("theQuert/cc-reaper", "40")])
+        self.assertFalse([k for k in keep if k.startswith("card-")])
+        self.assertEqual(len(alive), 1)
+
+    def test_a_card_unknown_for_done_alert_hours_alerts(self):
+        sdir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, sdir)
+        self.graph = {"theQuert/stima-api": {"2": "OPEN"}}
+        _, alive, unknown = self.decide_and_alert([("theQuert/stima-api", "2")])
+        self.assertEqual(alive, [])
+        lines, due = reaper.round_alerts(self.CFG, {}, alive, sdir, NOW, True, unknown)
+        self.assertEqual((lines, due), ([], []))  # first seen unreadable: a transient gh failure is not paged
+        lines, _ = reaper.round_alerts(self.CFG, {}, alive, sdir, NOW + 3600, True, unknown)
+        self.assertEqual(lines, [])
+        lines, due = reaper.round_alerts(self.CFG, {}, alive, sdir, NOW + 2 * 3600, True, unknown)
+        self.assertEqual(len(due), 1)
+        self.assertIn("card(s) unreadable over 2 h", due[0])
+        self.assertIn("theQuert/stima-api#2", due[0])
+        lines, _ = reaper.round_alerts(self.CFG, {}, alive, sdir, NOW + 3 * 3600, True, {})  # readable again
+        lines, _ = reaper.round_alerts(self.CFG, {}, alive, sdir, NOW + 4 * 3600, True, unknown)
+        self.assertEqual(lines, [])  # the clock starts over
+        self.graph = {"theQuert/stima-api": {"2": "OPEN", "3": "OPEN"}}
+        reaper._issue_cache.clear(), reaper._issue_tried.clear()
+        cards = {"2": "unknown", "3": "open"}
+        with mock.patch.object(reaper, "claim_card_state", side_effect=lambda r, n, sid, cfg: cards[n]):
+            unknown = {}
+            reaper.done_alive([(self.session(90, [("theQuert/stima-api", "2"), ("theQuert/stima-api", "3")]), [],
+                                "keep")], self.CFG, time.time(), unknown)
+        self.assertEqual(unknown, {})  # an open card is a reason to stay, not a fault
 
 
 if __name__ == "__main__":

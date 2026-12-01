@@ -22,7 +22,7 @@ spec.loader.exec_module(reaper)
 reaper.held_checkbys = lambda *a: []  # no GitHub search here; test_session_reaper_oracle_gate.py covers it
 reaper.ROSTER = Path("/nonexistent/cc-reaper-test/roster.json")  # never the live daemon roster (stima-api#11279)
 REAL_ISSUE_COMMENTS = reaper.issue_comments  # ClaimTime and BatchIssueState test the reader itself
-reaper.issue_comments = lambda repo, num: []  # no GitHub read here; a test that needs comments patches it
+reaper.issue_comments = lambda repo, num, cfg=None: []  # no GitHub read here; a test that needs comments patches it
 
 CFG = dict(reaper.DEFAULTS, PROTECT="keep-* ci", IDLE_MINUTES="60", DISPATCH_FILE="")
 
@@ -400,7 +400,7 @@ class DoneCheckBy(unittest.TestCase):
         kw.setdefault("name", "ops-dispatch")
         kw.setdefault("claims", [("o/r", "2")])
         with mock.patch.object(reaper, "issue_state", side_effect=lambda r, n: self.state), \
-             mock.patch.object(reaper, "issue_comments", side_effect=lambda r, n: self.comments), \
+             mock.patch.object(reaper, "issue_comments", side_effect=lambda r, n, cfg=None: self.comments), \
              mock.patch.object(reaper, "oracle_brief", return_value=None), \
              mock.patch.object(reaper, "checkby_state", side_effect=lambda r, n, c: self.checkby), \
              mock.patch.object(reaper, "claim_time", side_effect=lambda r, n, sid: self.claim), \
@@ -531,7 +531,8 @@ class BatchIssueState(unittest.TestCase):
     """One GraphQL call per repo answers every claimed issue (stima-api #6477); a failure falls back, bounded."""
 
     def setUp(self):
-        for c in (reaper._issue_cache, reaper._issue_tried, reaper._comments_cache, reaper._claim_cache):
+        for c in (reaper._issue_cache, reaper._issue_missing, reaper._issue_tried, reaper._comments_cache,
+                  reaper._claim_cache):
             c.clear()
         reaper._issue_fallbacks[0] = 0
         patcher = mock.patch.object(reaper, "issue_comments", REAL_ISSUE_COMMENTS)
