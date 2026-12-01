@@ -48,6 +48,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 import types
 from concurrent.futures import ThreadPoolExecutor
@@ -133,21 +134,21 @@ DEFAULTS = {
     "ORACLE_DEADLINE_SECONDS": "900",
     # stima-api#11279 alerts (alert(): a notification, a TRACKING_ISSUE comment, a log line and a report section), each
     # sent again at most every ALERT_REPEAT_HOURS while it holds: a session alive DONE_ALERT_HOURS after its own
-    # SESSION-DONE with every claim closed; 2 rounds in a row that closed nothing while a path had candidates; a shadow
-    # path with candidates 2 rounds in a row (it reports, it does not act).
+    # SESSION-DONE with every claim closed; 2 rounds in a row in which the acting paths had candidates and closed
+    # none; a shadow path with candidates 2 rounds in a row (it reports, it does not act).
     "DONE_ALERT_HOURS": "2",
     "ALERT_REPEAT_HOURS": "6",
     # stima-api#11279: background (`kind:bg`) sessions the daemon keeps alive. `shadow` lists `would stop`, `apply` runs
     # `claude stop <short>` (the transcript stays; never a signal), `off` neither. Only a worker of the daemon roster
     # whose pid and start time match ps, whose name matches BG_STOP_NAMES (comma-separated fnmatch) and none of
     # BG_STOP_NEVER, PROTECT or NEVER_CLOSE, that no `claude attach` holds and that is not pinned, and whose job state is
-    # done or failed, blocked on a usage limit, or working with no update for BG_STOP_STALE_MINUTES. At most BG_STOP_MAX a
+    # done or failed, or blocked on a usage limit, with nothing in flight (no background task, no queued prompt, tempo not
+    # active) and an idle session file. A `working` job is never stopped, however old its update. At most BG_STOP_MAX a
     # round. Anything unreadable stops nothing.
     "BG_STOP": "shadow",
     # the stranded-step dispatcher's own names: PREFIX `loop #` and HELPERS (skills hooks/stranded-step-dispatcher.py)
     "BG_STOP_NAMES": "loop #*,hannah-pending *,ci-route *,tracker-*,cve-triage *,incident-sre *",
     "BG_STOP_NEVER": "release-owner*",
-    "BG_STOP_STALE_MINUTES": "120",
     "BG_STOP_MAX": "10",
 }
 BARE_SHELLS = {"zsh", "bash", "sh", "fish", "-zsh", "-bash", "-sh", "login"}
@@ -498,6 +499,7 @@ _oracle_json_cache = {}
 
 
 ORACLE_SKIPPED = [0]  # oracle reads this run did not start because ORACLE_DEADLINE_SECONDS had passed
+ORACLE_SKIPPED_LOCK = threading.Lock()  # judge_all() reads the oracle from several threads
 
 
 def oracle_deadline(cfg):
@@ -515,7 +517,8 @@ def oracle_timeout(cfg, per_call):
     end = oracle_deadline(cfg)
     left = per_call if end is None else min(per_call, end - time.monotonic())
     if left < 1:
-        ORACLE_SKIPPED[0] += 1
+        with ORACLE_SKIPPED_LOCK:
+            ORACLE_SKIPPED[0] += 1
         return 0
     return left
 
@@ -1662,7 +1665,7 @@ def shadow_rounds(cfg, config_path, seen, sdir, now, idle_override=False, extern
     for col in SHADOW_SOURCES:
         if cfg.get(col, DEFAULTS.get(col, "shadow")) != "shadow":
             continue
-        if col in EXTERNAL_SOURCES and (col not in external or external[col][1] is None):
+        if col in EXTERNAL_SOURCES and (col not in external or None in external[col]):
             lines.append(f"- {col}=shadow: no round counted: its candidates could not be read this run")
             continue
         c = data.get(col) if isinstance(data.get(col), dict) else {}
@@ -1897,6 +1900,15 @@ def _decide(s, cfg, now=None):
     keep.extend("handoff-missing:" + os.path.basename(p) for p in missing_handoffs(cfg, s["last_text"]))
     done = bool(DONE_RE.search(s["last_text"]) or DONE_PHRASE_RE.search(s["last_text"]))
     if done:
+        if s["status"] == "idle" and s["idle_min"] >= idle_threshold(s, cfg):
+            # stima-api#11279: a done reply closes only once every claimed card reads back closed (or released by
+            # this session); an open card keeps it, and one gh cannot read keeps it as unknown.
+            for r, n in s["claims"]:
+                card = claim_card_state(r, n, s["sid"])
+                if card == "open":
+                    keep.append(f"card-open:#{n}")
+                elif card == "unknown":
+                    keep.append(f"card-unknown:#{n}")
         if s["status"] == "idle" and s["idle_min"] >= idle_threshold(s, cfg) and cfg["CHECKBY_REPO"]:
             # A claim the oracle now names another live session for (the issue was handed over) carries that
             # session's check-by, not this one's (EL-T2512: homepage kept by #6515 after pr-drain claimed it).
@@ -2295,6 +2307,29 @@ def claims_session(body, sid):
         if sid.startswith(cid) or cid.startswith(sid):
             return True
     return False
+
+
+RELEASED_BY_RE = re.compile(r"\A\s*Released by[^\n]*?session\s+`?([0-9a-f]{8,}(?:-[0-9a-f-]+)?)`?", re.I)
+
+
+def claim_card_state(repo, num, sid):
+    """closed, released, open or unknown: the claimed issue read back before a close (stima-api#11279, Leo:
+    「關前 REST 讀回卡 closed」). `released`: an open issue whose newest `Released by ... session <id>` first line for this
+    session is newer than its newest claim for it. Anything gh cannot say is unknown, which keeps the session."""
+    state = issue_state(repo, num)
+    if state == "CLOSED":
+        return "closed"
+    if state != "OPEN":
+        return "unknown"
+    comments = issue_comments(repo, num)
+    if comments is None:
+        return "unknown"
+    bodies = [str(c.get("body") or "") for c in comments if isinstance(c, dict)]
+    me = sid.lower()
+    released = [i for i, b in enumerate(bodies) if (m := RELEASED_BY_RE.match(b))
+                and (me.startswith(m.group(1).lower()) or m.group(1).lower().startswith(me))]
+    claimed = [i for i, b in enumerate(bodies) if claims_session(b, sid)]
+    return "released" if released and (not claimed or released[-1] > claimed[-1]) else "open"
 
 
 def has_marker(issue_ref, sid):
@@ -2927,6 +2962,12 @@ def close_bare_tmux(cfg, now, apply, found=False):
     for name, sid, idle in found:
         if mode != "apply" or not apply:
             notes.append(f"bare tmux: would close {name} (idle {idle:.1f} h, only an idle shell)")
+            continue
+        # `found` may be minutes old: tmux and ps are read again right before each kill (as before #11279, when the
+        # list was read at kill time), and only a session still a candidate is closed.
+        again = bare_tmux_sessions(cfg, time.time())
+        if not again or not any(s == sid and n == name for n, s, _ in again):
+            notes.append(f"bare tmux: kept {name} (no longer a candidate at close time)")
         elif tmux("kill-session", "-t", sid)[0] == 0:
             notes.append(f"bare tmux: closed {name} (idle {idle:.1f} h, only an idle shell)")
         else:
@@ -2985,37 +3026,69 @@ def bg_judge(short, worker, job, table, attach, cfg, now):
         return "", "pinned"
     if never_kill_pids(cfg) & {pid, *(p for p, _ in descendants(table, pid))}:
         return "", "never-kill"
+    # Work the state word does not show (2026-12-02, live): `loop #7823` sat `working` for hours with tempo `active` and
+    # inFlight {"tasks": 1, "kinds": ["local_bash"]}, a background `gh run watch`; a `done` job can have a prompt queued.
+    flight = job.get("inFlight", {})
+    if not isinstance(flight, dict):
+        return "", "unknown:inFlight"
+    try:
+        busy = [k for k in ("tasks", "queued") if int(flight.get(k) or 0) > 0]
+        busy += ["queued"] if int(job.get("queued") or 0) > 0 else []
+    except (TypeError, ValueError):
+        return "", "unknown:inFlight"
+    if busy:
+        return "", "in-flight:" + ",".join(sorted(set(busy)))
+    if job.get("tempo") == "active":
+        return "", "tempo:active"
+    # The REPL's own session file (~/.claude/sessions/<replPid>.json) must say idle too, when the roster names one.
+    repl = worker.get("replPid")
+    if repl is not None:
+        try:
+            sf = json.loads((SESSIONS_DIR / f"{int(repl)}.json").read_text())
+            status = sf.get("status") if isinstance(sf, dict) else None
+        except (OSError, ValueError, TypeError):
+            return "", "unknown:session-file"
+        if status != "idle":
+            return "", f"session-status:{status}"
     state = job.get("state")
     if state in ("done", "failed"):
         return f"state {state}", ""
     if state == "blocked" and BG_LIMIT_RE.search(f"{job.get('needs') or ''} {job.get('detail') or ''}"):
         return "blocked on a usage limit", ""
-    updated = _iso_epoch(job.get("updatedAt"))
-    stale = float(cfg.get("BG_STOP_STALE_MINUTES") or DEFAULTS["BG_STOP_STALE_MINUTES"])
-    if state == "working" and updated is not None and now - updated >= stale * 60:
-        return f"working, no update for {(now - updated) / 60:.0f} min", ""
-    return "", f"state {state}"
+    return "", f"state {state}"  # `working` is never stopped, however old its update (a wait looks the same)
 
 
-def bg_stop_candidates(cfg, now, table=None):
-    """([(short, name, why)] to stop, {short alive in the roster: name}), or (None, None) when the roster is unreadable.
-    Read-only."""
+def read_roster():
+    """The daemon roster's workers {short: worker}, or None when it cannot be read."""
     try:
         workers = json.loads(ROSTER.read_text())["workers"]
-        if not isinstance(workers, dict):
-            raise ValueError("shape")
+        return workers if isinstance(workers, dict) else None
     except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def read_job(cfg, short):
+    try:
+        return json.loads((Path(os.path.expanduser(cfg.get("JOBS_DIR") or DEFAULTS["JOBS_DIR"])) / str(short)
+                           / "state.json").read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def bg_stop_candidates(cfg, now, table=None, only=None):
+    """([(short, name, why)] to stop, {short alive in the roster: name}), or (None, None) when the roster is unreadable.
+    `only`: judge that short alone. Read-only."""
+    workers = read_roster()
+    if workers is None:
         return None, None
     table = ps_table() if table is None else table
     attach = bg_attach_targets(table)
-    jobs = Path(os.path.expanduser(cfg.get("JOBS_DIR") or DEFAULTS["JOBS_DIR"]))
     found, alive = [], {}
     for short, worker in sorted(workers.items()):
-        try:
-            job = json.loads((jobs / str(short) / "state.json").read_text())
-        except (OSError, ValueError):
-            job = None
-        name = str((job or {}).get("name") or "") if isinstance(job, dict) else ""
+        if only is not None and str(short) != only:
+            continue
+        job = read_job(cfg, short)
+        name = str(job.get("name") or "") if isinstance(job, dict) else ""
         alive[str(short)] = name
         why, _ = bg_judge(str(short), worker, job, table, attach, cfg, now)
         if why:
@@ -3036,11 +3109,18 @@ def stop_bg(cfg, now, apply, found):
     for i, (short, name, why) in enumerate(found):
         if i >= cap:
             notes.append(f"bg stop: deferred {short} {name} (per-round cap {cap})")
-        elif mode != "apply" or not apply:
+            continue
+        if mode != "apply" or not apply:
             notes.append(f"bg stop: would stop {short} {name} ({why})")
+            continue
+        # `found` was read minutes ago (the sweep and the dead-claim pass ran since): roster, job state and ps are read
+        # again and the job judged again right before the stop; only a candidate still a candidate is stopped.
+        again, _ = bg_stop_candidates(cfg, time.time(), only=short)
+        if not again:
+            notes.append(f"bg stop: kept {short} {name} (no longer a candidate at stop time)")
         elif run(["claude", "stop", short], 60)[0] == 0:
             stopped += 1
-            notes.append(f"bg stop: stopped {short} {name} ({why})")
+            notes.append(f"bg stop: stopped {short} {name} ({again[0][2]})")
         else:
             notes.append(f"bg stop: could not stop {short} {name}")
     return notes, stopped
@@ -3052,8 +3132,9 @@ def stop_bg(cfg, now, apply, found):
 ALERTS_FILE = "session-reaper-alerts.json"
 
 
-def path_rows(cfg, apply, seen, bare, bare_closed, bg, bg_stopped):
-    """{path: (mode, candidates, acted)} for this round. IDLE is the base close (every gate passes: a reap)."""
+def path_rows(cfg, apply, seen, bare, bare_closed, bg, bg_stopped, exiting_closed=0):
+    """{path: (mode, candidates, acted)} for this round. IDLE is the base close (every gate passes: a reap);
+    EXITING_SHELL is recover_exiting()'s close of the bare shell an unconfirmed `exiting` record left."""
     def mode(key):
         m = cfg.get(key, DEFAULTS.get(key, "off"))
         return m if m != "apply" or apply else "apply (report-only run)"
@@ -3067,6 +3148,7 @@ def path_rows(cfg, apply, seen, bare, bare_closed, bg, bg_stopped):
         "SHADOW_VERDICT": ("report-only", sum(bool(s.get("would_close")) for s, _, _ in seen), 0),
         "BARE_TMUX": (mode("BARE_TMUX"), len(bare or ()), bare_closed),
         "BG_STOP": (mode("BG_STOP"), len(bg or ()), bg_stopped),
+        "EXITING_SHELL": ("apply" if apply else "report-only", exiting_closed, exiting_closed),
     }
 
 
@@ -3081,11 +3163,12 @@ def done_alive(seen, cfg, now):
     hours = float(cfg.get("DONE_ALERT_HOURS") or DEFAULTS["DONE_ALERT_HOURS"])
     out = []
     for s, _, outcome in seen:
-        if outcome.startswith("reaped") or s.get("kind") == "bg" or protected(cfg, s["tmux"], s.get("name")):
+        if (outcome.startswith("reaped") or s.get("kind") == "bg" or protected(cfg, s["tmux"], s.get("name"))
+                or never_close(s, cfg)):
             continue
         if not said_done(s) or now - (s.get("text_at") or now) < hours * 3600:
             continue
-        if all(issue_state(r, n) == "CLOSED" for r, n in s.get("claims") or ()):
+        if all(claim_card_state(r, n, s["sid"]) in ("closed", "released") for r, n in s.get("claims") or ()):
             out.append(f"{s['tmux']} ({s['sid'][:8]}, SESSION-DONE {(now - s['text_at']) / 3600:.1f} h ago)")
     return out
 
@@ -3101,11 +3184,14 @@ def round_alerts(cfg, rows, alive_done, sdir, now, persist):
             raise ValueError("shape")
     except (OSError, ValueError):
         data = {}
-    candidates = sum(c for _, c, _ in rows.values())
-    acted = sum(a for _, _, a in rows.values())
+    # zero-reap: the paths that act (mode apply) had candidates and closed none. A report-only row (SHADOW_VERDICT, a
+    # preview) can never close anything, so it would hold the alert for good; the shadow paths have their own alert.
+    candidates = sum(c for m, c, _ in rows.values() if m == "apply")
+    acted = sum(a for m, _, a in rows.values() if m == "apply")
     zero = int(data.get("zero_streak") or 0) + 1 if candidates and not acted else 0
     shadow = data.get("shadow_streak") if isinstance(data.get("shadow_streak"), dict) else {}
-    shadow = {p: int(shadow.get(p) or 0) + 1 for p, (m, c, _) in rows.items() if m != "apply" and c and p != "IDLE"}
+    shadow = {p: int(shadow.get(p) or 0) + 1 for p, (m, c, _) in rows.items()
+              if p in SHADOW_SOURCES and m == "shadow" and c}
     lines = {}
     if alive_done:
         lines["done-alive"] = (f"{len(alive_done)} session(s) alive over {cfg.get('DONE_ALERT_HOURS') or 2} h after "
@@ -3293,10 +3379,13 @@ def main(argv=None):
     # counts them, and listed in previews too; only the live policy's own run acts on them, further down.
     bare = bg = bg_alive = tmux_ids = None
     bare_closed = bg_stopped = 0
+    exiting_closed = sum("bare shell closed" in n for n in stale)
     if not args.only:
         try:
             if cfg.get("BARE_TMUX", DEFAULTS["BARE_TMUX"]) != "off":
                 bare, tmux_ids = bare_tmux_sessions(cfg, now), read_tmux_ids()
+                if bare is None or tmux_ids is None:  # either half unreadable: no candidates, no counted round
+                    bare = tmux_ids = None
         except Exception as e:
             notes.append(f"bare tmux: {type(e).__name__}: {e}")
         try:
@@ -3352,7 +3441,7 @@ def main(argv=None):
     paths, alerts, due = {}, [], []
     try:
         if not args.only:
-            paths = path_rows(cfg, apply and live_run, seen, bare, bare_closed, bg, bg_stopped)
+            paths = path_rows(cfg, apply and live_run, seen, bare, bare_closed, bg, bg_stopped, exiting_closed)
             alerts, due = round_alerts(cfg, paths, done_alive(seen, cfg, now), sdir, now, live_run)
     except Exception as e:  # an alert that could not be judged is reported, never a reason to drop the report
         failures.append(f"alerts: {type(e).__name__}: {e}")

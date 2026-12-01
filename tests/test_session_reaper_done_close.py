@@ -34,6 +34,7 @@ reaper = load("session_reaper_done_close", ROOT / "shell" / "session-reaper.py")
 ss = load("session_state_done_close", ROOT / "shell" / "session_state.py")
 reaper.held_checkbys = lambda *a: []  # no GitHub search here
 reaper.ROSTER = Path("/nonexistent/cc-reaper-test/roster.json")  # never the live daemon roster
+reaper.issue_comments = lambda repo, num: []  # no GitHub read here
 CFG = dict(reaper.DEFAULTS, PROTECT="keep-* ci", IDLE_MINUTES="60", DISPATCH_FILE="")
 NOW = 1_800_000_000.0
 
@@ -244,7 +245,9 @@ class ShadowCounters(unittest.TestCase):
         self.assertEqual(self.counter()["BARE_TMUX"]["streak"], 0)
 
     def test_unreadable_external_candidates_count_no_round(self):
-        lines = self.sweep(NOW, external={"BARE_TMUX": (None, None), "BG_STOP": (None, None)})
+        lines = self.sweep(NOW, external={"BARE_TMUX": (None, {"$1"}), "BG_STOP": ({"b1": "loop #1"}, None)})
+        self.assertIn("- BG_STOP=shadow: no round counted: its candidates could not be read this run", lines)
+        lines = self.sweep(NOW + 1800, external={"BARE_TMUX": (None, None), "BG_STOP": (None, None)})
         self.assertIn("- BARE_TMUX=shadow: no round counted: its candidates could not be read this run", lines)
         self.assertNotIn("BARE_TMUX", self.counter())
 
@@ -309,6 +312,13 @@ class Alerts(unittest.TestCase):
         self.assertIn("BG_STOP is shadow and had candidates 2 rounds in a row (3 now): it reports, it closes nothing",
                       lines)
 
+    def test_a_report_only_row_never_holds_an_alert(self):
+        # review of 5d1ab45: SHADOW_VERDICT is report-only by design; counted, it alerted on #3954 every 6 h for good
+        rows = {"IDLE": ("apply", 0, 0), "SHADOW_VERDICT": ("report-only", 4, 0), "BG_STOP": ("apply", 0, 0)}
+        for at in (NOW, NOW + 1800, NOW + 3600):
+            lines, due = reaper.round_alerts(CFG, rows, [], self.sdir, at, True)
+        self.assertEqual((lines, due), ([], []))
+
     def test_a_preview_judges_its_own_round_and_writes_nothing(self):
         for at in (NOW, NOW + 1800):
             lines, _ = reaper.round_alerts(CFG, self.ROWS0, [], self.sdir, at, False)
@@ -322,13 +332,18 @@ class Alerts(unittest.TestCase):
                          "claims": [("o/r", "7")]}, **kw)
         seen = [(s(), ["working:idle"], "keep"), (s(tmux="young", text_at=NOW - 600), [], "keep"),
                 (s(tmux="open", claims=[("o/r", "8")]), [], "keep"), (s(tmux="keep-me"), [], "keep"),
-                (s(tmux="gone"), [], "reaped, verified"), (s(tmux="bg", kind="bg"), [], "keep")]
+                (s(tmux="gone"), [], "reaped, verified"), (s(tmux="bg", kind="bg"), [], "keep"),
+                (s(tmux="uiux-1"), [], "keep")]
         with mock.patch.object(reaper, "issue_state", side_effect=lambda r, n: "CLOSED" if n == "7" else "OPEN"):
-            alive = reaper.done_alive(seen, CFG, NOW)
+            alive = reaper.done_alive(seen, dict(CFG, NEVER_CLOSE="uiux* homepage*"), NOW)
         self.assertEqual(alive, ["work (sid-1234, SESSION-DONE 3.0 h ago)"])
         lines, due = reaper.round_alerts(CFG, {}, alive, self.sdir, NOW, True)
         self.assertEqual(len(due), 1)
         self.assertIn("alive over 2 h after SESSION-DONE", due[0])
+
+    def test_the_bare_shell_recover_exiting_closed_is_a_close_path(self):
+        rows = reaper.path_rows(CFG, True, [], [], 0, [], 0, 2)
+        self.assertEqual(rows["EXITING_SHELL"], ("apply", 2, 2))
 
     def test_a_shadow_path_never_reads_as_acting(self):
         rows = reaper.path_rows(dict(CFG, BG_STOP="shadow", BARE_TMUX="apply"), False, [], [("t", "$1", 9.0)], 0,
@@ -354,13 +369,19 @@ class BackgroundStop(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.d)
         self.workers, self.table = {}, {1: (0, "x", "launchd")}
         self.cfg = dict(CFG, JOBS_DIR=str(self.d / "jobs"))
-        patcher = mock.patch.object(reaper, "ROSTER", self.d / "roster.json")
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for attr, value in (("ROSTER", self.d / "roster.json"), ("SESSIONS_DIR", self.d / "sessions")):
+            patcher = mock.patch.object(reaper, attr, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
-    def job(self, short, pid, name, state, needs="", updated=NOW - 60, **extra):
+    def job(self, short, pid, name, state, needs="", updated=NOW - 60, repl=None, repl_status="idle", **extra):
         self.workers[short] = {"pid": pid, "procStart": self.START, "sessionId": f"{short}-0000-sid",
                                "dispatch": {"source": "shell"}}
+        if repl is not None:  # the REPL's session file, ~/.claude/sessions/<replPid>.json
+            self.workers[short]["replPid"] = repl
+            (self.d / "sessions").mkdir(exist_ok=True)
+            if repl_status is not None:
+                (self.d / "sessions" / f"{repl}.json").write_text(json.dumps({"kind": "bg", "status": repl_status}))
         self.table[pid] = (1, " ".join(self.START.split()), "claude --bg")
         jd = self.d / "jobs" / short
         jd.mkdir(parents=True)
@@ -371,11 +392,11 @@ class BackgroundStop(unittest.TestCase):
         (self.d / "roster.json").write_text(json.dumps({"proto": 1, "workers": self.workers}))
         return reaper.bg_stop_candidates(self.cfg, NOW, self.table)
 
-    def test_only_allowlisted_finished_or_limit_blocked_or_stale_jobs_are_candidates(self):
+    def test_only_allowlisted_finished_or_limit_blocked_jobs_are_candidates(self):
         self.job("a0000001", 101, "loop #2226 check-by", "done")
         self.job("a0000002", 102, "loop #2300 step", "blocked",
                  needs="rate limited — wait and retry · You've hit your weekly limit · resets 2am")
-        self.job("a0000003", 103, "loop #2301 step", "working", updated=NOW - 3 * 3600)
+        self.job("a0000003", 103, "loop #2301 step", "working", updated=NOW - 3 * 3600)  # old, still never stopped
         self.job("a0000004", 104, "loop #2302 step", "working", updated=NOW - 600)  # working: kept
         self.job("a0000005", 105, "loop #2303 step", "blocked", needs="permission: Bash")  # waits on a person
         self.job("a0000006", 106, "release-owner #11", "done")  # not allowlisted, and never
@@ -387,7 +408,6 @@ class BackgroundStop(unittest.TestCase):
         found, alive = self.candidates()
         self.assertEqual([(s, w) for s, _, w in found], [("a0000001", "state done"),
                                                          ("a0000002", "blocked on a usage limit"),
-                                                         ("a0000003", "working, no update for 180 min"),
                                                          ("a0000010", "state failed")])
         self.assertEqual(len(alive), 10)
 
@@ -409,9 +429,44 @@ class BackgroundStop(unittest.TestCase):
         (self.d / "jobs" / "a0000001" / "state.json").write_text("{")
         self.assertEqual(self.candidates()[0], [])
 
+    def test_work_in_flight_or_a_busy_session_file_keeps_a_finished_job(self):
+        # 2026-12-02 live: loop #7823 (fb1f82d9) had tempo active and inFlight {"tasks": 1, "kinds": ["local_bash"]}
+        # (a background `gh run watch`); b7c4493a had inFlight.queued 1.
+        idle = {"tasks": 0, "queued": 0, "kinds": [], "drainableMonitors": 0}
+        cases = {
+            "in-flight:tasks": dict(inFlight=dict(idle, tasks=1, kinds=["local_bash"])),
+            "in-flight:queued": dict(inFlight=dict(idle, queued=1)),
+            "tempo:active": dict(inFlight=idle, tempo="active"),
+            "session-status:busy": dict(inFlight=idle, repl=777, repl_status="busy"),
+            "unknown:session-file": dict(inFlight=idle, repl=778, repl_status=None),
+            "unknown:inFlight": dict(inFlight=["x"]),
+        }
+        for i, (why, extra) in enumerate(cases.items()):
+            with self.subTest(why):
+                short = f"c{i:07d}"
+                self.job(short, 300 + i, f"loop #{i}", "done", tempo=extra.pop("tempo", "idle"), **extra)
+                found, _ = self.candidates()
+                self.assertNotIn(short, [s for s, _, _ in found])
+                self.assertEqual(reaper.bg_judge(short, self.workers[short], reaper.read_job(self.cfg, short),
+                                                 self.table, set(), self.cfg, NOW), ("", why))
+        self.job("d0000001", 401, "loop #9", "done", tempo="idle", inFlight=idle, repl=779)
+        self.assertIn("d0000001", [s for s, _, _ in self.candidates()[0]])  # nothing in flight, session idle
+
+    def test_a_candidate_that_changed_since_the_read_is_not_stopped(self):
+        found = [("b0", "loop #0", "state done"), ("b1", "loop #1", "state done")]
+        again = {"b0": ([], {"b0": "loop #0"}), "b1": ([("b1", "loop #1", "state done")], {"b1": "loop #1"})}
+        with mock.patch.object(reaper, "bg_stop_candidates", side_effect=lambda c, n, only=None: again[only]), \
+             mock.patch.object(reaper, "run", return_value=(0, "")) as run:
+            notes, n = reaper.stop_bg(dict(self.cfg, BG_STOP="apply"), NOW, True, found)
+        self.assertEqual(n, 1)
+        self.assertEqual([c.args[0] for c in run.call_args_list], [["claude", "stop", "b1"]])
+        self.assertEqual(notes[0], "bg stop: kept b0 loop #0 (no longer a candidate at stop time)")
+
     def test_shadow_lists_and_apply_stops_with_claude_stop_only_up_to_the_cap(self):
         found = [(f"b{i}", f"loop #{i}", "state done") for i in range(3)]
-        with mock.patch.object(reaper, "run", return_value=(0, "")) as run:
+        rejudge = mock.patch.object(reaper, "bg_stop_candidates",
+                                    side_effect=lambda c, n, only=None: ([(only, "x", "state done")], {only: "x"}))
+        with rejudge, mock.patch.object(reaper, "run", return_value=(0, "")) as run:
             notes, n = reaper.stop_bg(dict(self.cfg, BG_STOP="shadow"), NOW, True, found)
             self.assertEqual((n, run.call_count), (0, 0))
             self.assertEqual(notes[0], "bg stop: would stop b0 loop #0 (state done)")
@@ -421,6 +476,28 @@ class BackgroundStop(unittest.TestCase):
         self.assertEqual(n, 2)
         self.assertEqual([c.args[0] for c in run.call_args_list], [["claude", "stop", "b0"], ["claude", "stop", "b1"]])
         self.assertEqual(notes[-1], "bg stop: deferred b2 loop #2 (per-round cap 2)")
+
+
+class ActAtCloseTime(unittest.TestCase):
+    """Review of 5d1ab45: the bare-tmux list is read before the sweep's later passes; a close re-reads it first."""
+
+    def test_a_bare_tmux_candidate_that_changed_since_the_read_is_not_closed(self):
+        found = [("old-a", "$1", 9.0), ("old-b", "$2", 9.0)]
+        with mock.patch.object(reaper, "bare_tmux_sessions", return_value=[("old-b", "$2", 9.1)]), \
+             mock.patch.object(reaper, "tmux", return_value=(0, "")) as tmux:
+            notes = reaper.close_bare_tmux(dict(CFG, BARE_TMUX="apply"), NOW, True, found)
+        self.assertEqual([c.args for c in tmux.call_args_list], [("kill-session", "-t", "$2")])
+        self.assertEqual(notes[0], "bare tmux: kept old-a (no longer a candidate at close time)")
+        with mock.patch.object(reaper, "bare_tmux_sessions", return_value=None), \
+             mock.patch.object(reaper, "tmux", return_value=(0, "")) as tmux:
+            reaper.close_bare_tmux(dict(CFG, BARE_TMUX="apply"), NOW, True, found)
+        tmux.assert_not_called()  # tmux unreadable at close time: nothing closed
+
+    def test_the_skipped_oracle_count_is_taken_under_its_lock(self):
+        lock = mock.MagicMock()
+        with mock.patch.object(reaper, "ORACLE_SKIPPED_LOCK", lock), mock.patch.object(reaper, "RUN_START", 0.0):
+            self.assertEqual(reaper.oracle_timeout(dict(CFG, ORACLE_DEADLINE_SECONDS="1"), 60), 0)
+        lock.__enter__.assert_called_once()
 
 
 if __name__ == "__main__":

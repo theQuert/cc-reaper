@@ -812,16 +812,19 @@ the deployed config sets `APPLY=1`.**
   does not void `SESSION-DONE`. The report marks such rows `(since last activity; system input ignored)`.
 - **Close paths:** each round's report has a `Close paths` section and the launchd log a
   `session-reaper paths:` line: every path (`IDLE`, `DONE_GRACE`, `STATE_DONE`, `ORACLE_NOT_MINE`,
-  `BARE_TMUX`, `BG_STOP`) with its mode, its candidates and what it acted on. A `shadow` path only
+  `BARE_TMUX`, `BG_STOP`, and `EXITING_SHELL` for the bare shell an unconfirmed `exiting` record
+  left) with its mode, its candidates and what it acted on. A `shadow` path only
   reports. Each shadow path is promoted to `apply` by its own clean-round counter
   (`SHADOW_CLEAN_ROUNDS`).
 - **Background stop (`BG_STOP`, shadow by default):** a `claude --bg` worker in the daemon's roster
   (pid and start time must match), named by `BG_STOP_NAMES`, not attached, pinned or protected,
-  whose job state is done or failed, blocked on a usage limit, or working with no update for
-  `BG_STOP_STALE_MINUTES`. At `apply` it is stopped with `claude stop <short>`, at most
-  `BG_STOP_MAX` a round; a spare is never in the roster and never touched.
+  whose job state is done or failed or blocked on a usage limit, with nothing in flight (no
+  background task, no queued prompt, tempo not `active`) and an idle REPL session file. A `working`
+  job is never stopped. At `apply` each is judged again from a fresh roster, job state and `ps`, then
+  stopped with `claude stop <short>`, at most `BG_STOP_MAX` a round; a spare is never in the roster
+  and never touched. `BARE_TMUX` likewise re-reads tmux right before each close.
 - **Alerts:** a session alive `DONE_ALERT_HOURS` after its `SESSION-DONE` with every claim closed,
-  two rounds in a row that closed nothing while there were candidates, or a shadow path with
+  two rounds in a row in which the acting paths had candidates and closed none, or a shadow path with
   candidates two rounds in a row: a `session-reaper ALERT:` log line every round, a notification and
   a `TRACKING_ISSUE` comment at most every `ALERT_REPEAT_HOURS`.
 - **Oracle deadline:** no oracle read starts `ORACLE_DEADLINE_SECONDS` after the run began; the
@@ -836,7 +839,9 @@ the deployed config sets `APPLY=1`.**
   whose pane tree (the pane's process, everything below it, and claude's own descendants) holds one is
   kept, and reap and the recovery of an `exiting` record re-check it before typing or killing.
 - **Done** means the latest assistant text has a `SESSION-DONE: <summary>` line or says the topic
-  is finished, or every issue the session claimed is closed. Claims come from worktrees whose
+  is finished, or every issue the session claimed is closed. A done line closes a claimed session only
+  once every claimed issue reads back closed, or released by this session's `Released by` comment
+  newer than its claim (`card-open:#n`, `card-unknown:#n` otherwise). Claims come from worktrees whose
   `claude-task-worktree` marker names the session; the issue number is read from the branch.
 - **Reap:** first it re-checks that the session file is unchanged since the sweep read it, that
   claude is the pane's foreground process, and that the current tmux name is not protected.

@@ -21,6 +21,8 @@ reaper = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(reaper)
 reaper.held_checkbys = lambda *a: []  # no GitHub search here; test_session_reaper_oracle_gate.py covers it
 reaper.ROSTER = Path("/nonexistent/cc-reaper-test/roster.json")  # never the live daemon roster (stima-api#11279)
+REAL_ISSUE_COMMENTS = reaper.issue_comments  # ClaimTime and BatchIssueState test the reader itself
+reaper.issue_comments = lambda repo, num: []  # no GitHub read here; a test that needs comments patches it
 
 CFG = dict(reaper.DEFAULTS, PROTECT="keep-* ci", IDLE_MINUTES="60", DISPATCH_FILE="")
 
@@ -390,13 +392,15 @@ class DoneCheckBy(unittest.TestCase):
         self.inbox = Path(d) / "neo-inbox.md"
         self.cfg = dict(CFG, CHECKBY_REPO="o/r")
         self.checkby = "CLEAR"
+        self.state, self.comments = "OPEN", []
         self.claim = reaper.calendar.timegm((2026, 10, 25, 10, 0, 0, 0, 0, 0))  # 18:00 TPE
 
     def keep(self, **kw):
         kw.setdefault("last_text", "all good")
         kw.setdefault("name", "ops-dispatch")
         kw.setdefault("claims", [("o/r", "2")])
-        with mock.patch.object(reaper, "issue_state", return_value="OPEN"), \
+        with mock.patch.object(reaper, "issue_state", side_effect=lambda r, n: self.state), \
+             mock.patch.object(reaper, "issue_comments", side_effect=lambda r, n: self.comments), \
              mock.patch.object(reaper, "oracle_brief", return_value=None), \
              mock.patch.object(reaper, "checkby_state", side_effect=lambda r, n, c: self.checkby), \
              mock.patch.object(reaper, "claim_time", side_effect=lambda r, n, sid: self.claim), \
@@ -421,15 +425,33 @@ class DoneCheckBy(unittest.TestCase):
         for gone in ("DONE_INBOX", "DONE_INBOX_SHADOW"):
             self.assertNotIn(gone, reaper.DEFAULTS)
 
-    def test_a_session_done_line_still_closes_a_claimed_session(self):
-        self.assertEqual(self.keep(last_text="SESSION-DONE: shipped"), [])
+    SID = "0123abcd-0000-4000-8000-000000000000"
+    CLAIMED = {"body": f"Claimed by claude session {SID[:8]} (work)\n\nworking on it"}
+    RELEASED = {"body": f"Released by work session {SID} (reaped x); next: y\n\n<!-- session-reaper:{SID} -->"}
+
+    def test_a_session_done_line_closes_a_claimed_session_only_once_its_card_reads_back_closed_or_released(self):
+        # stima-api#11279, Leo: 「關前 REST 讀回卡 closed」. Check-by CLEAR, SESSION-DONE, the card still open: kept.
+        done = dict(last_text="SESSION-DONE: shipped", sid=self.SID)
+        self.assertEqual(self.keep(**done), ["card-open:#2"])
+        self.comments = [self.CLAIMED, self.RELEASED]
+        self.assertEqual(self.keep(**done), [])  # released by this session after its claim
+        self.comments = [self.RELEASED, self.CLAIMED]
+        self.assertEqual(self.keep(**done), ["card-open:#2"])  # claimed again after the release
+        self.comments = [{"body": "Released by other session 99999999 (x)"}]
+        self.assertEqual(self.keep(**done), ["card-open:#2"])  # someone else's release
+        self.comments = None
+        self.assertEqual(self.keep(**done), ["card-unknown:#2"])  # comments unreadable
+        self.state, self.comments = "CLOSED", []
+        self.assertEqual(self.keep(**done), [])
+        self.state = "UNKNOWN"
+        self.assertEqual(self.keep(**done), ["card-unknown:#2"])
 
     def test_open_check_by_keeps_a_session_done_line_session(self):
-        self.checkby = "OPEN"
+        self.checkby, self.state = "OPEN", "CLOSED"
         self.assertEqual(self.keep(last_text="SESSION-DONE: shipped"), ["check-by-open"])
 
     def test_gh_failure_keeps_check_by_unknown(self):
-        self.checkby = "UNKNOWN"
+        self.checkby, self.state = "UNKNOWN", "CLOSED"
         self.assertEqual(self.keep(last_text="SESSION-DONE: shipped"), ["check-by-unknown"])
 
     def test_check_by_is_not_read_for_a_session_that_is_not_idle_long_enough(self):
@@ -484,6 +506,11 @@ class CheckByState(unittest.TestCase):
 
 
 class ClaimTime(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(reaper, "issue_comments", REAL_ISSUE_COMMENTS)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_newest_claim_comment_for_the_session(self):
         reaper._claim_cache.clear()
         reaper._comments_cache.clear()
@@ -507,6 +534,9 @@ class BatchIssueState(unittest.TestCase):
         for c in (reaper._issue_cache, reaper._issue_tried, reaper._comments_cache, reaper._claim_cache):
             c.clear()
         reaper._issue_fallbacks[0] = 0
+        patcher = mock.patch.object(reaper, "issue_comments", REAL_ISSUE_COMMENTS)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     @staticmethod
     def answer(states):
@@ -1152,12 +1182,13 @@ class DoneGrace(unittest.TestCase):
         self.assertEqual(self.run_decide("apply", bg_shells=[1]), ["shell-child"])
         self.checkby, self.states["1"] = "OPEN", "OPEN"
         self.brief = "delivery #1: pr -> agent x\n  claimant: claude session sid-1; the step is that session's: hand it over"
-        self.assertEqual(self.run_decide("apply", claims=[("o/r", "1")]), ["check-by-open"])
+        self.assertEqual(self.run_decide("apply", claims=[("o/r", "1")]), ["card-open:#1", "check-by-open"])
 
     def test_a_claim_handed_to_another_live_session_carries_its_check_by(self):
         self.checkby = "OPEN"
         handed = "delivery #1: pr -> agent x\n  claimant: claude session pr-drain-1 (pr-drain); the step is that session's: hand it over"
-        with mock.patch.object(reaper, "issue_state", return_value="OPEN"), \
+        # the card reads back closed (stima-api#11279: an open one keeps a done session whatever its check-by)
+        with mock.patch.object(reaper, "issue_state", return_value="CLOSED"), \
              mock.patch.object(reaper, "oracle_brief", return_value=handed), \
              mock.patch.object(reaper, "checkby_state", side_effect=lambda r, n, c: self.checkby), \
              mock.patch.object(reaper, "worktree_state", return_value=[]):
@@ -1171,9 +1202,12 @@ class DoneGrace(unittest.TestCase):
             self.assertEqual(reaper.decide(own, cfg, 3000), ["check-by-open"])  # its own marker: its check-by
 
     def test_a_claim_outside_the_checkby_repo_has_no_check_by(self):
-        self.states["7"] = "OPEN"
+        self.states["7"] = "CLOSED"
         self.checkby = "UNKNOWN"
         self.assertEqual(self.run_decide("apply", claims=[("o/docs", "7")]), [])
+        self.states["7"] = "OPEN"  # stima-api#11279: no check-by there, but the open card keeps it
+        self.assertEqual(self.run_decide("apply", claims=[("o/docs", "7")]), ["card-open:#7"])
+        self.states["7"] = "CLOSED"
         self.brief = "delivery #7: pr -> agent x\n  claimant: claude session sid-1; the step is that session's: hand it over"
         self.assertEqual(self.run_decide("apply", claims=[("o/r", "7")]), ["check-by-unknown"])
 
@@ -1517,8 +1551,10 @@ class ShadowVerdict(unittest.TestCase):
                 self.assertEqual(reaper.live_work(line, NOW0), "open-pr-named")
 
     def test_session_done_accepts_an_unambiguously_merged_pr_6840(self):
-        keep, _ = self.view({"9": ENDED}, last_text="PR #138 approved and merged.\nSESSION-DONE: nothing left",
-                            claims=[(REPO, "9")])
+        # the card reads back closed (stima-api#11279: an open card keeps a done session)
+        with mock.patch.object(reaper, "claim_card_state", return_value="closed"):
+            keep, _ = self.view({"9": ENDED}, last_text="PR #138 approved and merged.\nSESSION-DONE: nothing left",
+                                claims=[(REPO, "9")])
         self.assertEqual(keep, [])
 
     def test_a_claim_the_oracle_names_to_this_session_is_found_and_keeps_it(self):
