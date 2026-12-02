@@ -39,9 +39,10 @@ class ReleaseComment(unittest.TestCase):
         self.assertIn(f"claude --resume {SID}", text)
 
     def test_an_observing_card_is_released_as_blocked_with_no_owner_11474(self):
-        observing = "delivery #10076: observing -> wait observation-window  [abc]"
-        for brief, pending in ((observing + "\n  wake: 2026-12-03T00:00:00Z: external: x", "Its check-by still stands."),
-                               (observing, "It has no check-by.")):
+        window = "delivery #10076: observing (frontend+backend) -> wait observation-window  [abc]"
+        for brief, pending in (("delivery #8995: observing (backend) -> wait check-by  [abc]\n  wake: 2026-12-03T00:00:00Z: external: x", "Its check-by still stands."),
+                               (window + "\n  wake: 2026-12-03T00:00:00Z: the plan's observation window closes", "It has no check-by."),
+                               ("delivery #10076: observing -> wait observation-window  [abc]", "It has no check-by.")):
             with self.subTest(pending=pending), mock.patch.object(reaper, "oracle_brief", return_value=brief):
                 text = reaper.release_comment("work", SID, "/w", ("theQuert/stima-api", "10076"), self.cfg, NOW)
                 self.assertTrue(text.startswith(f"Released by work session {SID}"))

@@ -2558,13 +2558,14 @@ def has_marker(issue_ref, sid):
     return bool(marked) and (not claimed or marked[-1] > claimed[-1])
 
 
-OBSERVING_BRIEF = re.compile(r"^delivery #\d+: observing ->")
+OBSERVING_BRIEF = re.compile(r"^delivery #\d+: observing(?: \([^)]*\))? -> (\S+(?: \S+)?)")
 
 
 def observing_tail(brief):
-    if not brief or not OBSERVING_BRIEF.match(brief):
+    m = OBSERVING_BRIEF.match(brief or "")
+    if not m:
         return ""
-    pending = any(line.strip().startswith("wake:") for line in brief.splitlines()[1:])
+    pending = m.group(1) == "wait check-by"
     return ("\n\nSTATUS blocked\nobserve-owner: none. The session that held this observing card is gone, so nobody owns "
             "the observation. " + ("Its check-by still stands. " if pending else "It has no check-by. ")
             + "The next session to take the card posts `observe-owner:` and a check-by, or closes it (stima-api#11474).")
