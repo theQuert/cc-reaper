@@ -199,6 +199,7 @@ def _judge(s, r, cfg, now):
         bg = rec["bg_work"]
         bg += ["shell-child"] if s.get("bg_shells") else []
         bg += ["loop-pending"] if s.get("loop") else []
+        bg += ["transcript-unread"] if s.get("scan_unread") else []
         bg += ["scheduled-task"] if (s.get("crons") or 0) > 0 or s.get("scheduled") else []
         bg += ["subagent-active"] if s.get("sub_active") else []
         # a never-kill pid or a child process: B (the dispatcher) stops a DONE session, so these are never DONE

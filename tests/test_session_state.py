@@ -753,7 +753,9 @@ class Rounds(unittest.TestCase):
         self.assertEqual(reaper.load_config(self.live)["ORACLE_NOT_MINE"], "shadow")  # the other sources are their own
         data = self.counter()
         self.assertEqual((data["STATE_DONE"]["streak"], data["STATE_DONE"]["sessions"]), (5, ["a0", "a1", "a2"]))
-        self.assertEqual(data["ORACLE_NOT_MINE"].get("streak", 0), 0)  # no candidate of its own: no round
+        # stima-api#11279: a source with no candidate counts its quiet rounds, but has verified no session, so it never flips
+        self.assertEqual((data["ORACLE_NOT_MINE"].get("streak", 0), data["ORACLE_NOT_MINE"].get("sessions", [])), (5, []))
+        self.assertEqual(reaper.load_config(self.live)["ORACLE_NOT_MINE"], "shadow")
         self.sweep(NOW + 7 * 1800, ("a0",))
         self.assertEqual(self.live.read_text().count("STATE_DONE=apply"), 1)  # written once
 
@@ -770,7 +772,7 @@ class Rounds(unittest.TestCase):
         cfg = reaper.load_config(self.live)
         self.assertEqual((cfg["ORACLE_NOT_MINE"], cfg["STATE_DONE"]), ("apply", "shadow"))
         data = self.counter()
-        self.assertEqual(data["STATE_DONE"].get("streak", 0), 0)
+        self.assertEqual(data["STATE_DONE"].get("sessions", []), [])  # its own candidates only; #11279: quiet rounds count
         self.assertNotIn("NOCLAIM_DONE", data)  # #7079: the claim-less inbox source is gone
 
     def test_a_miss_resets_the_streak_and_its_sessions(self):
