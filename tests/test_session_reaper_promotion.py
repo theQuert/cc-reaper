@@ -417,6 +417,26 @@ class Gather(unittest.TestCase):
         self.assertFalse(found[0]["scan_unread"])
 
 
+class UnreadState(unittest.TestCase):
+    """A transcript not read to its end may hold a pending wakeup or cron: its session is working, never DONE."""
+
+    def test_the_state_of_a_session_with_an_unread_transcript_is_working(self):
+        with mock.patch.object(reaper, "worktree_state", return_value=[]), \
+             mock.patch.object(reaper, "oracle_claims", return_value=[]):
+            done = ss.judge(session(), reaper, dict(CFG), NOW)
+            unread = ss.judge(session(scan_unread=True), reaper, dict(CFG), NOW)
+        self.assertEqual(done["state"], "DONE")
+        self.assertEqual((unread["state"], unread["reasons"]), ("WORKING", ["transcript-unread"]))
+
+    def test_decide_keeps_a_session_whose_transcript_was_not_read_to_its_end(self):
+        s = session(scan_unread=True, last_text="done\n\nSESSION-DONE: nothing left")
+        with mock.patch.object(reaper, "worktree_state", return_value=[]), \
+             mock.patch.object(reaper, "held_checkbys", return_value=[]), \
+             mock.patch.object(reaper, "run", side_effect=AssertionError("a test never reaches GitHub")):
+            keep = reaper.decide(s, dict(CFG), NOW)
+        self.assertIn("transcript-unread", keep)
+
+
 class RunBudget(unittest.TestCase):
     """The dead-claim pass reads GitHub serially; at load it spent the run (two of five timed-out rounds sat in it)."""
 
