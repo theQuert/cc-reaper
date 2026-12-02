@@ -73,13 +73,25 @@ class Counting(unittest.TestCase):
     def counter(self):
         return json.loads(reaper.rounds_path(self.sdir, self.live).read_text())
 
-    def test_a_round_with_no_candidate_counts_when_the_path_was_evaluated(self):
-        # three rounds that each name one session, then three that name none: seven rounds in all
+    def test_a_round_with_no_candidate_counts_clean_but_verifies_nothing(self):
         for i, sids in enumerate([("a0",), ("a1",), ("a2",), (), (), ()]):
             self.sweep(i, sids)
         data = self.counter()["STATE_DONE"]
-        self.assertEqual((data["streak"], data["sessions"]), (5, ["a0", "a1", "a2"]))  # the first round is the baseline
+        self.assertEqual((data["streak"], data["verified"], data["sessions"]), (5, 3, ["a0", "a1", "a2"]))
+        self.assertEqual(reaper.load_config(self.live)["STATE_DONE"], "shadow")
+
+    def test_enough_verified_rounds_promote_and_empty_rounds_between_them_do_not_reset(self):
+        for i, sids in enumerate([("a0",), ("a1",), ("a2",), (), ("a0",), ("a1",), ()]):
+            self.sweep(i, sids)
+        self.assertEqual(self.counter()["STATE_DONE"]["verified"], 5)
         self.assertEqual(reaper.load_config(self.live)["STATE_DONE"], "apply")
+
+    def test_empty_rounds_then_one_verified_round_do_not_promote(self):
+        for i, sids in enumerate([(), (), (), (), (), ("a0", "a1", "a2"), ()]):
+            self.sweep(i, sids)
+        data = self.counter()["STATE_DONE"]
+        self.assertEqual((data["streak"], data["verified"], data["sessions"]), (6, 1, ["a0", "a1", "a2"]))
+        self.assertEqual(reaper.load_config(self.live)["STATE_DONE"], "shadow")
 
     def test_the_first_round_has_nothing_to_verify_and_counts_nothing(self):
         self.sweep(0, ())
@@ -223,9 +235,9 @@ class AbortedSweep(unittest.TestCase):
         b = {"b0": {"name": "loop #1"}, "b1": {"name": "loop #2"}, "b2": {"name": "loop #3"}}
         self.counter.write_text(json.dumps({
             "_last_round_at": 1.0,
-            "BG_STOP": {"last": b, "streak": 4, "sessions": ["b0", "b1", "b2"]},
+            "BG_STOP": {"last": b, "streak": 4, "verified": 4, "sessions": ["b0", "b1", "b2"]},
             "STATE_DONE": {"last": {"s1": {"name": "t", "status_at": 1, "active_at": 1, "idle_min": 90}},
-                           "streak": 3, "sessions": ["s1", "s2", "s3"]}}))
+                           "streak": 3, "verified": 3, "sessions": ["s1", "s2", "s3"]}}))
 
     def test_the_fifth_clean_background_round_promotes_though_the_sweep_aborted(self):
         self.seed()
@@ -423,13 +435,25 @@ class Gather(unittest.TestCase):
                    "vim_mode": False, "subagent_activity": 0, "transcript_path": transcript, "attached_pane": None}
         with mock.patch.multiple(reaper, SESSIONS_DIR=tmp / "sessions"), \
              mock.patch.multiple(reaper, **{k: mock.Mock(return_value=v) for k, v in returns.items()}), \
-             mock.patch.object(reaper, "GATHER_BUDGET", patch.get("budget", 300), create=True):
+             mock.patch.object(reaper, "GATHER_BUDGET", patch.get("budget", 300)):
             return reaper.gather(dict(CFG, **(cfg or {})), NOW), list(reaper.SKIPPED), tmp
 
     def test_a_gather_past_its_budget_starts_no_more_sessions_and_lists_them_unjudged(self):
         found, skipped, _ = self.gather(budget=-1)
         self.assertEqual(found, [])
         self.assertEqual(sorted(why for _, why, live in skipped if live), ["gather-budget", "gather-budget"])
+
+    def test_sessions_json_lists_a_gather_budget_skip_as_unknown_with_its_sid_and_tmux_name(self):
+        self.gather(budget=-1)
+        sdir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, sdir)
+        out = sdir / "sessions.json"
+        with mock.patch.object(reaper, "state_file", return_value=out):
+            reaper.produce_state(dict(CFG), [], NOW, sdir, live=True)
+        rows = {r["sid"]: r for r in json.loads(out.read_text())["sessions"]}
+        self.assertEqual(sorted(rows), ["sid-11", "sid-12"])
+        self.assertEqual((rows["sid-11"]["tmux"], rows["sid-11"]["state"], rows["sid-11"]["idle_min"]),
+                         ("one", "UNKNOWN", None))
 
     def test_gather_keeps_the_scan_cache_it_was_given(self):
         store = Path(tempfile.mkdtemp()) / "scan.json"

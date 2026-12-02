@@ -1189,6 +1189,7 @@ def _skip(d, f, reason, live, now=None):
     idle = (now - at / 1000) / 60 if now is not None and isinstance(at, (int, float)) else None
     tmux_name = str(d.get("tmux") or "").split(":", 1)[0]
     SKIPPED_INFO[label] = {"name": d.get("name") or tmux_name or "-", "sid": str(d.get("sessionId") or f.stem)[:8],
+                           "full_sid": str(d.get("sessionId") or f.stem), "tmux": tmux_name,
                            "status": d.get("status") or "-", "idle_min": idle, "pid": d.get("pid")}
 
 
@@ -1721,6 +1722,12 @@ def produce_state(cfg, gathered, now, sdir, live=False):
         s["state"] = rec
     STATE_ROWS.extend(records)
     unjudged = [{"label": label, "why": why} for label, why, live_ in SKIPPED if live_ and why != "kind:bg"]
+    for label, why, live_ in SKIPPED:
+        i = SKIPPED_INFO.get(label)
+        if live_ and why == "gather-budget" and i:
+            records.append({"name": i["name"], "tmux": i["tmux"], "sid": i["full_sid"], "pid": i["pid"],
+                            "kind": "interactive", "status": i["status"], "status_at": None, "idle_min": None,
+                            "claims": [], "worktrees": [], "bg_work": [], "state": "UNKNOWN", "reasons": [why]})
     out = state_file(cfg, live, ss)
     if out is None:
         return ["sessions.json not written: not the live config with its own threshold, and no STATE_DIR of its own"]
@@ -1822,7 +1829,8 @@ def shadow_rounds(cfg, config_path, seen, sdir, now, idle_override=False, extern
     have none most rounds, and a path that never counted never promoted), once the source has a snapshot to verify;
     a session gone counts nothing against it. A source `gaps` names ({source: why}) was not evaluated this round (the
     sweep aborted, a session went unjudged, an error in that path): it counts nothing and resets nothing, and its
-    snapshot stays what the last evaluated round left. At SHADOW_CLEAN_ROUNDS clean rounds in a row that saw at least
+    snapshot stays what the last evaluated round left. At SHADOW_CLEAN_ROUNDS clean rounds in a row, as many of them
+    verifying a non-empty snapshot (an empty round advances neither that count nor resets it), that saw at least
     ROUND_MIN_SESSIONS distinct sessions (so quiet rounds alone never promote), the sweep appends `<FLAG>=apply` to
     the live policy file and says so in the report. Returns report lines."""
     refused = round_refused(cfg, config_path, idle_override)
@@ -1872,10 +1880,11 @@ def shadow_rounds(cfg, config_path, seen, sdir, now, idle_override=False, extern
                 misses.append({"at": stamp, "sid": sid[:8], "name": was.get("name"),
                                "was": f"idle {was.get('idle_min')}m", "now": f"{s['status']} {s['idle_min']:.0f}m"})
         if misses:
-            c["streak"], c["sessions"] = 0, []
+            c["streak"], c["verified"], c["sessions"] = 0, 0, []
             c["misses"] = (c.get("misses") or [])[-50:] + misses
         elif baseline:
             c["streak"] = int(c.get("streak") or 0) + 1
+            c["verified"] = int(c.get("verified") or 0) + (1 if prev else 0)
             c["sessions"] = sorted(set(c.get("sessions") or ()) | set(prev))
         would = {}
         if col in EXTERNAL_SOURCES:
@@ -1890,7 +1899,8 @@ def shadow_rounds(cfg, config_path, seen, sdir, now, idle_override=False, extern
         lines.append(f"- {col}=shadow: {streak}/{need} clean rounds, {distinct} distinct sessions "
                      f"(needs {ROUND_MIN_SESSIONS}); candidates now: "
                      f"{', '.join(v['name'] for v in would.values()) or 'none'}; misses this round: {missed}")
-        if streak >= need and distinct >= ROUND_MIN_SESSIONS and not c.get("flipped_at"):
+        if streak >= need and int(c.get("verified") or 0) >= need and distinct >= ROUND_MIN_SESSIONS \
+                and not c.get("flipped_at"):
             try:
                 with open(config_path, "a") as fh:
                     fh.write(f"\n# stima-api #7061: written by session-reaper {stamp} after {streak} clean shadow "
