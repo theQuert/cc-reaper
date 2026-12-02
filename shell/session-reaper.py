@@ -45,6 +45,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -3317,6 +3318,10 @@ def bg_stop_candidates(cfg, now, table=None, only=None):
     return found, alive
 
 
+def claude_bin():
+    return shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
+
+
 def stop_bg(cfg, now, apply, found):
     """Stop (BG_STOP=apply on an applying live run) or list the bg_stop_candidates() sessions, at most BG_STOP_MAX.
     Returns (notes, number stopped)."""
@@ -3339,11 +3344,11 @@ def stop_bg(cfg, now, apply, found):
         again, _ = bg_stop_candidates(cfg, time.time(), only=short)
         if not again:
             notes.append(f"bg stop: kept {short} {name} (no longer a candidate at stop time)")
-        elif run(["claude", "stop", short], 60)[0] == 0:
+        elif (rc := run([claude_bin(), "stop", short], 60)[0]) == 0:
             stopped += 1
             notes.append(f"bg stop: stopped {short} {name} ({again[0][2]})")
         else:
-            notes.append(f"bg stop: could not stop {short} {name}")
+            notes.append(f"bg stop: could not stop {short} {name} (rc {rc})")
     return notes, stopped
 
 

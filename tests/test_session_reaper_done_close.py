@@ -481,7 +481,7 @@ class BackgroundStop(unittest.TestCase):
              mock.patch.object(reaper, "run", return_value=(0, "")) as run:
             notes, n = reaper.stop_bg(dict(self.cfg, BG_STOP="apply"), NOW, True, found)
         self.assertEqual(n, 1)
-        self.assertEqual([c.args[0] for c in run.call_args_list], [["claude", "stop", "b1"]])
+        self.assertEqual([c.args[0] for c in run.call_args_list], [[reaper.claude_bin(), "stop", "b1"]])
         self.assertEqual(notes[0], "bg stop: kept b0 loop #0 (no longer a candidate at stop time)")
 
     def test_shadow_lists_and_apply_stops_with_claude_stop_only_up_to_the_cap(self):
@@ -496,8 +496,23 @@ class BackgroundStop(unittest.TestCase):
             self.assertEqual((n, run.call_count), (0, 0))
             notes, n = reaper.stop_bg(dict(self.cfg, BG_STOP="apply", BG_STOP_MAX="2"), NOW, True, found)
         self.assertEqual(n, 2)
-        self.assertEqual([c.args[0] for c in run.call_args_list], [["claude", "stop", "b0"], ["claude", "stop", "b1"]])
+        claude = reaper.claude_bin()
+        self.assertEqual([c.args[0] for c in run.call_args_list], [[claude, "stop", "b0"], [claude, "stop", "b1"]])
         self.assertEqual(notes[-1], "bg stop: deferred b2 loop #2 (per-round cap 2)")
+
+    def test_claude_is_found_under_the_launchd_path(self):
+        with mock.patch.dict(os.environ, {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"}), \
+             mock.patch.object(reaper.shutil, "which", return_value=None):
+            self.assertEqual(reaper.claude_bin(), os.path.expanduser("~/.local/bin/claude"))
+        with mock.patch.object(reaper.shutil, "which", return_value="/opt/x/claude"):
+            self.assertEqual(reaper.claude_bin(), "/opt/x/claude")
+
+    def test_a_failed_stop_names_its_exit_code(self):
+        found = [("b0", "loop #0", "state done")]
+        with mock.patch.object(reaper, "bg_stop_candidates", side_effect=lambda c, n, only=None: (found, {})), \
+             mock.patch.object(reaper, "run", return_value=(127, "")):
+            notes, n = reaper.stop_bg(dict(self.cfg, BG_STOP="apply"), NOW, True, found)
+        self.assertEqual((n, notes), (0, ["bg stop: could not stop b0 loop #0 (rc 127)"]))
 
 
 class ActAtCloseTime(unittest.TestCase):
