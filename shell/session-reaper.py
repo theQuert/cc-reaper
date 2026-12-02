@@ -2565,7 +2565,7 @@ def observing_tail(brief):
     m = OBSERVING_BRIEF.match(brief or "")
     if not m:
         return ""
-    pending = m.group(1) == "wait check-by"
+    pending = m.group(1).endswith(" check-by")
     return ("\n\nSTATUS blocked\nobserve-owner: none. The session that held this observing card is gone, so nobody owns "
             "the observation. " + ("Its check-by still stands. " if pending else "It has no check-by. ")
             + "The next session to take the card posts `observe-owner:` and a check-by, or closes it (stima-api#11474).")
