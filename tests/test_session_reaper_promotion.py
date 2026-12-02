@@ -381,6 +381,17 @@ class Scan(unittest.TestCase):
         self.append("\n", text(NOW - 50))
         self.assertTrue(self.same()["loop"])
 
+    def test_a_stopped_wakeup_and_the_two_minute_grace_read_the_same_cached_or_not(self):
+        for with_cache in (False, True):
+            for lines, want in (([wakeup(NOW - 10, 600)], True),
+                                ([wakeup(NOW - 10, 600), wakeup(NOW - 5, 600, stop=True)], False),  # the stop that follows
+                                ([wakeup(NOW - 700, 600 + 60)], True),  # due 40 s ago: inside the grace
+                                ([wakeup(NOW - 700, 500)], False),  # due 200 s ago
+                                ([wakeup(NOW - 700, 500), wakeup(NOW - 10, 600)], True)):  # the newest wins
+                self.cache.clear()
+                self.path.write_text("".join(lines))
+                self.assertEqual(self.facts(cache=with_cache)["loop"], want, (with_cache, lines))
+
     def test_the_cache_file_round_trips_and_a_bad_one_is_ignored(self):
         self.append(wakeup(NOW - 100), cron(NOW - 100))
         self.facts()
