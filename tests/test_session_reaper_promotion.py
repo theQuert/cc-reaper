@@ -358,6 +358,18 @@ class Scan(unittest.TestCase):
         self.path.write_text(text(NOW - 90))  # shorter than the cached offset
         self.assertFalse(self.same()["loop"])
 
+    def test_another_file_with_the_same_bytes_before_the_offset_is_still_another_file(self):
+        filler = text(NOW - 90) * 3  # what the cache's tail check compares: identical in both files
+        wake = wakeup(NOW - 100)
+        junk = '{"j":"' + "a" * (len(wake) - 9) + '"}\n'
+        self.assertEqual(len(junk), len(wake))
+        self.path.write_text(junk + filler)
+        self.assertFalse(self.facts()["loop"])
+        other = self.tmp / "other.jsonl"  # a different inode whose bytes before the cached offset end the same way
+        other.write_text(wake + filler + text(NOW - 80))
+        os.replace(other, self.path)
+        self.assertTrue(self.same()["loop"])
+
     def test_a_line_still_being_written_counts_as_before_and_is_read_again_whole(self):
         self.append(text(NOW - 90))
         partial = wakeup(NOW - 100)
@@ -444,6 +456,12 @@ class RunBudget(unittest.TestCase):
         with mock.patch.object(reaper, "run", return_value=(0, "{}")) as run, mock.patch.object(reaper, "RUN_BUDGET", -1):
             self.assertIsNone(reaper.search_claimed("theQuert/stima-api"))
         run.assert_not_called()
+
+    def test_a_search_page_is_cut_to_what_is_left_of_the_run(self):
+        left = reaper.time.monotonic() - reaper.RUN_START + 40
+        with mock.patch.object(reaper, "run", return_value=(1, "")) as run, mock.patch.object(reaper, "RUN_BUDGET", left):
+            reaper.search_claimed("theQuert/stima-api")
+        self.assertLessEqual(run.call_args.args[1], 41)
 
     def test_no_comment_batch_starts_past_the_run_budget_and_a_started_one_is_cut_to_what_is_left(self):
         with mock.patch.object(reaper, "run", return_value=(1, "")) as run, mock.patch.object(reaper, "RUN_BUDGET", -1):
