@@ -2558,6 +2558,18 @@ def has_marker(issue_ref, sid):
     return bool(marked) and (not claimed or marked[-1] > claimed[-1])
 
 
+OBSERVING_BRIEF = re.compile(r"^delivery #\d+: observing ->")
+
+
+def observing_tail(brief):
+    if not brief or not OBSERVING_BRIEF.match(brief):
+        return ""
+    pending = any(line.strip().startswith("wake:") for line in brief.splitlines()[1:])
+    return ("\n\nSTATUS blocked\nobserve-owner: none. The session that held this observing card is gone, so nobody owns "
+            "the observation. " + ("Its check-by still stands. " if pending else "It has no check-by. ")
+            + "The next session to take the card posts `observe-owner:` and a check-by, or closes it (stima-api#11474).")
+
+
 def release_comment(rec_tmux, sid, cwd, ref, cfg, now):
     """The reap comment on a claimed issue. Its first line releases the claim (stima-api#7000): delivery_state.claimant()
     ends a claim at a `Released by ... session <id>` first line (#6134), so the issue reads unclaimed, not owned by a
@@ -2568,7 +2580,7 @@ def release_comment(rec_tmux, sid, cwd, ref, cfg, now):
     at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
     return (f"Released by {rec_tmux} session {sid} (reaped {at}); next: {step}\n\n"
             f"Session `{rec_tmux}` (`{sid}`) finished and was reaped by session-reaper. "
-            f"Resume it with `cd {cwd} && claude --resume {sid}`.\n\n<!-- session-reaper:{sid} -->")
+            f"Resume it with `cd {cwd} && claude --resume {sid}`.{observing_tail(brief)}\n\n<!-- session-reaper:{sid} -->")
 
 
 def notmine_comment(rec_tmux, sid, cwd, why, pid=None):
@@ -3011,14 +3023,14 @@ def claim_facts(ds, comments, updated):
                     "aliases": sorted(aliases)}
 
 
-def dead_claim_comment(who, label, claim_id, since):
+def dead_claim_comment(who, label, claim_id, since, brief=None):
     sid, name = who["session"], (who.get("name") or "").strip()
     at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(since))
     return (f"Released by {who.get('harness') or 'claude'} session {sid}" + (f" ({name})" if name else "")
             + f": session {label} is not in the live session list since {at}\n\n"
             f"session-reaper found no tmux session or sessions.json entry named `{label}` or carrying id `{sid}`, and "
             "nothing from that session on this issue for 6 hours or more, so its claim is released and the issue reads "
-            "unclaimed. The issue, its labels and its check-by are untouched.\n\n"
+            "unclaimed. The issue, its labels and its check-by are untouched." + observing_tail(brief) + "\n\n"
             f"<!-- {DEAD_CLAIM_MARK}{dead_claim_key(label, claim_id)} -->")
 
 
@@ -3120,7 +3132,7 @@ def release_dead_claims(cfg, now, apply, extra=((), ())):
             if any(a in names for a in facts.get("aliases", [])):
                 out["alive"] += 1
                 continue
-            if comment((repo, str(n)), dead_claim_comment(who, label, claim_id, since)):
+            if comment((repo, str(n)), dead_claim_comment(who, label, claim_id, since, oracle_brief(repo, n, cfg, now))):
                 out["released"].append((n, label, since))
                 cache.get(str(n), {})["updated"] = ""  # our own comment moved the issue: read it again
             else:
