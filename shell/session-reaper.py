@@ -105,9 +105,9 @@ DEFAULTS = {
     # `apply`: a session the state calls DONE, kept only by STATE_SOFT reasons and passing every existing gate
     # (state_gates()), closes; `shadow`: a `would-close: state DONE` row only; `off`: neither. Its own column and counter.
     "STATE_DONE": "shadow",
-    # Clean shadow rounds in a row (each with a candidate, at least 3 distinct sessions over the streak, 25+ min apart,
-    # counted only on the live config at APPLY=1) after which the sweep writes `<FLAG>=apply` for that one source
-    # (STATE_DONE, ORACLE_NOT_MINE) into the live policy, with a line in the report.
+    # Clean shadow rounds in a row (each evaluated without error, at least 3 distinct sessions over the streak, 25+ min
+    # apart, counted only on the live config at APPLY=1) after which the sweep writes `<FLAG>=apply` for that one source
+    # (STATE_DONE, ORACLE_NOT_MINE, DONE_GRACE, BARE_TMUX, BG_STOP) into the live policy, with a line in the report.
     "SHADOW_CLEAN_ROUNDS": "5",
     # stima-api#7106: `on`: at APPLY, a session whose newest reply (written after its last prompt) ends on a bare
     # SESSION-DONE line (said_done) gets `claude-task-done` (session=<id>, at=<UTC>) in its scratchpads (<SCRATCH_ROOT>/*/<id>) and in
@@ -384,7 +384,22 @@ WT_BUDGET = 900  # seconds of a run that may go to worktree git checks; the laun
 # at load 120), ran past an hour, and wrote no report from 05:39 to 12:40 TPE. Past RUN_BUDGET the remaining sessions
 # are kept unjudged (fail-closed: nothing is reaped) so the run ends and the report is written.
 RUN_BUDGET = float(os.environ.get("REAPER_RUN_BUDGET", "1200"))
+# stima-api#11279: gather() had no bound of its own. The launchd job runs at ProcessType Background, where at load 95
+# 0.25 s of CPU took 79 s (a terminal: 1.9 s) and a `ps` 2-14 s (0.07 s), so a gather of 72 s in a terminal outlasted
+# RUN_BUDGET+300 and no round reached sessions.json or the shadow counter. Past GATHER_BUDGET gather() starts no
+# further session (each is listed unjudged, `gather-budget`) and a transcript scan stops where it is, keeping its
+# progress for the next run.
+GATHER_BUDGET = float(os.environ.get("REAPER_GATHER_BUDGET", "300"))
 IN_REAP = False
+
+
+def budget_left():
+    """Seconds of RUN_BUDGET this run has left (negative once the run deadline fired: RUN_BUDGET is then -1)."""
+    return RUN_BUDGET - (time.monotonic() - RUN_START)
+
+
+def gather_expired():
+    return time.monotonic() - RUN_START > GATHER_BUDGET
 _wt_seen = {}
 
 
@@ -972,33 +987,129 @@ def quiet_since(status, status_at, facts):
     return status_at, ""
 
 
-def transcript_facts(path, now):
+SCAN_CACHE_VERSION = 1
+SCAN_TAIL_CHECK = 64  # bytes before the cached offset compared with the file before the cache is trusted
+SCAN_CACHE_KEEP = 3 * 86400  # an entry nobody asked for this long is dropped
+
+
+def _scan_state():
+    return {"wake": None, "crons": [], "dels": 0}
+
+
+def _scan_apply(state, line):
+    """Fold one transcript line into the pending ScheduleWakeup / CronCreate / CronDelete state. The newest wakeup
+    wins; a cron is kept with only the two inputs cron_pending() reads."""
+    if b'"ScheduleWakeup"' not in line and b'"Cron' not in line:
+        return
+    try:
+        e = json.loads(line)
+    except ValueError:
+        return
+    if e.get("type") != "assistant" or e.get("isSidechain"):
+        return
+    for b in blocks(e):
+        if b.get("type") != "tool_use":
+            continue
+        inp = b.get("input") or {}
+        if b.get("name") == "ScheduleWakeup":
+            state["wake"] = [ts(e), float(inp.get("delaySeconds") or 0), bool(inp.get("stop"))]
+        elif b.get("name") == "CronCreate":
+            state["crons"].append([ts(e), {k: inp[k] for k in ("recurring", "cron") if k in inp}])
+        elif b.get("name") == "CronDelete":
+            state["dels"] += 1
+
+
+def _scan_entry_valid(path, st, entry):
+    """A cached scan is reused only for the same file (inode) that has not shrunk below the offset and whose bytes just
+    before that offset are the ones the scan ended on. A transcript is append-only: anything else is read again."""
+    try:
+        off, tail = int(entry["off"]), bytes.fromhex(entry["tail"])
+        if entry["ino"] != st.st_ino or off < 0 or off > st.st_size or not isinstance(entry["crons"], list):
+            return False
+        if not off:
+            return True
+        with open(path, "rb") as f:
+            f.seek(off - len(tail))
+            return f.read(len(tail)) == tail
+    except (KeyError, TypeError, ValueError, OSError):
+        return False
+
+
+def scan_transcript(path, now, deadline=None, cache=None):
+    """(state, complete): what the whole transcript says about pending wakeups and crons. With a `cache` ({path: entry})
+    only the bytes appended since the entry was written are read, and the entry is moved to the last complete line; a
+    last line without its newline (a record being written) counts for this call and is read again whole next time.
+    `deadline` (time.monotonic()): past it the scan stops, keeps what it read in the cache and returns complete False."""
+    st = path.stat()
+    key = str(path)
+    entry = cache.get(key) if cache is not None else None
+    state, off = _scan_state(), 0
+    if entry and _scan_entry_valid(path, st, entry):
+        state = {"wake": entry.get("wake"), "crons": [list(c) for c in entry["crons"]], "dels": int(entry.get("dels") or 0)}
+        off = int(entry["off"])
+    complete, n, final = True, 0, None
+    with open(path, "rb") as f:
+        f.seek(off)
+        for line in f:
+            if not line.endswith(b"\n"):
+                final = {"wake": state["wake"], "crons": [list(c) for c in state["crons"]], "dels": state["dels"]}
+                _scan_apply(final, line)
+                break
+            _scan_apply(state, line)
+            off += len(line)
+            n += 1
+            if deadline is not None and n % 256 == 0 and time.monotonic() > deadline:
+                complete = False
+                break
+        if cache is not None:
+            f.seek(max(0, off - SCAN_TAIL_CHECK))
+            tail = f.read(min(off, SCAN_TAIL_CHECK))
+            state["crons"] = [c for c in state["crons"] if cron_pending(c[1], c[0], now)]  # one that is over stays over
+            cache[key] = {"ino": st.st_ino, "off": off, "tail": tail.hex(), "seen": now, **state}
+    return (final or state), complete
+
+
+def load_scan_cache(path):
+    """{transcript path: entry} from the cache file; {} for a file that is missing, broken or of another version."""
+    try:
+        doc = json.loads(Path(path).read_text())
+        files = doc["files"]
+        if doc.get("v") != SCAN_CACHE_VERSION or not isinstance(files, dict):
+            return {}
+        return {k: v for k, v in files.items() if isinstance(v, dict)}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def save_scan_cache(path, cache, now):
+    """Write the cache beside the sessions.json it serves, atomically; an entry unused for SCAN_CACHE_KEEP is dropped."""
+    keep = {k: v for k, v in cache.items() if isinstance(v.get("seen"), (int, float)) and now - v["seen"] < SCAN_CACHE_KEEP}
+    cache.clear()
+    cache.update(keep)
+    try:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps({"v": SCAN_CACHE_VERSION, "files": keep}))
+        os.replace(tmp, path)
+    except OSError:
+        pass  # the next run scans again, as before the cache
+
+
+def transcript_facts(path, now, deadline=None, cache=None):
+    """What the transcript says about the session. `cache` and `deadline`: see scan_transcript(); the facts then carry
+    `scan_unread` True when the scan was cut, and the pending wakeup and crons are those found so far."""
     facts = {"loop": False, "crons": 0, "last_text": "", "text_at": 0, "asking": False, "prompt_at": 0,
-             "activity_at": 0, "sysinput_at": 0}
+             "activity_at": 0, "sysinput_at": 0, "scan_unread": False}
     if not path:
         return facts
+    state, complete = scan_transcript(path, now, deadline, cache)
+    facts["scan_unread"] = not complete
+    wake = state["wake"]
+    # A wakeup that already fired left its turn; only a future one is pending.
+    facts["loop"] = bool(wake) and not wake[2] and wake[0] + wake[1] > now - 120
+    facts["crons"] = sum(1 for created, inp in state["crons"] if cron_pending(inp, created, now)) - state["dels"]
     with open(path, "rb") as f:
-        for line in f:
-            if b'"ScheduleWakeup"' not in line and b'"Cron' not in line:
-                continue
-            try:
-                e = json.loads(line)
-            except ValueError:
-                continue
-            if e.get("type") != "assistant" or e.get("isSidechain"):
-                continue
-            for b in blocks(e):
-                if b.get("type") != "tool_use":
-                    continue
-                inp = b.get("input") or {}
-                if b.get("name") == "ScheduleWakeup":
-                    # A wakeup that already fired left its turn; only a future one is pending.
-                    due = ts(e) + float(inp.get("delaySeconds") or 0)
-                    facts["loop"] = not inp.get("stop") and due > now - 120
-                elif b.get("name") == "CronCreate" and cron_pending(inp, ts(e), now):
-                    facts["crons"] += 1
-                elif b.get("name") == "CronDelete":
-                    facts["crons"] -= 1
         offset = max(0, path.stat().st_size - TAIL_BYTES)
         f.seek(offset)
         tail = f.read().split(b"\n")[1 if offset else 0:]  # a mid-file seek lands inside a line
@@ -1144,6 +1255,22 @@ def gather(cfg, now, include_bg=False):
         except (OSError, ValueError):
             continue
     session_ids = {d["sessionId"] for _, d in records if isinstance(d.get("sessionId"), str)}
+    # stima-api#11279: the transcript scan keeps what it found per file between runs (cfg["_scan_cache"], set by main()
+    # beside the shadow counters), and the cache is written however gather() ends
+    store = cfg.get("_scan_cache")
+    _SCAN["cache"] = load_scan_cache(store) if store else None
+    try:
+        return _gather(cfg, now, include_bg, table, wts, found, records, session_ids)
+    finally:
+        if store and _SCAN["cache"] is not None:
+            save_scan_cache(store, _SCAN["cache"], now)
+        _SCAN["cache"] = None
+
+
+_SCAN = {"cache": None}  # the transcript scan cache of the gather() in progress
+
+
+def _gather(cfg, now, include_bg, table, wts, found, records, session_ids):
     for f, d in records:
         pid = d.get("pid")
         running = pid in table
@@ -1157,6 +1284,9 @@ def gather(cfg, now, include_bg=False):
         alive = running and " ".join(d.get("procStart", "").split()) == table[pid][1]
         if not alive:
             _skip(d, f, "procstart-mismatch" if running else "pid-gone", running, now)
+            continue
+        if gather_expired():  # a live session this run did not get to: unjudged, and nothing is closed on it
+            _skip(d, f, "gather-budget", True, now)
             continue
         attach_pid = None
         if kind == "bg":
@@ -1198,7 +1328,7 @@ def _record(cfg, now, table, wts, f, d, pane, state, attach_pid):
         repos.append(claim[0] if claim else "")
         if claim and claim not in claims:
             claims.append(claim)
-    facts = transcript_facts(transcript_path(sid), now)
+    facts = transcript_facts(transcript_path(sid), now, RUN_START + GATHER_BUDGET, _SCAN["cache"])
     status_at = d.get("statusUpdatedAt")
     # stima-api#11279: the idle clock runs from the last real activity when only a system input (rc-reconnect's
     # /remote-control and /rename) moved statusUpdatedAt; quiet_since() keeps statusUpdatedAt in every other case
@@ -1638,17 +1768,63 @@ def _active_mark(s):
     return s.get("active_at", s.get("status_at"))
 
 
-def shadow_rounds(cfg, config_path, seen, sdir, now, idle_override=False, external=None):
+INTERNAL_SOURCES = tuple(c for c in SHADOW_SOURCES if c not in EXTERNAL_SOURCES)
+SOURCE_ERROR = {"STATE_DONE": "state_error", "DONE_GRACE": "done_grace_error", "ORACLE_NOT_MINE": "oracle_not_mine_error"}
+STATE_UNJUDGED = ("round-deadline", "judge-timeout", "brief-unread-in-this-run")
+
+
+def evaluation_gaps(swept, state_on, seen):
+    """{source: why} for the sweep's own shadow sources (STATE_DONE, ORACLE_NOT_MINE, DONE_GRACE) this round did not
+    evaluate: the sweep aborted or had no state, a session was left unjudged (run budget, gather budget, an oracle
+    read not started, a transcript not read to its end), a decide() failed, or the path itself reported an error
+    (stima-api#11279). A source in it counts no round and loses no streak. BARE_TMUX and BG_STOP read their own
+    candidates after the sweep and answer for themselves (shadow_rounds() skips one it could not read)."""
+    why = ""
+    if not swept:
+        why = "the sweep aborted"
+    elif not state_on:
+        why = "no session state this round"
+    elif any(w == "gather-budget" for _, w, live in SKIPPED if live):
+        why = "a live session was not gathered in time"
+    elif ORACLE_SKIPPED[0]:
+        why = f"{ORACLE_SKIPPED[0]} oracle read(s) not started in time"
+    else:
+        for s, keep, outcome in seen:
+            if "unjudged:run-budget" in (keep or ()):
+                why = "a session was left unjudged by the run budget"
+            elif outcome == "error":
+                why = f"deciding {s.get('tmux')} failed"
+            elif s.get("scan_unread"):
+                why = f"the transcript of {s.get('tmux')} was not read to its end"
+            if why:
+                break
+    out = {c: why for c in INTERNAL_SOURCES} if why else {}
+    for col, key in SOURCE_ERROR.items():
+        if col not in out and any(s.get(key) for s, _, _ in seen):
+            out[col] = f"{key.replace('_', ' ')} on a session"
+    if "STATE_DONE" not in out:
+        bad = [r for r in STATE_ROWS if r.get("state") == "UNKNOWN" and any(
+            x in STATE_UNJUDGED or str(x).startswith("error:") for x in r.get("reasons") or ())]
+        if bad:
+            out["STATE_DONE"] = f"{len(bad)} session state(s) could not be judged"
+    return out
+
+
+def shadow_rounds(cfg, config_path, seen, sdir, now, idle_override=False, external=None, gaps=None):
     """The clean-round counter of each SHADOW_SOURCES flag still at `shadow` (SCRIPT-SAFE-RULE, stima-api #7061).
 
     A round counts only on the live CONFIG at APPLY=1 with no --idle-minutes (round_refused()), and only
     ROUND_MIN_SECONDS after the last counted round. Each source keeps its own counter: its would-close set is the kept
     sessions it would close under `apply` (STATE_DONE: the state's DONE with every gate passing; ORACLE_NOT_MINE: the
     #7001 trial). The next counted round checks them: a session still there whose
-    status changed (busy, or a newer statusUpdatedAt) is a miss, and a miss resets that source's streak; a round whose
-    previous set had at least one candidate and no miss counts clean; a session gone counts nothing against it. At
-    SHADOW_CLEAN_ROUNDS clean rounds in a row that saw at least ROUND_MIN_SESSIONS distinct sessions, the sweep appends
-    `<FLAG>=apply` to the live policy file and says so in the report. Returns report lines."""
+    status changed (busy, or a newer statusUpdatedAt) is a miss, and a miss resets that source's streak; a round with
+    no miss counts clean, whether or not the previous set had a candidate (stima-api#11279: DONE_GRACE and STATE_DONE
+    have none most rounds, and a path that never counted never promoted), once the source has a snapshot to verify;
+    a session gone counts nothing against it. A source `gaps` names ({source: why}) was not evaluated this round (the
+    sweep aborted, a session went unjudged, an error in that path): it counts nothing and resets nothing, and its
+    snapshot stays what the last evaluated round left. At SHADOW_CLEAN_ROUNDS clean rounds in a row that saw at least
+    ROUND_MIN_SESSIONS distinct sessions (so quiet rounds alone never promote), the sweep appends `<FLAG>=apply` to
+    the live policy file and says so in the report. Returns report lines."""
     refused = round_refused(cfg, config_path, idle_override)
     if refused:
         return [f"- no shadow round counted: {refused}"]
@@ -1665,7 +1841,7 @@ def shadow_rounds(cfg, config_path, seen, sdir, now, idle_override=False, extern
                 f"(needs {ROUND_MIN_SECONDS // 60})"]
     need = int(cfg.get("SHADOW_CLEAN_ROUNDS") or 5)
     current = {s["sid"]: s for s, _, _ in seen}
-    external = external or {}
+    external, gaps, counted = external or {}, gaps or {}, False
     lines, stamp = [], time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(now))
     for col in SHADOW_SOURCES:
         if cfg.get(col, DEFAULTS.get(col, "shadow")) != "shadow":
@@ -1673,8 +1849,13 @@ def shadow_rounds(cfg, config_path, seen, sdir, now, idle_override=False, extern
         if col in EXTERNAL_SOURCES and (col not in external or None in external[col]):
             lines.append(f"- {col}=shadow: no round counted: its candidates could not be read this run")
             continue
+        if gaps.get(col):
+            lines.append(f"- {col}=shadow: no round counted: not evaluated this round ({gaps[col]})")
+            continue
+        counted = True
         c = data.get(col) if isinstance(data.get(col), dict) else {}
         data[col] = c
+        baseline = "last" in c  # a first round has no earlier snapshot to verify
         prev, misses = c.get("last") or {}, []
         if col in EXTERNAL_SOURCES:
             # BARE_TMUX / BG_STOP (stima-api#11279): {key: name} of this round's candidates and the keys alive now. A
@@ -1693,7 +1874,7 @@ def shadow_rounds(cfg, config_path, seen, sdir, now, idle_override=False, extern
         if misses:
             c["streak"], c["sessions"] = 0, []
             c["misses"] = (c.get("misses") or [])[-50:] + misses
-        elif prev:
+        elif baseline:
             c["streak"] = int(c.get("streak") or 0) + 1
             c["sessions"] = sorted(set(c.get("sessions") or ()) | set(prev))
         would = {}
@@ -1719,6 +1900,8 @@ def shadow_rounds(cfg, config_path, seen, sdir, now, idle_override=False, extern
                 lines.append(f"- FLIP: {col}=apply written to {config_path} after {streak} clean rounds")
             except OSError as e:
                 lines.append(f"- FLIP of {col} not written to {config_path}: {e}")
+    if not counted:  # nothing was evaluated: the round clock and the counters stay as they were
+        return lines
     data["_last_round_at"] = now
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
@@ -1885,6 +2068,8 @@ def _decide(s, cfg, now=None):
         keep.append("shell-child")
     if s["loop"]:
         keep.append("loop-pending")
+    if s.get("scan_unread"):  # the transcript was not read to its end: a wakeup or cron may be pending (stima-api#11279)
+        keep.append("transcript-unread")
     if s["crons"] > 0 or s["scheduled"]:
         keep.append("scheduled-task")
     if s["asking"]:
@@ -2688,8 +2873,11 @@ def search_claimed(repo):
           'items: [.items[] | select(.pull_request == null) | {n: .number, u: .updated_at}]}')
     found, seen = [], 0
     for page in range(1, DEAD_CLAIM_PAGES + 1):
+        if budget_left() <= 0:  # stima-api#11279: a page started past the run budget is a run past its deadline
+            return None
         rc, out = run(["gh", "api", "-X", "GET", "search/issues", "-f", "q=" + query, "-f", "sort=updated",
-                       "-f", "order=desc", "-f", f"per_page={DEAD_CLAIM_PAGE}", "-f", f"page={page}", "--jq", jq], 90)
+                       "-f", "order=desc", "-f", f"per_page={DEAD_CLAIM_PAGE}", "-f", f"page={page}", "--jq", jq],
+                      min(90, max(5, budget_left())))
         try:
             if rc != 0:
                 return None
@@ -2717,11 +2905,14 @@ def read_comment_batches(repo, nums):
     got = {}
     fallbacks = 0
     for i in range(0, len(nums), DEAD_CLAIM_BATCH):
+        if budget_left() <= 0:  # the issues left out are read again next run
+            break
         chunk = nums[i:i + DEAD_CLAIM_BATCH]
         fields = " ".join(f"i{n}: issue(number: {n}) {{ comments(last: 100) {{ pageInfo {{ hasPreviousPage }} "
                           f"nodes {{ id createdAt body }} }} }}" for n in chunk)
         query = f"query($o: String!, $n: String!) {{ repository(owner: $o, name: $n) {{ {fields} }} }}"
-        rc, out = run(["gh", "api", "graphql", "-f", "o=" + owner, "-f", "n=" + name, "-f", "query=" + query], 120)
+        rc, out = run(["gh", "api", "graphql", "-f", "o=" + owner, "-f", "n=" + name, "-f", "query=" + query],
+                      min(120, max(5, budget_left())))
         try:
             data = json.loads(out)["data"]["repository"]
             if not isinstance(data, dict):
@@ -2736,7 +2927,7 @@ def read_comment_batches(repo, nums):
             except (KeyError, TypeError):
                 continue
             if partial:
-                if fallbacks >= DEAD_CLAIM_FALLBACKS:
+                if fallbacks >= DEAD_CLAIM_FALLBACKS or budget_left() <= 0:
                     continue
                 fallbacks += 1
                 full = fresh_comments(repo, n)
@@ -2750,7 +2941,10 @@ def read_comment_batches(repo, nums):
 def fresh_comments(repo, num):
     """The issue's comments now, never the run's memo; None when gh could not say."""
     _comments_cache.pop((repo, num), None)
-    rc, out = run(["gh", "issue", "view", str(num), "-R", repo, "--json", "comments", "-q", ".comments"], 60)
+    if budget_left() <= 0:
+        return None
+    rc, out = run(["gh", "issue", "view", str(num), "-R", repo, "--json", "comments", "-q", ".comments"],
+                  min(60, max(5, budget_left())))
     try:
         rows = json.loads(out)
         return [_comment_row(c) for c in rows] if rc == 0 and isinstance(rows, list) else None
@@ -2845,6 +3039,8 @@ def release_dead_claims(cfg, now, apply, extra=((), ())):
     state = read_state_live(cfg, now)
     if state is None:
         return closed("sessions.json not readable or stale")
+    if any(why == "gather-budget" for _, why, live in SKIPPED if live):  # a live session this run never gathered
+        return closed("a live session was not gathered in time")
     ds = load_oracle(cfg)
     if ds is None:
         return closed("oracle (delivery_state.py) not importable")
@@ -3308,6 +3504,7 @@ def main(argv=None):
     live_run = live_config(args.config) and args.idle_minutes is None
     sdir = state_dir(cfg)
     sdir.mkdir(parents=True, exist_ok=True)
+    cfg["_scan_cache"] = str(sdir / "transcript-scan-cache.json")  # what the transcript scan found, kept between runs
     lock = open(sdir / "session-reaper.lock", "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -3424,11 +3621,12 @@ def main(argv=None):
         except Exception as e:
             notes.append(f"bg stop: {type(e).__name__}: {e}")
     try:
-        if swept and state_on and not args.only:  # one round per whole sweep that had a state
+        if not args.only:  # one round per sweep; a path the sweep did not evaluate says so (evaluation_gaps)
             external = {"BARE_TMUX": (None if bare is None else {sid: name for name, sid, _ in bare}, tmux_ids),
                         "BG_STOP": (None if bg is None else {short: name for short, name, _ in bg},
                                     None if bg_alive is None else set(bg_alive))}
-            rounds = shadow_rounds(cfg, args.config, seen, sdir, now, args.idle_minutes is not None, external)
+            rounds = shadow_rounds(cfg, args.config, seen, sdir, now, args.idle_minutes is not None, external,
+                                   evaluation_gaps(swept, state_on, seen))
     except Exception as e:  # the counter must not stop the report
         failures.append(f"shadow rounds: {type(e).__name__}: {e}")
     try:

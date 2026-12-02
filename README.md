@@ -815,7 +815,16 @@ the deployed config sets `APPLY=1`.**
   `BARE_TMUX`, `BG_STOP`, and `EXITING_SHELL` for the bare shell an unconfirmed `exiting` record
   left) with its mode, its candidates and what it acted on. A `shadow` path only
   reports. Each shadow path is promoted to `apply` by its own clean-round counter
-  (`SHADOW_CLEAN_ROUNDS`).
+  (`SHADOW_CLEAN_ROUNDS`): a round counts for a path that was evaluated without error, with candidates or
+  without, and a streak must have verified at least 3 distinct sessions, so quiet rounds alone never promote. A path
+  the round did not evaluate (the sweep aborted, a session went unjudged, an error in that path) counts nothing and
+  resets nothing; `BARE_TMUX` and `BG_STOP` read their own candidates and count even when the sweep aborted.
+- **A sweep stays inside its budget:** the transcript scan keeps, per transcript, what it found and where it stopped
+  (`~/.cc-reaper/state/transcript-scan-cache.json`) and reads only what was appended; `gather()` starts no further
+  session past `REAPER_GATHER_BUDGET` (300 s; the session is listed unjudged as `gather-budget`, and a transcript
+  not read to its end keeps its session as `transcript-unread`); the dead-claim pass starts no `gh` read past
+  `REAPER_RUN_BUDGET`. A launchd job at `ProcessType Background` runs 30 to 40 times slower than a terminal at
+  load 95, which is why a sweep that takes 72 s in a terminal can pass 1500 s.
 - **Background stop (`BG_STOP`, shadow by default):** a `claude --bg` worker in the daemon's roster
   (pid and start time must match), named by `BG_STOP_NAMES`, not attached, pinned or protected,
   whose job state is done or failed or blocked on a usage limit, with nothing in flight (no
