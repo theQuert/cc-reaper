@@ -38,6 +38,25 @@ class ReleaseComment(unittest.TestCase):
         self.assertIn(f"<!-- session-reaper:{SID} -->", text)
         self.assertIn(f"claude --resume {SID}", text)
 
+    def test_an_observing_card_is_released_as_blocked_with_no_owner_11474(self):
+        window = "delivery #10076: observing (frontend+backend) -> wait observation-window  [abc]"
+        for brief, pending in (("delivery #8995: observing (backend) -> wait check-by  [abc]\n  wake: 2026-12-03T00:00:00Z: external: x", "Its check-by still stands."),
+                               (window + "\n  wake: 2026-12-03T00:00:00Z: the plan's observation window closes", "It has no check-by."),
+                               ("delivery #10076: observing -> wait observation-window  [abc]", "It has no check-by.")):
+            with self.subTest(pending=pending), mock.patch.object(reaper, "oracle_brief", return_value=brief):
+                text = reaper.release_comment("work", SID, "/w", ("theQuert/stima-api", "10076"), self.cfg, NOW)
+                self.assertTrue(text.startswith(f"Released by work session {SID}"))
+                self.assertIn("\n\nSTATUS blocked\nobserve-owner: none.", text)
+                self.assertIn(pending, text)
+                self.assertNotIn("check-by 20", text)
+                dead = reaper.dead_claim_comment({"session": SID, "name": "work"}, "work", 1, NOW, brief)
+                self.assertTrue(dead.startswith(f"Released by claude session {SID}"))
+                self.assertIn("STATUS blocked\nobserve-owner: none.", dead)
+        for brief in (BRIEF, None, "delivery #7000: qa -> agent observing-notes  [abc]"):
+            with mock.patch.object(reaper, "oracle_brief", return_value=brief):
+                self.assertNotIn("STATUS blocked", reaper.release_comment("work", SID, "/w", ("theQuert/stima-api", "7000"), self.cfg, NOW))
+            self.assertNotIn("STATUS blocked", reaper.dead_claim_comment({"session": SID}, "work", 1, NOW, brief))
+
     def test_unread_oracle_is_said_not_guessed(self):
         with mock.patch.object(reaper, "oracle_brief", return_value=None):
             text = reaper.release_comment("work", SID, "/w", ("theQuert/stima-api", "7000"), self.cfg, NOW)
