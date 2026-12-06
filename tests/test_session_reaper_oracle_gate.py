@@ -3,6 +3,7 @@
 (`oracle:not-mine`): a stop it already reported, or a wait on a check-by it posted itself. Shadow first
 (ORACLE_NOT_MINE=shadow), live with ORACLE_NOT_MINE=apply. Run: python3 tests/test_session_reaper_oracle_gate.py"""
 
+import contextlib
 import importlib.util
 import json
 import shutil
@@ -67,11 +68,15 @@ def session(**kw):
 
 
 class Gate(unittest.TestCase):
-    def decide(self, briefs, mode="apply", wt=(), checkby="CLEAR", js=None, comments=(CLAIM, CHECK), **kw):
+    def decide(self, briefs, mode="apply", wt=(), checkby="CLEAR", js=None, comments=(CLAIM, CHECK),
+               search=(0, "false 0"), **kw):
+        # `search`: what the held_checkbys() search returns (stima-api#12205: every idle session is searched by its
+        # id); None leaves `run` to the caller's own patch.
         cfg = dict(BASE, ORACLE_NOT_MINE=mode)
         s = session(**kw)
         cb = checkby if callable(checkby) else (lambda r, n, c: checkby)
-        with mock.patch.object(reaper, "oracle_brief", side_effect=lambda r, n, c, at: briefs.get(n)), \
+        run = mock.patch.object(reaper, "run", return_value=search) if search is not None else contextlib.nullcontext()
+        with run, mock.patch.object(reaper, "oracle_brief", side_effect=lambda r, n, c, at: briefs.get(n)), \
              mock.patch.object(reaper, "issue_state", return_value="OPEN"), \
              mock.patch.object(reaper, "checkby_state", side_effect=cb), \
              mock.patch.object(reaper, "oracle_json", side_effect=js if callable(js) else None,
@@ -205,12 +210,12 @@ class Gate(unittest.TestCase):
         clear = dict(MINE_JSON, pending_check_by="")
         theirs = dict(MINE_JSON, claimant={"session": OTHER[:8], "name": "x", "harness": "claude"})
 
-        def held(nums, js=None, rc=0, head=None, idx=(), **kw):
+        def held(nums, js=None, rc=0, head=None, idx=(), briefs=None, **kw):
             out = (head or f"false {len(nums)}") + "".join(f"\n{n}" for n in nums)
             with mock.patch.object(reaper, "run", return_value=(rc, out)) as run, \
                     mock.patch.object(reaper, "indexed_checkbys", return_value=set(idx)), \
                     mock.patch.object(reaper, "checkby_state", side_effect=lambda r, n, c: self.fail("asked twice")):
-                keep = self.decide({}, js=js, **dict(done, **kw))[0]
+                keep = self.decide(briefs or {}, js=js, search=None, **dict(done, **kw))[0]
             return keep, run
 
         keep, run = held(["9843", "8959"])
@@ -218,7 +223,11 @@ class Gate(unittest.TestCase):
         argv = run.call_args[0][0]
         self.assertEqual(argv[:5], ["gh", "api", "-X", "GET", "search/issues"])
         self.assertIn(f"q=repo:{REPO} is:issue is:open {SID[:8]} in:comments", argv)
-        self.assertEqual(held(["9843"], js=clear)[0], [])
+        # stima-api#12205: a card it holds with no check-by keeps it unless the oracle reads its step ended
+        ended = "delivery #9843: closed -> none  [d]"
+        self.assertEqual(held(["9843"], js=clear, briefs={"9843": ended})[0], [])
+        self.assertEqual(held(["9843"], js=clear)[0], ["held-unknown:#9843"])
+        self.assertEqual(held(["9843"], js=clear, briefs={"9843": AGENT})[0], ["owed-step:#9843"])
         self.assertEqual(held(["9843"], js=theirs)[0], [])
         self.assertEqual(held([])[0], [])
         self.assertEqual(held([], rc=1)[0], ["check-by-unknown"])
@@ -242,8 +251,23 @@ class Gate(unittest.TestCase):
         docs = [("apertis-ai/docs", "61")]
         self.assertEqual(held(["9843"], claims=docs, owned=[{"path": Path("/w/d"), "marker": SID}],
                               comments=(CLAIM, CHECK, RELEASED))[0], ["check-by-open"])
+        # stima-api#11279: the open card keeps it too; #12205 review I3: and no search is paid for a kept session
         self.assertEqual(held(["9843"], claims=docs, owned=[{"path": Path("/w/d"), "marker": SID}])[0],
-                         ["card-open:#61", "check-by-open"])  # stima-api#11279: the open card keeps it too
+                         ["card-open:#61"])
+
+    def test_its_own_branch_claim_found_by_the_search_keeps_the_not_mine_wait_close(self):
+        # stima-api#12205 review I1: the claim comment carries the sid, so the search finds the branch claim #2 too;
+        # its check-by is the wait the not-mine rule closes on (#7001), never a held card's check-by-open
+        hit = (0, "false 1\n2")
+        keep, s = self.decide({"2": WAIT_CHECK_BY}, search=hit)
+        self.assertEqual(keep, [])
+        self.assertIn("wait check-by", s["oracle_not_mine"]["2"])
+        keep, s = self.decide({"2": WAIT_CHECK_BY}, mode="shadow", search=hit)
+        self.assertEqual(keep, ["issue-unknown:#2"])
+        self.assertIn("wait check-by", s["oracle_not_mine_shadow"]["2"])
+        ended = ("delivery #2: pr-open -> wait merge-gate  [d]\n"
+                 "  owner: the merge-gate wakes it; no watcher needed, and the session may end")
+        self.assertEqual(self.decide({"2": ended}, search=hit, js=dict(MINE_JSON, pending_check_by=DUE))[0], [])
 
     def test_a_busy_or_recently_idle_session_keeps(self):
         self.assertIn("status:busy", self.decide({"2": STOP}, status="busy")[0])
@@ -296,6 +320,9 @@ class NoRelease(unittest.TestCase):
         self.d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.d)
         self.cfg = dict(BASE, REAPED_DIR=str(self.d / "reaped"), CLOSED_LOG=str(self.d / "closed.md"))
+        patcher = mock.patch.object(reaper, "oracle_json", return_value=None)  # the owner/ETA read (stima-api#12205)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_a_not_mine_close_posts_no_release_comment(self):
         why = "wait check-by 2026-11-03T06:00:00Z; the dispatcher wakes it"

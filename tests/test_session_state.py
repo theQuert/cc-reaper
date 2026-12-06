@@ -26,6 +26,7 @@ def load(name, path):
 reaper = load("session_reaper", ROOT / "shell" / "session-reaper.py")
 ss = load("session_state", ROOT / "shell" / "session_state.py")
 reaper.ROSTER = Path("/nonexistent/cc-reaper-test/roster.json")  # never the live daemon roster (stima-api#11279)
+reaper.held_checkbys = lambda *a: []  # no GitHub search here; test_session_reaper_oracle_gate.py covers it
 REAL = json.loads((ROOT / "tests" / "fixtures" / "delivery-state-briefs.json").read_text())
 REPO = "theQuert/stima-api"
 CFG = dict(reaper.DEFAULTS, IDLE_MINUTES="60", DONE_GRACE_MINUTES="5",

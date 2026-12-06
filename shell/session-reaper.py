@@ -651,6 +651,8 @@ def refresh_briefs(s, cfg, now, extra=(), used=None):
     A key whose read in this run failed (None) is changed under `used`: it supports no DONE. Without `used`
     (confirm_close(), which runs after the judging threads), a key already read in this run counts unchanged."""
     refs = list(dict.fromkeys([*(s.get("claims") or ()), *((r, str(n)) for r, n in extra),
+                               # a close resting on a held card's ended step (held_gate()), stima-api#12205 review I2
+                               *((cfg["CHECKBY_REPO"], str(n)) for n in s.get("held_cards") or {}),
                                *(() if s.get("claims") else ((cfg["CHECKBY_REPO"], n) for n in named_issues(s, cfg)))]))
     changed = []
     for r, n in refs:
@@ -1488,12 +1490,16 @@ def indexed_checkbys():
         return set()
 
 
-def held_checkbys(s, cfg):
+def held_checkbys(s, cfg, skip=()):
     """OPEN or CLEAR for the open CHECKBY_REPO issues whose oracle names this session its claimant, found by one
     search for its id in issue comments (stima-api #10023: AnyFast's branches carry no issue number). Hits the
     dispatcher's index lists are asked first, and the first OPEN ends the reads. ["UNKNOWN"] when the search fails or
-    is incomplete; UNKNOWN for an oracle that cannot say, or once HELD_LOOKUPS reads found no OPEN."""
+    is incomplete; UNKNOWN for an oracle that cannot say, or once HELD_LOOKUPS reads found no OPEN.
+    s["held_found"] maps each issue read whose claimant is this session to its OPEN or CLEAR (held_gate() reads it).
+    `skip`: issue numbers never read (the session's branch claims, which claim_class() and checkby_state() judge; a
+    branch claim's own check-by here would retire #7001's not-mine wait close, stima-api#12205 review I1)."""
     repo = cfg["CHECKBY_REPO"]
+    found = s["held_found"] = {}
     rc, out = run(["gh", "api", "-X", "GET", "search/issues", "-f", f"q=repo:{repo} is:issue is:open "
                    f"{s['sid'][:8]} in:comments", "-f", "per_page=100",
                    "-q", r'"\(.incomplete_results) \(.total_count)", .items[].number'], 30)
@@ -1501,7 +1507,7 @@ def held_checkbys(s, cfg):
     if rc != 0 or len(words) < 2 or words[0] != "false" or words[1] != str(len(words) - 2):
         return ["UNKNOWN"]
     idx = indexed_checkbys()
-    nums = sorted(words[2:], key=lambda n: n not in idx)
+    nums = sorted((n for n in words[2:] if n not in {str(k) for k in skip}), key=lambda n: n not in idx)
     mine = [s["sid"].lower(), *(str(w["marker"]).lower() for w in s["owned"] if w.get("marker"))]
     states = []
     for i, n in enumerate(nums):
@@ -1515,9 +1521,53 @@ def held_checkbys(s, cfg):
             states.append("UNKNOWN")
         elif any(_same_session(str((d.get("claimant") or {}).get("session") or "").lower(), m) for m in mine):
             states.append("OPEN" if d["pending_check_by"] or d["due_check"] else "CLEAR")
+            found[str(n)] = states[-1]
             if states[-1] == "OPEN":
                 break
     return states
+
+
+HELD_CARD_ENDED = "held by a claim comment; the oracle reads its step ended"
+
+
+def held_gate(s, cfg, at, mine):
+    """Keep reasons from the open CHECKBY_REPO cards the oracle names this session claimant of, whatever its branches
+    say (stima-api#12205: autoscale-7981 was closed on its branch claim #7981, another session's step, while its
+    comment-only claim #12165 had a check-by pending). One held_checkbys() search per session (kept on s["_held"], so the
+    shadow trials and confirm_close() do not search again). A pending or due check-by is `check-by-open`, a search or
+    oracle that cannot say is `check-by-unknown`; a CLEAR card not already a branch claim keeps the session unless
+    claim_class() reads its step ended (`owed-step:#N`, else `held-unknown:#N`). The ended ones go to s["held_cards"]:
+    a close comments on them and never releases them, so the stranded-step dispatcher can resume this session."""
+    if "_held" not in s:
+        s.pop("held_found", None)
+        states = held_checkbys(s, cfg, [n for r, n in s["claims"] if r == cfg["CHECKBY_REPO"]])
+        s["_held"] = (list(states), dict(s.pop("held_found", None) or {}))
+    states, found = s["_held"]
+    repo, keep, cards = cfg["CHECKBY_REPO"], [], {}
+    if "OPEN" in states:
+        keep.append("check-by-open")
+    elif "UNKNOWN" in states:
+        keep.append("check-by-unknown")
+    for n, st in found.items():
+        if st != "CLEAR" or (repo, n) in s["claims"]:
+            continue
+        cls = claim_class(oracle_brief(repo, n, cfg, at), repo, n, s, at, mine, cfg)[0]
+        if cls == "owed":
+            keep.append(f"owed-step:#{n}")
+        elif cls != "ended":
+            keep.append(f"held-unknown:#{n}")
+        else:
+            cards[n] = (s.get("oracle_not_mine") or {}).get(n) or HELD_CARD_ENDED
+    s["held_states"], s["held_cards"] = list(states), cards
+    return keep
+
+
+def close_claims(s, cfg):
+    """(claims, not-mine notes) a close comments on: the branch claims plus the held cards (held_gate()), which are
+    never released (their note puts them on the not-mine path of finish_close())."""
+    held = [(cfg.get("CHECKBY_REPO"), n) for n in s.get("held_cards") or {}]
+    claims = [*s["claims"], *(r for r in held if r not in s["claims"])]
+    return claims, {**(s.get("held_cards") or {}), **(s.get("oracle_not_mine") or {})}
 
 
 def idle_list(cfg, seen, now):
@@ -1621,6 +1671,10 @@ def state_gates(s, cfg, keep, now):
             cls = claim_class(oracle_brief(r, n, cfg, now), r, n, trial, now, mine, trial_cfg)[0]
             if cls != "ended":
                 return f"claim #{n}: {cls}"
+        # stima-api#12205: a held card's check-by (held_gate()) is a soft keep, but its session is still the claimant
+        # an unread one (held_gate() did not run) keeps it too (review I3)
+        if "held_states" not in s or any(st != "CLEAR" for st in s["held_states"]):
+            return "held-check-by"
     blocked = shadow_verdict(s, cfg, keep, now)["blocked"]
     if blocked:
         return "blocked:" + ",".join(f"#{n}" for n in blocked)
@@ -2118,15 +2172,18 @@ def _decide(s, cfg, now=None):
             # Check-bys exist only on CHECKBY_REPO issues (the oracle reads no other repo), so a claim elsewhere has
             # none to keep it: homepage's docs worktree `claude/6361-…` was read as apertis-ai/docs#6361, which does
             # not exist, and kept it as check-by-unknown for good.
-            # A session whose worktrees name no CHECKBY_REPO issue (AnyFast, #10023) is asked by its id instead.
+            # Every session is also asked by its id (AnyFast, #10023: worktrees that name no issue), branch claims or
+            # not: a comment-only claim beside a branch claim was never read (stima-api#12205, autoscale-7981).
             here = [(r, n) for r, n in s["claims"] if r == cfg["CHECKBY_REPO"]]
             cb = [checkby_state(r, n, cfg) for r, n in here
-                  if claim_class(oracle_brief(r, n, cfg, at), r, n, s, at, mine, cfg)[0] != "ended"] \
-                if here else held_checkbys(s, cfg)
-            if "OPEN" in cb:
+                  if claim_class(oracle_brief(r, n, cfg, at), r, n, s, at, mine, cfg)[0] != "ended"]
+            # stima-api#12205 review I3: the search and its reads only for a session nothing else keeps
+            held = held_gate(s, cfg, at, mine) if all(k.startswith(STATE_SOFT) for k in keep) else []
+            if "OPEN" in cb or "check-by-open" in held:
                 keep.append("check-by-open")
-            elif "UNKNOWN" in cb:
+            elif "UNKNOWN" in cb or "check-by-unknown" in held:
                 keep.append("check-by-unknown")
+            keep.extend(k for k in held if not k.startswith("check-by-"))
     else:
         # the alarm's gates only decide an early close: a claimed session past IDLE_MINUTES keeps main's path
         waiting = (cfg.get("DONE_GRACE") == "apply" and said_waiting(s)
@@ -2151,6 +2208,10 @@ def _decide(s, cfg, now=None):
                 keep.append("owed-step:" + ",".join(owed))
             if unknown:
                 keep.append("issue-unknown:" + ",".join(unknown))
+            if cfg["CHECKBY_REPO"] and all(k.startswith(STATE_SOFT) for k in keep):
+                # stima-api#12205: the path that closed autoscale-7981 read only its branch claim (#7981, another
+                # session's step); its comment-only claim #12165 with a pending check-by was never asked about.
+                keep.extend(held_gate(s, cfg, at, [w["marker"] for w in s["owned"] if w.get("marker")]))
         else:
             states = [issue_state(r, n) for r, n in s["claims"]]
             if any(st != "CLOSED" for st in states):
@@ -2226,7 +2287,7 @@ def claim_briefs(refs, cfg, now):
 # Per-session results of decide() that a re-decide on a changed brief must recompute, never carry over.
 DECIDE_RESULTS = ("oracle_not_mine", "state_close", "state_shadow", "state_held", "state_error", "claim_marks",
                   "done_grace_shadow", "done_grace_error", "oracle_not_mine_shadow", "oracle_not_mine_error",
-                  "false_waiting")
+                  "false_waiting", "held_states", "held_cards")
 
 
 def confirm_close(s, cfg, keep):
@@ -2470,14 +2531,16 @@ def write_record(s, cfg, now, status):
     d = Path(os.path.expanduser(cfg["REAPED_DIR"]))
     d.mkdir(parents=True, exist_ok=True)
     path = d / f"{s['tmux']}.json"
+    claims, not_mine = close_claims(s, cfg)
     rec = {"tmux": s["tmux"], "name": s.get("name", ""), "sid": s["sid"], "cwd": s["cwd"],
-           "claims": [f"{r}#{n}" for r, n in s["claims"]],
+           "claims": [f"{r}#{n}" for r, n in claims],
            "worktrees": [{"path": str(w["path"]), "branch": w.get("branch", "")} for w in s["owned"]],
            "last_text": s["last_text"][-2000:], "at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)),
            "status": status, "pid": s.get("pid"), "start": s.get("start", ""),
            "pane": s.get("pane", ""), "session_id": s.get("session_id", ""),
-           # #7001: the claims closed as not this session's step; finish_close() releases none of them
-           "oracle_not_mine": dict(s.get("oracle_not_mine") or {}),
+           # #7001: the claims closed as not this session's step, and (#12205) the held cards; finish_close() releases
+           # none of them
+           "oracle_not_mine": not_mine,
            "close": close_info(s, cfg, now),
            "resume": f"tmux new-session -d -s {s['tmux']} -c {s['cwd']} 'claude --resume {s['sid']}'"}
     tmp = path.with_suffix(".tmp")
@@ -2571,6 +2634,39 @@ def observing_tail(brief):
             + "The next session to take the card posts `observe-owner:` and a check-by, or closes it (stima-api#11474).")
 
 
+DISPATCHER = "the stranded-step dispatcher (theQuert/skills `hooks/stranded-step-dispatcher.py`, every 1800 s)"
+TPE_OFFSET = 8 * 3600  # Asia/Taipei has no daylight saving
+
+
+def card_eta(ref, cfg, now):
+    """`MM-DD HH:MM` (Asia/Taipei) the card's next step is due: the oracle's pending or due check-by when it is still
+    ahead, else now + 30 minutes (the dispatcher's next run)."""
+    d = oracle_json(ref[0], ref[1], cfg)
+    due = None
+    if isinstance(d, dict):
+        due = _iso_epoch(d.get("pending_check_by") or d.get("due_check") or "")
+    at = due if due is not None and due > now else now + 1800
+    return time.strftime("%m-%d %H:%M", time.gmtime(at + TPE_OFFSET))
+
+
+def handoff_line(ref, sid, cfg, now, kept):
+    """`next owner: ...; ETA MM-DD HH:MM (Asia/Taipei)` for a card a close leaves open (stima-api#12205). The owner is
+    the session the oracle names claimant when that is another session; else the dispatcher, which resumes this
+    session id at the card's next step while the claim stands (`kept`), or takes the step for the released claim."""
+    d = oracle_json(ref[0], ref[1], cfg) if ref[0] == cfg.get("CHECKBY_REPO") else None
+    if not isinstance(d, dict):
+        return "next owner: unknown (the oracle could not be read); ETA unknown"
+    c = d.get("claimant")
+    other = str(c.get("session") or "") if isinstance(c, dict) else ""
+    if other and not _same_session(other.lower(), sid.lower()):
+        owner = f"session `{other}`, the oracle's claimant"
+    elif kept:
+        owner = f"{DISPATCHER}, resuming session `{sid}` at the card's next step"
+    else:
+        owner = f"{DISPATCHER}, taking the card's next step now that this claim is released"
+    return f"next owner: {owner}; ETA {card_eta(ref, cfg, now)} (Asia/Taipei)"
+
+
 def release_comment(rec_tmux, sid, cwd, ref, cfg, now):
     """The reap comment on a claimed issue. Its first line releases the claim (stima-api#7000): delivery_state.claimant()
     ends a claim at a `Released by ... session <id>` first line (#6134), so the issue reads unclaimed, not owned by a
@@ -2581,10 +2677,19 @@ def release_comment(rec_tmux, sid, cwd, ref, cfg, now):
     at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
     return (f"Released by {rec_tmux} session {sid} (reaped {at}); next: {step}\n\n"
             f"Session `{rec_tmux}` (`{sid}`) finished and was reaped by session-reaper. "
-            f"Resume it with `cd {cwd} && claude --resume {sid}`.{observing_tail(brief)}\n\n<!-- session-reaper:{sid} -->")
+            f"Resume it with `cd {cwd} && claude --resume {sid}`.{observing_tail(brief)}"
+            f"{handoff_tail(ref, sid, cfg, now, False)}\n\n<!-- session-reaper:{sid} -->")
 
 
-def notmine_comment(rec_tmux, sid, cwd, why, pid=None):
+def handoff_tail(ref, sid, cfg, now, kept):
+    """"\\n\\n" + handoff_line() for a card the oracle does not read as closed, else "" (nothing is left to own)."""
+    d = oracle_json(ref[0], ref[1], cfg)
+    if isinstance(d, dict) and d.get("state") == "closed":
+        return ""
+    return "\n\n" + handoff_line(ref, sid, cfg, now, kept)
+
+
+def notmine_comment(rec_tmux, sid, cwd, why, pid=None, handoff=""):
     """The close comment on a claim the oracle says is not the session's step (stima-api #7001). It is never a release:
     no `Released by` (or `Claimed by`) first line, so delivery_state.claimant() still names this session and the
     stranded-step dispatcher resumes it at its check-by or wake, with its context. The reason goes in inline code, so
@@ -2594,7 +2699,7 @@ def notmine_comment(rec_tmux, sid, cwd, why, pid=None):
     why = _cell(why, 200).replace("`", "'")
     return (f"Session `{rec_tmux}` (`{sid}`) was closed by session-reaper: the oracle says the step is not its own "
             f"(`{why}`). The claim stays with it, not released, so it is resumed with "
-            f"`cd {cwd} && claude --resume {sid}` when that step comes back.\n\n<!-- {notmine_mark(sid, pid)} -->")
+            f"`cd {cwd} && claude --resume {sid}` when that step comes back.{handoff}\n\n<!-- {notmine_mark(sid, pid)} -->")
 
 
 def notmine_mark(sid, pid):
@@ -2636,7 +2741,8 @@ def finish_close(rec_tmux, sid, cwd, claims, summ, pane, session_id, alone, cfg,
     for ref in [r for r in claims if str(r[1]) in not_mine]:  # #7001: never a release, so the claim stays
         seen = notmine_posted(ref, sid, pid)
         if seen is False:
-            ok = comment(ref, notmine_comment(rec_tmux, sid, cwd, not_mine[str(ref[1])], pid)) and ok
+            ok = comment(ref, notmine_comment(rec_tmux, sid, cwd, not_mine[str(ref[1])], pid,
+                                              handoff_tail(ref, sid, cfg, now, True))) and ok
         elif seen is None:
             ok = False
     claims = [r for r in claims if str(r[1]) not in not_mine]
@@ -2804,8 +2910,9 @@ def reap(s, cfg, now):
     except Exception:
         mark_record(s["record"], "exception")
         raise
-    if not finish_close(s["tmux"], s["sid"], s["cwd"], s["claims"], summary(s), s["pane"],
-                        s["session_id"], alone, cfg, now, s["pid"], s.get("oracle_not_mine"), close=close_info(s, cfg, now)):
+    claims, not_mine = close_claims(s, cfg)
+    if not finish_close(s["tmux"], s["sid"], s["cwd"], claims, summary(s), s["pane"],
+                        s["session_id"], alone, cfg, now, s["pid"], not_mine, close=close_info(s, cfg, now)):
         return "skipped:close-unconfirmed", [f"{s['tmux']}: log or issue comment not confirmed; record stays exiting"]
     # Kill only what this session owned: the whole tmux session if it was its only pane.
     # Recount just before the kill: a window opened during the exit wait must survive. A pane
