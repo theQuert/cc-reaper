@@ -651,6 +651,8 @@ def refresh_briefs(s, cfg, now, extra=(), used=None):
     A key whose read in this run failed (None) is changed under `used`: it supports no DONE. Without `used`
     (confirm_close(), which runs after the judging threads), a key already read in this run counts unchanged."""
     refs = list(dict.fromkeys([*(s.get("claims") or ()), *((r, str(n)) for r, n in extra),
+                               # a close resting on a held card's ended step (held_gate()), stima-api#12205 review I2
+                               *((cfg["CHECKBY_REPO"], str(n)) for n in s.get("held_cards") or {}),
                                *(() if s.get("claims") else ((cfg["CHECKBY_REPO"], n) for n in named_issues(s, cfg)))]))
     changed = []
     for r, n in refs:
@@ -1488,12 +1490,14 @@ def indexed_checkbys():
         return set()
 
 
-def held_checkbys(s, cfg):
+def held_checkbys(s, cfg, skip=()):
     """OPEN or CLEAR for the open CHECKBY_REPO issues whose oracle names this session its claimant, found by one
     search for its id in issue comments (stima-api #10023: AnyFast's branches carry no issue number). Hits the
     dispatcher's index lists are asked first, and the first OPEN ends the reads. ["UNKNOWN"] when the search fails or
     is incomplete; UNKNOWN for an oracle that cannot say, or once HELD_LOOKUPS reads found no OPEN.
-    s["held_found"] maps each issue read whose claimant is this session to its OPEN or CLEAR (held_gate() reads it)."""
+    s["held_found"] maps each issue read whose claimant is this session to its OPEN or CLEAR (held_gate() reads it).
+    `skip`: issue numbers never read (the session's branch claims, which claim_class() and checkby_state() judge; a
+    branch claim's own check-by here would retire #7001's not-mine wait close, stima-api#12205 review I1)."""
     repo = cfg["CHECKBY_REPO"]
     found = s["held_found"] = {}
     rc, out = run(["gh", "api", "-X", "GET", "search/issues", "-f", f"q=repo:{repo} is:issue is:open "
@@ -1503,7 +1507,7 @@ def held_checkbys(s, cfg):
     if rc != 0 or len(words) < 2 or words[0] != "false" or words[1] != str(len(words) - 2):
         return ["UNKNOWN"]
     idx = indexed_checkbys()
-    nums = sorted(words[2:], key=lambda n: n not in idx)
+    nums = sorted((n for n in words[2:] if n not in {str(k) for k in skip}), key=lambda n: n not in idx)
     mine = [s["sid"].lower(), *(str(w["marker"]).lower() for w in s["owned"] if w.get("marker"))]
     states = []
     for i, n in enumerate(nums):
@@ -1536,7 +1540,7 @@ def held_gate(s, cfg, at, mine):
     a close comments on them and never releases them, so the stranded-step dispatcher can resume this session."""
     if "_held" not in s:
         s.pop("held_found", None)
-        states = held_checkbys(s, cfg)
+        states = held_checkbys(s, cfg, [n for r, n in s["claims"] if r == cfg["CHECKBY_REPO"]])
         s["_held"] = (list(states), dict(s.pop("held_found", None) or {}))
     states, found = s["_held"]
     repo, keep, cards = cfg["CHECKBY_REPO"], [], {}
@@ -1668,7 +1672,8 @@ def state_gates(s, cfg, keep, now):
             if cls != "ended":
                 return f"claim #{n}: {cls}"
         # stima-api#12205: a held card's check-by (held_gate()) is a soft keep, but its session is still the claimant
-        if any(st != "CLEAR" for st in s.get("held_states") or ()):
+        # an unread one (held_gate() did not run) keeps it too (review I3)
+        if "held_states" not in s or any(st != "CLEAR" for st in s["held_states"]):
             return "held-check-by"
     blocked = shadow_verdict(s, cfg, keep, now)["blocked"]
     if blocked:
@@ -2172,7 +2177,8 @@ def _decide(s, cfg, now=None):
             here = [(r, n) for r, n in s["claims"] if r == cfg["CHECKBY_REPO"]]
             cb = [checkby_state(r, n, cfg) for r, n in here
                   if claim_class(oracle_brief(r, n, cfg, at), r, n, s, at, mine, cfg)[0] != "ended"]
-            held = held_gate(s, cfg, at, mine)
+            # stima-api#12205 review I3: the search and its reads only for a session nothing else keeps
+            held = held_gate(s, cfg, at, mine) if all(k.startswith(STATE_SOFT) for k in keep) else []
             if "OPEN" in cb or "check-by-open" in held:
                 keep.append("check-by-open")
             elif "UNKNOWN" in cb or "check-by-unknown" in held:
@@ -2202,7 +2208,7 @@ def _decide(s, cfg, now=None):
                 keep.append("owed-step:" + ",".join(owed))
             if unknown:
                 keep.append("issue-unknown:" + ",".join(unknown))
-            if cfg["CHECKBY_REPO"]:
+            if cfg["CHECKBY_REPO"] and all(k.startswith(STATE_SOFT) for k in keep):
                 # stima-api#12205: the path that closed autoscale-7981 read only its branch claim (#7981, another
                 # session's step); its comment-only claim #12165 with a pending check-by was never asked about.
                 keep.extend(held_gate(s, cfg, at, [w["marker"] for w in s["owned"] if w.get("marker")]))
@@ -2647,8 +2653,10 @@ def handoff_line(ref, sid, cfg, now, kept):
     """`next owner: ...; ETA MM-DD HH:MM (Asia/Taipei)` for a card a close leaves open (stima-api#12205). The owner is
     the session the oracle names claimant when that is another session; else the dispatcher, which resumes this
     session id at the card's next step while the claim stands (`kept`), or takes the step for the released claim."""
-    d = oracle_json(ref[0], ref[1], cfg)
-    c = d.get("claimant") if isinstance(d, dict) else None
+    d = oracle_json(ref[0], ref[1], cfg) if ref[0] == cfg.get("CHECKBY_REPO") else None
+    if not isinstance(d, dict):
+        return "next owner: unknown (the oracle could not be read); ETA unknown"
+    c = d.get("claimant")
     other = str(c.get("session") or "") if isinstance(c, dict) else ""
     if other and not _same_session(other.lower(), sid.lower()):
         owner = f"session `{other}`, the oracle's claimant"

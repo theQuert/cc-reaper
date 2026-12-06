@@ -72,12 +72,12 @@ def session(**kw):
 
 
 class Incident(unittest.TestCase):
-    def decide(self, j12165=JSON_12165, brief12165=None, search=(0, "false 1\n12165"), **kw):
+    def decide(self, j12165=JSON_12165, brief12165=None, search=(0, "false 1\n12165"), brief7981=BRIEF_7981, **kw):
         """decide() on the record, with the only GitHub reads stubbed: the sid search (`run`), the oracle's briefs and
         --json, #7981's state and comments. Returns (keep, session, searches)."""
         cfg = dict(CFG, **{k: kw.pop(k) for k in list(kw) if k.isupper()})
         s = session(**kw)
-        briefs = {"7981": BRIEF_7981, "12165": brief12165}
+        briefs = {"7981": brief7981, "12165": brief12165}
         js = {"7981": JSON_7981, "12165": j12165}
         with mock.patch.object(reaper, "run", return_value=search) as run, \
              mock.patch.object(reaper, "indexed_checkbys", return_value=set()), \
@@ -130,6 +130,41 @@ class Incident(unittest.TestCase):
         keep, s, _ = self.decide(j12165=clear, brief12165=BRIEF_12165_ENDED)
         self.assertEqual(keep, [])
         self.assertEqual(s["held_cards"], {"12165": reaper.HELD_CARD_ENDED})
+
+
+class Review(unittest.TestCase):
+    """stima-api#12205 review: I2 (a held card's brief is re-read before a close), I3 (no search for a session
+    another reason keeps; an unread held state keeps under STATE_DONE), N1 (an unread oracle names no owner)."""
+
+    def test_confirm_close_rereads_a_held_cards_brief(self):
+        asked = []
+        s = session(held_cards={"12165": reaper.HELD_CARD_ENDED})
+        with mock.patch.object(reaper, "fresh_brief", side_effect=lambda r, n, c, now: asked.append(str(n)) or "x"):
+            reaper.refresh_briefs(s, CFG, NOW)
+        self.assertIn("12165", asked)
+
+    def test_a_session_another_reason_keeps_pays_no_search(self):
+        own = ("delivery #7981: pr-open -> agent repair  [d]\n"
+               f"  claimant: claude session {SID[:8]} (autoscale-7981); the step is that session's: hand it over")
+        with mock.patch.object(reaper, "_read_brief", return_value=None):
+            keep, s, searches = Incident.decide(self, brief7981=own)
+        self.assertEqual(keep, ["owed-step:#7981"])
+        self.assertEqual(searches, [])
+        self.assertNotIn("held_states", s)
+
+    def test_an_unread_held_state_keeps_under_state_done(self):
+        s = session()
+        with mock.patch.object(reaper, "oracle_brief", return_value=BRIEF_7981), \
+             mock.patch.object(reaper, "shadow_verdict", return_value={"blocked": []}):
+            self.assertEqual(reaper.state_gates(s, CFG, ["issue-unknown:#1"], NOW), "held-check-by")
+            self.assertEqual(reaper.state_gates(dict(s, held_states=[]), CFG, ["issue-unknown:#1"], NOW), "")
+
+    def test_an_unread_oracle_names_no_owner(self):
+        line = "next owner: unknown (the oracle could not be read); ETA unknown"
+        with mock.patch.object(reaper, "oracle_json", return_value=None):
+            self.assertEqual(reaper.handoff_line((REPO, "12165"), SID, CFG, NOW, True), line)
+        with mock.patch.object(reaper, "oracle_json", return_value=JSON_12165):
+            self.assertEqual(reaper.handoff_line(("theQuert/skills", "12165"), SID, CFG, NOW, True), line)
 
 
 class CloseComment(unittest.TestCase):

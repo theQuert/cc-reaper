@@ -251,8 +251,23 @@ class Gate(unittest.TestCase):
         docs = [("apertis-ai/docs", "61")]
         self.assertEqual(held(["9843"], claims=docs, owned=[{"path": Path("/w/d"), "marker": SID}],
                               comments=(CLAIM, CHECK, RELEASED))[0], ["check-by-open"])
+        # stima-api#11279: the open card keeps it too; #12205 review I3: and no search is paid for a kept session
         self.assertEqual(held(["9843"], claims=docs, owned=[{"path": Path("/w/d"), "marker": SID}])[0],
-                         ["card-open:#61", "check-by-open"])  # stima-api#11279: the open card keeps it too
+                         ["card-open:#61"])
+
+    def test_its_own_branch_claim_found_by_the_search_keeps_the_not_mine_wait_close(self):
+        # stima-api#12205 review I1: the claim comment carries the sid, so the search finds the branch claim #2 too;
+        # its check-by is the wait the not-mine rule closes on (#7001), never a held card's check-by-open
+        hit = (0, "false 1\n2")
+        keep, s = self.decide({"2": WAIT_CHECK_BY}, search=hit)
+        self.assertEqual(keep, [])
+        self.assertIn("wait check-by", s["oracle_not_mine"]["2"])
+        keep, s = self.decide({"2": WAIT_CHECK_BY}, mode="shadow", search=hit)
+        self.assertEqual(keep, ["issue-unknown:#2"])
+        self.assertIn("wait check-by", s["oracle_not_mine_shadow"]["2"])
+        ended = ("delivery #2: pr-open -> wait merge-gate  [d]\n"
+                 "  owner: the merge-gate wakes it; no watcher needed, and the session may end")
+        self.assertEqual(self.decide({"2": ended}, search=hit, js=dict(MINE_JSON, pending_check_by=DUE))[0], [])
 
     def test_a_busy_or_recently_idle_session_keeps(self):
         self.assertIn("status:busy", self.decide({"2": STOP}, status="busy")[0])
