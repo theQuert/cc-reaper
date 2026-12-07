@@ -4109,6 +4109,11 @@ def main(argv=None):
           f"{len(failures)} verification failures; report {out}")
     if paths:
         print("session-reaper paths: " + "; ".join(f"{p}={m} {c} candidates {a} acted" for p, (m, c, a) in paths.items()))
+    # stima-api#12322: the report is overwritten each round, so the no-agent lines also go to the log, with the round's
+    # time, where a run of shadow rounds can be counted before NO_AGENT_RELEASE moves to apply.
+    for n in notes:
+        if n.startswith("no-agent release"):
+            print(f"session-reaper {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))} {n}")
     for a in alerts:
         print(f"session-reaper ALERT: {a}")
     if due:
