@@ -2993,7 +2993,7 @@ def read_tmux_names():
 # A tmux session paused with `exec sleep` (or whose pane died) kept its name, so read_tmux_names() counted it a live
 # claimant for good and its cards never went back to the pool. Liveness is the pane's process tree, never the name.
 NO_AGENT_PANES = "#{session_name}\t#{session_id}\t#{pane_pid}\t#{pane_dead}\t#{session_activity}"
-EMPTY_PANE_CMDS = BARE_SHELLS | {"sleep"}
+BARE_SHELL_FLAGS = {"-l", "-i", "--login"}  # a shell with only these runs nothing of its own
 
 
 def _pane_empty(table, pid, dead):
@@ -3004,10 +3004,16 @@ def _pane_empty(table, pid, dead):
         return True
     if pid not in table:
         return False
+    bare = set()  # pids of shells that run nothing of their own (no script, no -c)
     for p in [pid] + [p for p, _ in descendants(table, pid)]:
         words = table.get(p, (0, "", ""))[2].split()
-        if not words or os.path.basename(words[0]) not in EMPTY_PANE_CMDS:
-            return False
+        cmd = os.path.basename(words[0]) if words else ""
+        if cmd == "login" or (cmd in BARE_SHELLS and all(w in BARE_SHELL_FLAGS for w in words[1:])):
+            bare.add(p)
+        elif cmd == "sleep" and (p == pid or table[p][0] in bare):
+            continue  # `exec sleep` at the pane root, or a bare shell's own sleep: a pause, not a waiter
+        else:
+            return False  # a script, `sh -c ...`, a sleep under one of them, or any other program
     return True
 
 
@@ -3426,8 +3432,11 @@ def release_dead_claims(cfg, now, apply, extra=((), ()), noagent=None):
             due.append((n, label, e["last_at"], who, e["claim_id"], na))
     na_would, recheck = {}, []
     for d in [d for d in due if d[5]]:
-        meta = CLAIMED_META.get(d[0]) or {}
-        if "helmway" in " ".join([meta.get("title") or ""] + list(meta.get("labels") or ())).lower():
+        meta = CLAIMED_META.get(d[0])
+        if meta is None:  # the search did not describe it: it could be a Helmway card, so it is kept
+            out["notes"].append(f"no-agent release: #{d[0]} kept, its title and labels not read ({d[5]})")
+            due.remove(d)
+        elif "helmway" in " ".join([meta.get("title") or ""] + list(meta.get("labels") or ())).lower():
             out["notes"].append(f"no-agent release: #{d[0]} kept, a Helmway card ({d[5]})")
             due.remove(d)
         elif na_mode != "apply":  # shadow: listed before any check-by read, never released

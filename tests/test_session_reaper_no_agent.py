@@ -62,6 +62,14 @@ class Liveness(unittest.TestCase):
         self.assertFalse(one(["claude"], dead="1"))           # a dead pane, whatever tmux last saw
         self.assertFalse(reaper.pane_agents(f"x\t$1\t10\t1\t{ACT}\n", {})["x"]["agent"])
 
+    def test_a_shell_running_a_script_or_a_command_is_not_empty(self):
+        self.assertTrue(one(["-zsh", "bash ./wait-and-merge.sh 12322", "sleep 60"]))  # a waiter script
+        self.assertTrue(one(["zsh -c until gh pr checks 1; do sleep 60; done", "sleep 60"]))
+        self.assertFalse(one(["-zsh", "sleep 3600"]))
+        self.assertFalse(one(["/bin/zsh -l", "sleep 3600"]))
+        self.assertFalse(one(["sleep 2147483647"]))
+        self.assertFalse(one(["-zsh", "login -pfl u /bin/zsh"]))  # read as before
+
     def test_an_agent_outside_the_local_tree_is_never_no_agent(self):
         self.assertTrue(one(["-zsh", "ssh ibx-box -t tmux attach -t work"]))
         self.assertTrue(one(["-zsh", "docker exec -it dev claude"]))
@@ -90,6 +98,10 @@ class Base(dc.Base):
         p = mock.patch.object(reaper, "no_agent_branches", side_effect=lambda cfg, sid: list(self.branches))
         p.start()
         self.addCleanup(p.stop)
+        meta = mock.patch.dict(reaper.CLAIMED_META, {n: {"title": f"card {n}", "labels": []} for n in (101, 102, 103)},
+                               clear=True)  # what search_claimed() read
+        meta.start()
+        self.addCleanup(meta.stop)
 
     def sight(self, now, panes=PANES, tab=TABLE):
         return reaper.no_agent_sessions(self.cfg, now, reaper.pane_agents(panes, tab))
@@ -224,6 +236,14 @@ class Invariants(Base):
             r = self.release(w, NOW + 7 * H)
         self.assertEqual(w.posted, [])
         self.assertTrue(any("Helmway" in n and "#101" in n for n in r["notes"]), r["notes"])
+
+    def test_a_card_the_search_did_not_describe_is_kept(self):
+        w = self.world()
+        with mock.patch.dict(reaper.CLAIMED_META, {102: {"title": "fix a thing", "labels": []}}, clear=True):
+            self.release(w, NOW)
+            r = self.release(w, NOW + 7 * H)
+        self.assertEqual([int(ref[1]) for ref, _ in w.posted], [102])
+        self.assertEqual(len([n for n in r["notes"] if "#101" in n and "title and labels not read" in n]), 1, r["notes"])
 
     def test_no_agent_never_is_never_due(self):
         self.cfg["NO_AGENT_NEVER"] = "skill-*"
