@@ -328,6 +328,25 @@ class HeldWait(unittest.TestCase):
         self.assertFalse(s["held_cards"])  # nothing is commented on or closed
         self.assertNotIn("state_close", s)
 
+    def test_an_owner_line_wait_on_another_sessions_check_by_keeps_it(self):
+        # stima-api#12383, the reproduction of #12377 part 4: the oracle's owner line under `-> wait` reads `ended` in
+        # classify_claim(), but the pending check-by was posted before this session's claim (not its own)
+        owner = {"11093": "delivery #11093: claimed -> wait check-by  [d]\n  wake: " + HW_DUE + ": check-by " + HW_DUE
+                 + "\n  owner: tech.stima.stranded-step-dispatcher wakes it; no watcher needed, and the session may end"}
+        self.assertEqual(reaper.classify_claim(owner["11093"], HW_SID, HW_NOW)[0], "ended")
+        for comments in ([HW_CHECK_BEFORE_CLAIM, HW_CLAIM], [HW_CLAIM, HW_CHECK]):
+            with self.subTest(comments=comments):
+                keep, s = self.decide(briefs=owner, comments={"11093": comments})
+                self.assertEqual(keep, ["check-by-open"])
+                self.assertFalse(s["held_cards"])
+                self.assertFalse(s.get("oracle_not_mine"))
+
+    def test_an_owner_line_wait_on_an_open_card_does_not_end_the_reads_early(self):
+        owner = "delivery #11093: claimed -> wait x  [d]\n  owner: the b9 driver wakes it; no watcher needed, and the session may end"
+        keep, s = self.decide(cards=("11093", "11094"), briefs={"11093": owner, "11094": wait_brief("11094")})
+        self.assertEqual(keep, ["check-by-open"])
+        self.assertNotIn("11093", s["held_cards"])
+
     def test_a_check_by_posted_before_its_claim_keeps_it(self):
         keep, s = self.decide(comments={"11093": [HW_CHECK_BEFORE_CLAIM, HW_CLAIM]})
         self.assertEqual(keep, ["check-by-open"])

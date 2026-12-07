@@ -771,8 +771,11 @@ class Rounds(unittest.TestCase):
         for i in range(6):
             self.sweep(NOW + i * 1800, (f"o{i % 3}",), source="oracle_not_mine_shadow")
         cfg = reaper.load_config(self.live)
-        self.assertEqual((cfg["ORACLE_NOT_MINE"], cfg["STATE_DONE"]), ("apply", "shadow"))
+        # stima-api#12383: the not-mine path counts its own rounds and sessions, and is promoted by a pull request only
+        self.assertEqual((cfg["ORACLE_NOT_MINE"], cfg["STATE_DONE"]), ("shadow", "shadow"))
         data = self.counter()
+        self.assertGreaterEqual(data["ORACLE_NOT_MINE"]["streak"], 5)
+        self.assertEqual(sorted(data["ORACLE_NOT_MINE"]["sessions"]), ["o0", "o1", "o2"])
         self.assertEqual(data["STATE_DONE"].get("sessions", []), [])  # its own candidates only; #11279: quiet rounds count
         self.assertNotIn("NOCLAIM_DONE", data)  # #7079: the claim-less inbox source is gone
 

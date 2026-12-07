@@ -108,7 +108,8 @@ DEFAULTS = {
     "STATE_DONE": "shadow",
     # Clean shadow rounds in a row (each evaluated without error, at least 3 distinct sessions over the streak, 25+ min
     # apart, counted only on the live config at APPLY=1) after which the sweep writes `<FLAG>=apply` for that one source
-    # (STATE_DONE, ORACLE_NOT_MINE, DONE_GRACE, BARE_TMUX, BG_STOP) into the live policy, with a line in the report.
+    # (STATE_DONE, DONE_GRACE, BARE_TMUX, BG_STOP) into the live policy, with a line in the report. ORACLE_NOT_MINE is
+    # counted the same way but promoted by a pull request only (stima-api#12383).
     "SHADOW_CLEAN_ROUNDS": "5",
     # stima-api#7106: `on`: at APPLY, a session whose newest reply (written after its last prompt) ends on a bare
     # SESSION-DONE line (said_done) gets `claude-task-done` (session=<id>, at=<UTC>) in its scratchpads (<SCRATCH_ROOT>/*/<id>) and in
@@ -1580,25 +1581,31 @@ def held_gate(s, cfg, at, mine):
             verdict[n] = claim_class(oracle_brief(repo, n, cfg, at), repo, n, s, at, mine, cfg)[0]
         return verdict[n]
 
+    def waits_own(n):
+        # stima-api#12383: an OPEN card ends only through claim_class()'s not-mine wait (wait_bound() proved the
+        # check-by this session's own, still ahead), never on classify_claim()'s owner line, which reads no check-by
+        return cls_of(n) == "ended" and n in (s.get("oracle_not_mine") or {})
+
     # stima-api#12377: a card whose check-by is pending is asked claim_class() too, but only under apply (the shadow
     # trial calls it so, and no read is spent otherwise): ended when the oracle's step is a wait on a check-by this
     # session posted itself, still ahead. Any other OPEN card keeps the session, as does every one in a mode that
     # does not ask; an OPEN card whose check-by is ahead ended the reads early, so they go on past it while it is ended.
     asked = cfg.get("ORACLE_NOT_MINE") == "apply"
-    if asked and resume[0] and all(cls_of(n) == "ended" for n, st in found.items() if st == "OPEN"):
+    if asked and resume[0] and all(waits_own(n) for n, st in found.items() if st == "OPEN"):
         nums, start, owners = resume[0]
         resume[0] = None
-        _held_read(s, cfg, nums, start, owners, states, found, at, lambda n: cls_of(n) == "ended")
+        _held_read(s, cfg, nums, start, owners, states, found, at, waits_own)
     open_left = "OPEN" in states and not asked
     for n, st in found.items():
         if (repo, n) in s["claims"] or (st == "OPEN" and not asked):
             continue
-        cls = cls_of(n)
         if st == "OPEN":
-            open_left = open_left or cls != "ended"
-            if cls == "ended":
-                cards[n] = (s.get("oracle_not_mine") or {}).get(n) or HELD_CARD_ENDED
-        elif cls == "owed":
+            open_left = open_left or not waits_own(n)
+            if waits_own(n):
+                cards[n] = s["oracle_not_mine"][n]
+            continue
+        cls = cls_of(n)
+        if cls == "owed":
             keep.append(f"owed-step:#{n}")
         elif cls != "ended":
             keep.append(f"held-unknown:#{n}")
@@ -1691,6 +1698,8 @@ STATE_SOFT = ("claim-unknown", "issue-unknown:", "issue-open:", "check-by-", "op
 # stima-api#11279: DONE_GRACE, BARE_TMUX and BG_STOP had no counter, so nothing could ever promote them. The first three
 # are kept sessions (keyed by session id); BARE_TMUX (tmux session id) and BG_STOP (daemon short id) are passed in.
 SHADOW_SOURCES = ("STATE_DONE", "ORACLE_NOT_MINE", "DONE_GRACE", "BARE_TMUX", "BG_STOP")
+# stima-api#12383: a not-mine candidate stays idle until its check-by by design, so a clean streak verifies nothing
+PR_ONLY_SOURCES = ("ORACLE_NOT_MINE",)
 EXTERNAL_SOURCES = ("BARE_TMUX", "BG_STOP")
 ROUND_MIN_SECONDS = 25 * 60  # a round counts only this long after the last counted one (launchd runs every 30 min)
 ROUND_MIN_SESSIONS = 3  # distinct candidate sessions a streak must have seen before its flag flips
@@ -2006,8 +2015,9 @@ def shadow_rounds(cfg, config_path, seen, sdir, now, idle_override=False, extern
         missed = "; ".join(f"{m['name']} ({m['was']} -> {m['now']})" for m in misses) or "none"
         lines.append(f"- {col}=shadow: {streak}/{need} clean rounds, {distinct} distinct sessions "
                      f"(needs {ROUND_MIN_SESSIONS}); candidates now: "
-                     f"{', '.join(v['name'] for v in would.values()) or 'none'}; misses this round: {missed}")
-        if streak >= need and int(c.get("verified") or 0) >= need and distinct >= ROUND_MIN_SESSIONS \
+                     f"{', '.join(v['name'] for v in would.values()) or 'none'}; misses this round: {missed}"
+                     + ("; promoted by a pull request only" if col in PR_ONLY_SOURCES else ""))
+        if col not in PR_ONLY_SOURCES and streak >= need and int(c.get("verified") or 0) >= need and distinct >= ROUND_MIN_SESSIONS \
                 and not c.get("flipped_at"):
             try:
                 with open(config_path, "a") as fh:
