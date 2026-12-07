@@ -39,6 +39,10 @@ jobs:
         run: python3 tests/test_session_reaper_done_close.py
       - name: session-reaper-promotion
         run: python3 tests/test_session_reaper_promotion.py
+      - name: session-reaper-incident-12205
+        run: python3 tests/test_session_reaper_incident_12205.py
+      - name: session-reaper-no-agent
+        run: python3 tests/test_session_reaper_no_agent.py
       - name: gce-disk-watch
         run: python3 tests/gce-disk-watch.py
       - name: disk-janitor
