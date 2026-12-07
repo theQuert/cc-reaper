@@ -11,6 +11,8 @@
 
 Run: python3 tests/test_session_reaper_no_agent.py"""
 
+import contextlib
+import io
 import json
 import re
 import shutil
@@ -349,9 +351,14 @@ class MainPass(unittest.TestCase):
              mock.patch.object(reaper, "read_pane_agents", return_value=None), \
              mock.patch.object(reaper, "release_dead_claims", return_value=res) as ran, \
              mock.patch.object(reaper, "gather", return_value=[]):
-            reaper.main(["--config", str(conf)])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                reaper.main(["--config", str(conf)])
         self.assertIsNone(ran.call_args.kwargs["noagent"])
         self.assertIn("no-agent release: tmux or ps not readable", (d / "report.md").read_text())
+        logged = [l for l in out.getvalue().splitlines() if "no-agent release" in l]
+        self.assertEqual(len(logged), 1, out.getvalue())
+        self.assertRegex(logged[0], r"^session-reaper \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ no-agent release: tmux or ps not readable")
 
 
 class Promotion(unittest.TestCase):
