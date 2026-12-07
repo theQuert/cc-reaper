@@ -25,6 +25,11 @@ jobs:
         run: |
           for f in shell/*.sh hooks/*.sh; do bash -n "$f"; done
           zsh -n shell/claude-cleanup.sh
+      - name: every test file is listed here
+        run: |
+          for f in tests/test_*; do
+            grep -qF "$f" .github/workflows/tests.yml || { echo "not run by this workflow: $f"; exit 1; }
+          done
       - name: session-reaper
         run: python3 tests/session-reaper.py
       - name: session_state
