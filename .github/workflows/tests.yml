@@ -25,6 +25,11 @@ jobs:
         run: |
           for f in shell/*.sh hooks/*.sh; do bash -n "$f"; done
           zsh -n shell/claude-cleanup.sh
+      - name: every test file is listed here
+        run: |
+          for f in tests/test_*; do
+            grep -qF "$f" .github/workflows/tests.yml || { echo "not run by this workflow: $f"; exit 1; }
+          done
       - name: session-reaper
         run: python3 tests/session-reaper.py
       - name: session_state
@@ -39,6 +44,10 @@ jobs:
         run: python3 tests/test_session_reaper_done_close.py
       - name: session-reaper-promotion
         run: python3 tests/test_session_reaper_promotion.py
+      - name: session-reaper-incident-12205
+        run: python3 tests/test_session_reaper_incident_12205.py
+      - name: session-reaper-no-agent
+        run: python3 tests/test_session_reaper_no_agent.py
       - name: gce-disk-watch
         run: python3 tests/gce-disk-watch.py
       - name: disk-janitor

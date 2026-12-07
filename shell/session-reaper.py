@@ -151,6 +151,18 @@ DEFAULTS = {
     "BG_STOP_NAMES": "loop #*,hannah-pending *,ci-route *,tracker-*,cve-triage *,incident-sre *",
     "BG_STOP_NEVER": "release-owner*",
     "BG_STOP_MAX": "10",
+    # stima-api#12322: a tmux session is `no-agent` only when every pane is certainly empty (dead, or bare shells and
+    # `sleep` alone: _pane_empty()), whatever its name. Its first sighting is a row in NO_AGENT_STATE (empty: STATE_DIR/
+    # no-agent-sessions.tsv); NO_AGENT_GRACE_HOURS later its claims go through the dead-claim release with a comment
+    # naming the session, its last handoff on the card, the `claude --resume` line of a NO_AGENT_PAUSE_FILES row
+    # (glob) and a branch with unpushed work; a Helmway card never. `shadow`: one report line (default; it never promotes);
+    # `apply`: release (when the run applies and DEAD_CLAIMS=apply); `off`: neither. NO_AGENT_NEVER (fnmatch) is never
+    # released. Nothing is typed into a pane and no tmux session, worktree or branch is removed.
+    "NO_AGENT_RELEASE": "shadow",
+    "NO_AGENT_GRACE_HOURS": "6",
+    "NO_AGENT_STATE": "",
+    "NO_AGENT_PAUSE_FILES": "~/stima-ops-evidence/mac-load/paused-*.tsv",
+    "NO_AGENT_NEVER": "*helmway*",
 }
 BARE_SHELLS = {"zsh", "bash", "sh", "fish", "-zsh", "-bash", "-sh", "login"}
 STATUS_SESSION_RE = re.compile(r"^\s*session:\s*`?([^`\s]+)`?\s*$", re.I)
@@ -2977,6 +2989,190 @@ def read_tmux_names():
     return {line.strip().lower() for line in out.splitlines() if line.strip()}
 
 
+# ---------- no-agent claimants (stima-api#12322) ----------
+# A tmux session paused with `exec sleep` (or whose pane died) kept its name, so read_tmux_names() counted it a live
+# claimant for good and its cards never went back to the pool. Liveness is the pane's process tree, never the name.
+NO_AGENT_PANES = "#{session_name}\t#{session_id}\t#{pane_pid}\t#{pane_dead}\t#{session_activity}"
+BARE_SHELL_FLAGS = {"-l", "-i", "--login"}  # a shell with only these runs nothing of its own
+
+
+def _pane_empty(table, pid, dead):
+    """True only for a pane certain to hold no agent: dead, or a live pane whose whole process tree is bare shells and
+    `sleep` (`exec sleep`, a shell over `sleep`, an idle shell). Anything else (claude, codex, ssh, docker exec, mosh,
+    an editor, a pid ps does not list) may be an agent, here or on another host, and is never no-agent."""
+    if dead == "1":
+        return True
+    if pid not in table:
+        return False
+    bare = set()  # pids of shells that run nothing of their own (no script, no -c)
+    for p in [pid] + [p for p, _ in descendants(table, pid)]:
+        words = table.get(p, (0, "", ""))[2].split()
+        cmd = os.path.basename(words[0]) if words else ""
+        if cmd == "login" or (cmd in BARE_SHELLS and all(w in BARE_SHELL_FLAGS for w in words[1:])):
+            bare.add(p)
+        elif cmd == "sleep" and (p == pid or table[p][0] in bare):
+            continue  # `exec sleep` at the pane root, or a bare shell's own sleep: a pause, not a waiter
+        else:
+            return False  # a script, `sh -c ...`, a sleep under one of them, or any other program
+    return True
+
+
+def pane_agents(panes, table):
+    """{lowercased tmux name: {"id": session id, "agent": bool, "activity": epoch}} from `list-panes -a -F
+    NO_AGENT_PANES` rows and one ps table. `agent` False means no-agent: every pane is certainly empty
+    (_pane_empty()); True means an agent runs, or may run, there. `activity` is tmux's session_activity (input)."""
+    out = {}
+    for line in panes.splitlines():
+        f = line.split("\t")
+        if len(f) != 5 or not f[0].strip():
+            continue
+        e = out.setdefault(f[0].strip().lower(), {"id": f[1], "agent": False, "activity": 0.0})
+        try:
+            e["activity"] = max(e["activity"], float(f[4] or 0))
+            empty = _pane_empty(table, int(f[2]), f[3].strip())
+        except ValueError:
+            empty = False  # a pane it cannot read is not evidence of no agent
+        if not empty:
+            e["agent"] = True
+    return out
+
+
+def read_pane_agents():
+    """pane_agents() of the host now; None when tmux or ps cannot say (nothing is no-agent on a guess)."""
+    rc, out = tmux("list-panes", "-a", "-F", NO_AGENT_PANES)
+    if rc != 0:
+        return None
+    try:
+        table = ps_table()
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return pane_agents(out, table) if table else None
+
+
+def no_agent_state_path(cfg):
+    return Path(os.path.expanduser(cfg.get("NO_AGENT_STATE") or str(state_dir(cfg) / "no-agent-sessions.tsv")))
+
+
+def read_no_agent_state(path):
+    """{name: (tmux id, first sighting epoch)}, one row per session; a missing or broken file is empty."""
+    rows = {}
+    try:
+        for line in Path(path).read_text().splitlines():
+            f = line.split("\t")
+            if len(f) == 3 and not line.startswith("#"):
+                try:
+                    rows[f[0]] = (f[1], float(f[2]))
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    return rows
+
+
+def write_no_agent_state(path, rows):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text("# name\ttmux_id\tfirst_seen_epoch (session-reaper, stima-api#12322)\n"
+                   + "".join(f"{n}\t{i}\t{t:.0f}\n" for n, (i, t) in sorted(rows.items())))
+    os.replace(tmp, path)
+
+
+def no_agent_sessions(cfg, now, liveness=None, record=True):
+    """{"due": {name: first seen}, "young": {...}, "tmux": names} of the no-agent tmux sessions: `due` past
+    NO_AGENT_GRACE_HOURS from their first sighting. The sighting rows are rewritten (atomically) with every no-agent
+    session: one that has an agent again, or is gone, loses its row; one whose tmux id changed starts again. None when
+    the panes cannot be read."""
+    liveness = read_pane_agents() if liveness is None else liveness
+    if liveness is None:
+        return None
+    path = no_agent_state_path(cfg)
+    old = read_no_agent_state(path)
+    rows = {}
+    for name, e in liveness.items():
+        if e["agent"]:
+            continue
+        was = old.get(name)
+        first = was[1] if was and was[0] == e["id"] else now
+        # rounds are 30 min apart: input since the last one (an agent back for a while) restarts the sighting
+        rows[name] = (e["id"], min(now, max(first, float(e.get("activity") or 0))))
+    if record and rows != old:
+        write_no_agent_state(path, rows)
+    grace = float(cfg.get("NO_AGENT_GRACE_HOURS") or DEFAULTS["NO_AGENT_GRACE_HOURS"]) * 3600
+    never = (cfg.get("NO_AGENT_NEVER", DEFAULTS["NO_AGENT_NEVER"]) or "").split()
+    due, young = {}, {}
+    for name, (_, first) in rows.items():
+        if any(fnmatch.fnmatch(name, p.lower()) for p in never):
+            continue
+        (due if now - first >= grace else young)[name] = first
+    return {"due": due, "young": young, "tmux": set(liveness), "ids": {n: i for n, (i, _) in rows.items()}}
+
+
+def pause_resume(cfg, name, sid):
+    """The `resume` cell of the newest pause-file row naming this tmux session (or this session id), or ""."""
+    found = ""
+    for f in sorted(glob.glob(os.path.expanduser(cfg.get("NO_AGENT_PAUSE_FILES") or ""))):
+        try:
+            lines = Path(f).read_text().splitlines()
+        except OSError:
+            continue
+        head = lines[0].split("\t") if lines else []
+        if "session" not in head or "resume" not in head:
+            continue
+        for line in lines[1:]:
+            row = dict(zip(head, line.split("\t")))
+            if (row.get("session", "").strip().lower() == name
+                    or (row.get("session_id") and _same_id(row["session_id"], sid))) and row.get("resume", "").strip():
+                found = row["resume"].strip()
+    return found
+
+
+def no_agent_branches(cfg, sid):
+    """Branches of the worktrees this session made (marker names its id) that hold unpushed work; they stay put."""
+    out = []
+    for w in worktrees(cfg):
+        if w.get("marker") and str(sid)[:8].lower() in w["marker"].lower() and w.get("branch"):
+            if any(p.startswith("unpushed:") for p in worktree_state(w, cfg)):
+                out.append(f"{w['branch']} ({w['path']})")
+    return out
+
+
+def no_agent_handoff(comments, sid, name, claim_id):
+    """`at: first line` of the newest comment after the claim that names the session (its id or tmux name), or ""."""
+    at = next((i for i, c in enumerate(comments) if c.get("id") == claim_id), None)
+    if at is None:
+        return ""
+    for c in reversed(comments[at + 1:]):
+        body = str(c.get("body") or "")
+        if DEAD_CLAIM_MARK in body:
+            continue
+        if str(sid)[:8].lower() in body.lower() or re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", body, re.I):
+            bare = re.sub(r"(?s)<!--.*?(?:-->|\Z)", "", _outside_code(body))  # an unclosed <!-- too, as the oracle reads it
+            lines = [x.strip() for x in bare.splitlines() if x.strip()]
+            text = _cell(" / ".join(lines[:3]), 300).replace("`", "'").replace("<", "‹").replace(">", "›")
+            if text and DEAD_CLAIM_MARK not in text:  # inline code with no angle bracket: nothing quoted can act
+                return f"{c.get('createdAt')}: `{text}`"
+    return ""
+
+
+def no_agent_comment(who, label, claim_id, first_seen, handoff, resume, branches, brief=None, tmux_name=None):
+    """`label` is the claimant's own label (the dedupe key the pass looks for); `tmux_name` the no-agent session."""
+    sid, name = who["session"], (who.get("name") or "").strip()
+    marker_label, label = label, tmux_name or label
+    at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(first_seen))
+    return (f"Released by {who.get('harness') or 'claude'} session {sid}" + (f" ({name})" if name else "")
+            + f": tmux session `{label}` has had no `claude` process in its panes since {at}\n\n"
+            f"session-reaper found the tmux session `{label}` alive with no agent running in it (paused or exited) for "
+            "the no-agent grace, so this claim is released and the card goes back to the dispatch pool. The issue, its "
+            "labels and its check-by are untouched; nothing was typed into the pane and no worktree or branch was removed."
+            + "\n\n" + (f"Last handoff from the session on this card: {handoff}" if handoff
+                        else "The session left no handoff comment on this card after its claim.")
+            + (f"\n\nResume it with `{resume}` (pause record)." if resume else "")
+            + ("\n\nUnpushed work stays in its worktree: " + ", ".join(f"`{b}`" for b in branches) + "."
+               if branches else "")
+            + observing_tail(brief) + f"\n\n<!-- {DEAD_CLAIM_MARK}{dead_claim_key(marker_label, claim_id)} -->")
+
+
 def read_state_live(cfg, now):
     """(names, session ids) of the live entries of sessions.json (session_state.py, which the sweep rewrites every run);
     None when the file is missing, broken, of another version or older than session_state.MAX_AGE_SECONDS."""
@@ -2996,12 +3192,17 @@ def read_state_live(cfg, now):
     return names, sids
 
 
+CLAIMED_META = {}  # issue number -> {"title", "labels"} of the last search_claimed() (stima-api#12322: Helmway cards)
+
+
 def search_claimed(repo):
     """[(number, updated_at)] of the open issues that have a `Claimed by` comment, newest update first: the oracle's own
     claim_candidates() query (delivery_state.py), paged by 50. None when the list is partial or cannot be read."""
     query = f'repo:{repo} is:issue is:open "Claimed by" in:comments'
+    CLAIMED_META.clear()
     jq = ('{total: .total_count, incomplete: .incomplete_results, raw: (.items | length), '
-          'items: [.items[] | select(.pull_request == null) | {n: .number, u: .updated_at}]}')
+          'items: [.items[] | select(.pull_request == null) | {n: .number, u: .updated_at, t: .title, '
+          'l: [.labels[]?.name]}]}')
     found, seen = [], 0
     for page in range(1, DEAD_CLAIM_PAGES + 1):
         if budget_left() <= 0:  # stima-api#11279: a page started past the run budget is a run past its deadline
@@ -3016,6 +3217,8 @@ def search_claimed(repo):
             if got["incomplete"] or int(got["total"]) > DEAD_CLAIM_PAGE * DEAD_CLAIM_PAGES:
                 return None
             found += [(int(i["n"]), str(i["u"])) for i in got["items"]]
+            CLAIMED_META.update({int(i["n"]): {"title": str(i.get("t") or ""), "labels": [str(x) for x in i.get("l") or ()]}
+                                 for i in got["items"]})
             seen += int(got["raw"])
         except (ValueError, TypeError, KeyError):
             return None
@@ -3150,11 +3353,13 @@ def _load_json(path):
         return {}
 
 
-def release_dead_claims(cfg, now, apply, extra=((), ())):
+def release_dead_claims(cfg, now, apply, extra=((), ()), noagent=None):
     """Release, with one comment each, the claims of open issues whose claimant matches nothing alive. Returns
     {released, would, young, alive, deferred, unreadable, notes}. `apply` False (or DEAD_CLAIMS=shadow) lists what it
     would release and writes nothing to GitHub; DEAD_CLAIMS=off does nothing. A live list it cannot read (tmux,
-    sessions.json), the oracle module or the issue list releases nothing and costs one note."""
+    sessions.json), the oracle module or the issue list releases nothing and costs one note. `noagent`
+    (no_agent_sessions(), stima-api#12322): a tmux session in its `due` set no longer counts as alive by its name under
+    NO_AGENT_RELEASE=apply; under `shadow` its cards are listed on one note line and nothing changes."""
     mode = cfg.get("DEAD_CLAIMS", "apply")
     out = {"released": [], "would": [], "young": [], "alive": 0, "deferred": [], "unreadable": "", "notes": []}
     if mode == "off":
@@ -3179,7 +3384,11 @@ def release_dead_claims(cfg, now, apply, extra=((), ())):
     found = search_claimed(repo)
     if found is None:
         return closed("issue list not readable")
-    names |= state[0] | {str(x).strip().lower() for x in extra[0] if x}
+    live_names = state[0] | {str(x).strip().lower() for x in extra[0] if x}
+    na_mode = cfg.get("NO_AGENT_RELEASE", DEFAULTS["NO_AGENT_RELEASE"]) if noagent else "off"
+    # a name a live claude session carries (sessions.json, this run's gather) is live, whatever its tmux pane runs
+    na_due = set(noagent["due"]) - live_names if na_mode != "off" else set()
+    names = (names - na_due) | live_names
     sids = state[1] | {str(x).lower() for x in extra[1] if x}
     cache_path = Path(os.path.expanduser(cfg["DEAD_CLAIMS_CACHE"]))
     cache = _load_json(cache_path)
@@ -3201,13 +3410,17 @@ def release_dead_claims(cfg, now, apply, extra=((), ())):
                             + ", ".join(f"#{n}" for n in unread[:10]))
     hours = float(cfg.get("DEAD_CLAIMS_HOURS", "6"))
     cap = int(cfg.get("DEAD_CLAIMS_MAX", "40"))
-    due = []
+    due, na_held = [], {}
     for n, _ in found:
         e = cache.get(str(n))
         who = (e or {}).get("claimant")
         if not who or e.get("updated") != updated_of[n]:
             continue
         label = (who.get("name") or "").strip() or str(who["session"])
+        na = (label.lower() if who.get("name") and label.lower() in na_due
+              else next((a for a in e.get("aliases", []) if a in na_due), None))
+        if na:
+            na_held.setdefault(na, []).append(n)
         if ((label.lower() in names and who.get("name")) or any(a in names for a in e.get("aliases", []))
                 or any(_same_id(who["session"], s) for s in sids)):
             out["alive"] += 1
@@ -3218,12 +3431,31 @@ def release_dead_claims(cfg, now, apply, extra=((), ())):
         elif dead_claim_key(label, e["claim_id"]) in e.get("marked", []):
             continue
         else:
-            due.append((n, label, e["last_at"], who, e["claim_id"]))
+            due.append((n, label, e["last_at"], who, e["claim_id"], na))
+    na_would, recheck = {}, []
+    for d in [d for d in due if d[5]]:
+        meta = CLAIMED_META.get(d[0])
+        if meta is None:  # the search did not describe it: it could be a Helmway card, so it is kept
+            out["notes"].append(f"no-agent release: #{d[0]} kept, its title and labels not read ({d[5]})")
+            due.remove(d)
+        elif "helmway" in " ".join([meta.get("title") or ""] + list(meta.get("labels") or ())).lower():
+            out["notes"].append(f"no-agent release: #{d[0]} kept, a Helmway card ({d[5]})")
+            due.remove(d)
+        elif na_mode != "apply":  # shadow: listed before any check-by read, never released
+            na_would.setdefault(d[5], []).append(d[0])
+            due.remove(d)
     held = [d for d in due if checkby_state(repo, d[0], cfg) != "CLEAR"]
     for n, label, *_ in held:
         out["notes"].append(f"dead claims: #{n} claimant {label}: check-by open or unread, claim kept for its wake")
     due = [d for d in due if d not in held]
-    for n, label, since, who, claim_id in due:
+    for n, label, since, who, claim_id, na in due:
+        if na and mode == "apply" and apply and len(out["released"]) < cap:
+            if not recheck:  # minutes may have passed since the panes were read: read them again before any post
+                recheck.append(read_pane_agents())
+            now_e = (recheck[0] or {}).get(na)
+            if not now_e or now_e["agent"] or now_e["id"] != (noagent.get("ids") or {}).get(na, now_e["id"]):
+                out["notes"].append(f"no-agent release: #{n} kept, {na} has an agent again or cannot be read")
+                continue
         if mode != "apply" or not apply:
             out["would"].append((n, label, since))
         elif len(out["released"]) >= cap:
@@ -3240,8 +3472,15 @@ def release_dead_claims(cfg, now, apply, extra=((), ())):
             if any(a in names for a in facts.get("aliases", [])):
                 out["alive"] += 1
                 continue
-            if comment((repo, str(n)), dead_claim_comment(who, label, claim_id, since, oracle_brief(repo, n, cfg, now))):
+            body = (no_agent_comment(who, label, claim_id, noagent["due"][na],
+                                     no_agent_handoff(fresh, who["session"], na, claim_id),
+                                     pause_resume(cfg, na, who["session"]), no_agent_branches(cfg, who["session"]),
+                                     oracle_brief(repo, n, cfg, now), tmux_name=na) if na
+                    else dead_claim_comment(who, label, claim_id, since, oracle_brief(repo, n, cfg, now)))
+            if comment((repo, str(n)), body):
                 out["released"].append((n, label, since))
+                if na:
+                    na_would.setdefault(na, []).append(n)
                 cache.get(str(n), {})["updated"] = ""  # our own comment moved the issue: read it again
             else:
                 out["notes"].append(f"dead claims: could not post the release on #{n}")
@@ -3249,6 +3488,17 @@ def release_dead_claims(cfg, now, apply, extra=((), ())):
         cache_path.write_text(json.dumps(cache))
     except OSError:
         pass
+    if na_mode != "off":
+        grace = cfg.get("NO_AGENT_GRACE_HOURS") or DEFAULTS["NO_AGENT_GRACE_HOURS"]
+        verb = "released" if na_mode == "apply" and mode == "apply" and apply else "would release"
+        per = "; ".join(f"{x} ({len(na_held.get(x, []))} card(s)): "
+                        + (", ".join(f"#{c}" for c in sorted(na_would.get(x, []))) or "none due")
+                        for x in sorted(na_due)) or "none"
+        out["no_agent"] = {k: sorted(v) for k, v in na_would.items()}
+        out["notes"].append(
+            f"no-agent release ({na_mode}): {verb} {sum(map(len, na_would.values()))} card(s) of "
+            f"{len(na_would)} session(s), counted before check-by holds; sessions past the {grace} h grace with the cards "
+            f"they hold: {per}; under the grace: {', '.join(sorted(noagent['young'])) or 'none'}")
     return out
 
 
@@ -3648,7 +3898,10 @@ def main(argv=None):
         return 0
     now = time.time()
     if args.dead_claims_only:
-        res = release_dead_claims(cfg, now, args.apply)
+        na = None
+        if cfg.get("NO_AGENT_RELEASE", DEFAULTS["NO_AGENT_RELEASE"]) != "off":
+            na = no_agent_sessions(cfg, now)
+        res = release_dead_claims(cfg, now, args.apply, noagent=na)
         print("\n".join([*dead_claim_lines(res), *res["notes"],
                          f"dead claims: {len(res['released'])} released, {len(res['would'])} would release, "
                          f"{len(res['deferred'])} deferred, {len(res['young'])} under the grace, {res['alive']} alive"]))
@@ -3782,7 +4035,13 @@ def main(argv=None):
                 notes.append("dead claims: skipped, not the live policy run (--dead-claims-only previews it)")
         elif not args.only and cfg.get("DEAD_CLAIMS", "apply") != "off":
             live_now = {s["tmux"] for s in gathered} | {s["name"] for s in gathered if s.get("name")}
-            dead_claims = release_dead_claims(cfg, now, apply, (live_now, {s["sid"] for s in gathered if s.get("sid")}))
+            noagent = None  # stima-api#12322: the no-agent sessions, read (and their sightings recorded) by the live run
+            if cfg.get("NO_AGENT_RELEASE", DEFAULTS["NO_AGENT_RELEASE"]) != "off":
+                noagent = no_agent_sessions(cfg, now)
+                if noagent is None:
+                    notes.append("no-agent release: tmux or ps not readable; released nothing this round")
+            dead_claims = release_dead_claims(cfg, now, apply, (live_now, {s["sid"] for s in gathered if s.get("sid")}),
+                                              noagent=noagent)
             notes += dead_claims["notes"]
     except Exception as e:  # a claim left held is the state before this pass: never fail the sweep over it
         notes.append(f"dead claims: {type(e).__name__}: {e}")
