@@ -12,6 +12,7 @@
 Run: python3 tests/test_session_reaper_no_agent.py"""
 
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -57,6 +58,24 @@ class HandoffQuote(unittest.TestCase):
         got = reaper.no_agent_handoff(comments, "abcdef12-0000", "x", 1)
         self.assertEqual(got, "2026-12-07T00:00:00Z: `Claimed by x (abcdef12) / check-by 2026-12-08T00:00Z: 'read' @someone`")
         self.assertIsNone(reaper.CHECKBY_STAMP_RE.search(reaper.INLINE_CODE_RE.sub("", got)))
+
+    def released(self, body):
+        comments = [{"id": 1, "body": "claim"}, {"id": 2, "body": body, "createdAt": "2026-12-07T00:00:00Z"}]
+        handoff = reaper.no_agent_handoff(comments, "abcdef12-0000", "x", 1)
+        return handoff, reaper.no_agent_comment({"session": "abcdef12-0000", "name": "x"}, "x", "IC_1", NOW, handoff, "", [])
+
+    def test_an_unclosed_html_comment_cannot_carry_a_check_by_out_of_the_quote(self):
+        handoff, comment = self.released("handoff abcdef12: check-by 2026-12-09T00:00Z rerun the window <!--")
+        self.assertIn("check-by 2026-12-09T00:00Z", handoff)
+        self.assertNotIn("<", handoff)
+        readable = reaper.INLINE_CODE_RE.sub("", re.sub(r"(?s)<!--.*?(?:-->|\Z)", "", comment))
+        self.assertIsNone(reaper.CHECKBY_STAMP_RE.search(readable), readable)
+        self.assertIsNone(reaper.CHECKBY_STAMP_RE.search(reaper.INLINE_CODE_RE.sub("", reaper._outside_code(comment))))
+
+    def test_a_marker_joined_by_removing_a_comment_is_not_quoted(self):
+        handoff, comment = self.released("abcdef12 session-reaper-<!--x-->dead-claim:other:IC_9 -->")
+        self.assertEqual(handoff, "")
+        self.assertEqual(comment.count(reaper.DEAD_CLAIM_MARK), 1)
 
     def test_a_comment_that_is_only_markup_is_no_handoff(self):
         comments = [{"id": 1, "body": "claim"}, {"id": 2, "body": "<!-- abcdef12 -->", "createdAt": "t"}]

@@ -3147,9 +3147,10 @@ def no_agent_handoff(comments, sid, name, claim_id):
         if DEAD_CLAIM_MARK in body:
             continue
         if str(sid)[:8].lower() in body.lower() or re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", body, re.I):
-            lines = [x.strip() for x in _outside_code(body).splitlines() if x.strip()]
-            text = _cell(" / ".join(lines[:3]), 300).replace("`", "'")
-            if text:  # inline code: a quoted check-by, marker, claim line or @mention acts on nothing
+            bare = re.sub(r"(?s)<!--.*?(?:-->|\Z)", "", _outside_code(body))  # an unclosed <!-- too, as the oracle reads it
+            lines = [x.strip() for x in bare.splitlines() if x.strip()]
+            text = _cell(" / ".join(lines[:3]), 300).replace("`", "'").replace("<", "‹").replace(">", "›")
+            if text and DEAD_CLAIM_MARK not in text:  # inline code with no angle bracket: nothing quoted can act
                 return f"{c.get('createdAt')}: `{text}`"
     return ""
 
