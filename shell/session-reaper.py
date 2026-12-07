@@ -1502,16 +1502,20 @@ def indexed_checkbys():
         return set()
 
 
-def held_checkbys(s, cfg, skip=()):
+def held_checkbys(s, cfg, skip=(), at=None):
     """OPEN or CLEAR for the open CHECKBY_REPO issues whose oracle names this session its claimant, found by one
     search for its id in issue comments (stima-api #10023: AnyFast's branches carry no issue number). Hits the
     dispatcher's index lists are asked first, and the first OPEN ends the reads. ["UNKNOWN"] when the search fails or
     is incomplete; UNKNOWN for an oracle that cannot say, or once HELD_LOOKUPS reads found no OPEN.
     s["held_found"] maps each issue read whose claimant is this session to its OPEN or CLEAR (held_gate() reads it).
+    s["held_resume"] is (numbers, next index, markers) when the first OPEN ended the reads while its check-by was still
+    ahead of `at`: held_gate() continues from there only if it reads that card's wait ended (stima-api#12377), so a
+    session with no such card pays no more reads than before.
     `skip`: issue numbers never read (the session's branch claims, which claim_class() and checkby_state() judge; a
     branch claim's own check-by here would retire #7001's not-mine wait close, stima-api#12205 review I1)."""
     repo = cfg["CHECKBY_REPO"]
     found = s["held_found"] = {}
+    s["held_resume"] = None
     rc, out = run(["gh", "api", "-X", "GET", "search/issues", "-f", f"q=repo:{repo} is:issue is:open "
                    f"{s['sid'][:8]} in:comments", "-f", "per_page=100",
                    "-q", r'"\(.incomplete_results) \(.total_count)", .items[].number'], 30)
@@ -1522,7 +1526,17 @@ def held_checkbys(s, cfg, skip=()):
     nums = sorted((n for n in words[2:] if n not in {str(k) for k in skip}), key=lambda n: n not in idx)
     mine = [s["sid"].lower(), *(str(w["marker"]).lower() for w in s["owned"] if w.get("marker"))]
     states = []
-    for i, n in enumerate(nums):
+    _held_read(s, cfg, nums, 0, mine, states, found, time.time() if at is None else at, None)
+    return states
+
+
+def _held_read(s, cfg, nums, start, mine, states, found, at, ended):
+    """The read loop of held_checkbys(), from nums[start]. It ends at the first OPEN card unless `ended(n)` says the
+    card's check-by is an own wait still ahead (held_gate() under apply), and then goes on to the next card. An early
+    end on a pending check-by still ahead leaves s["held_resume"] for held_gate()."""
+    repo = cfg["CHECKBY_REPO"]
+    for i in range(start, len(nums)):
+        n = nums[i]
         if i == HELD_LOOKUPS:
             states.append("UNKNOWN")
             break
@@ -1535,8 +1549,12 @@ def held_checkbys(s, cfg, skip=()):
             states.append("OPEN" if d["pending_check_by"] or d["due_check"] else "CLEAR")
             found[str(n)] = states[-1]
             if states[-1] == "OPEN":
+                ahead = _iso_epoch(d["pending_check_by"])
+                if ended is not None and ended(str(n)):
+                    continue
+                if ended is None and not d["due_check"] and ahead is not None and ahead > at:
+                    s["held_resume"] = (nums, i + 1, mine)
                 break
-    return states
 
 
 HELD_CARD_ENDED = "held by a claim comment; the oracle reads its step ended"
@@ -1552,24 +1570,44 @@ def held_gate(s, cfg, at, mine):
     a close comments on them and never releases them, so the stranded-step dispatcher can resume this session."""
     if "_held" not in s:
         s.pop("held_found", None)
-        states = held_checkbys(s, cfg, [n for r, n in s["claims"] if r == cfg["CHECKBY_REPO"]])
-        s["_held"] = (list(states), dict(s.pop("held_found", None) or {}))
-    states, found = s["_held"]
-    repo, keep, cards = cfg["CHECKBY_REPO"], [], {}
-    if "OPEN" in states:
-        keep.append("check-by-open")
-    elif "UNKNOWN" in states:
-        keep.append("check-by-unknown")
+        states = held_checkbys(s, cfg, [n for r, n in s["claims"] if r == cfg["CHECKBY_REPO"]], at)
+        s["_held"] = (list(states), dict(s.pop("held_found", None) or {}), [s.pop("held_resume", None)])
+    states, found, resume = s["_held"]
+    repo, keep, cards, verdict = cfg["CHECKBY_REPO"], [], {}, {}
+
+    def cls_of(n):
+        if n not in verdict:
+            verdict[n] = claim_class(oracle_brief(repo, n, cfg, at), repo, n, s, at, mine, cfg)[0]
+        return verdict[n]
+
+    # stima-api#12377: a card whose check-by is pending is asked claim_class() too, but only under apply (the shadow
+    # trial calls it so, and no read is spent otherwise): ended when the oracle's step is a wait on a check-by this
+    # session posted itself, still ahead. Any other OPEN card keeps the session, as does every one in a mode that
+    # does not ask; an OPEN card whose check-by is ahead ended the reads early, so they go on past it while it is ended.
+    asked = cfg.get("ORACLE_NOT_MINE") == "apply"
+    if asked and resume[0] and all(cls_of(n) == "ended" for n, st in found.items() if st == "OPEN"):
+        nums, start, owners = resume[0]
+        resume[0] = None
+        _held_read(s, cfg, nums, start, owners, states, found, at, lambda n: cls_of(n) == "ended")
+    open_left = "OPEN" in states and not asked
     for n, st in found.items():
-        if st != "CLEAR" or (repo, n) in s["claims"]:
+        if (repo, n) in s["claims"] or (st == "OPEN" and not asked):
             continue
-        cls = claim_class(oracle_brief(repo, n, cfg, at), repo, n, s, at, mine, cfg)[0]
-        if cls == "owed":
+        cls = cls_of(n)
+        if st == "OPEN":
+            open_left = open_left or cls != "ended"
+            if cls == "ended":
+                cards[n] = (s.get("oracle_not_mine") or {}).get(n) or HELD_CARD_ENDED
+        elif cls == "owed":
             keep.append(f"owed-step:#{n}")
         elif cls != "ended":
             keep.append(f"held-unknown:#{n}")
         else:
             cards[n] = (s.get("oracle_not_mine") or {}).get(n) or HELD_CARD_ENDED
+    if open_left:
+        keep.insert(0, "check-by-open")
+    elif "UNKNOWN" in states:
+        keep.insert(0, "check-by-unknown")
     s["held_states"], s["held_cards"] = list(states), cards
     return keep
 
@@ -1628,8 +1666,11 @@ def decide(s, cfg, now=None):
             s["done_grace_error"] = f"{type(e).__name__}: {e}"
     # stima-api #7001: the same second decide under ORACLE_NOT_MINE=apply, for a session kept only by claims the oracle
     # cannot place (`issue-unknown`, a check-by it reads as open). Nothing else changes.
-    if (keep and cfg.get("ORACLE_NOT_MINE") == "shadow" and s["claims"]
-            and any(k.startswith(("issue-unknown:", "check-by-")) for k in keep)):
+    # stima-api#12377: a session with no branch claim is a candidate too when a card it holds by comment keeps it
+    # (`check-by-`, held_gate()); its held cards are named in the shadow, and a close never releases them.
+    if (keep and cfg.get("ORACLE_NOT_MINE") == "shadow"
+            and (s["claims"] and any(k.startswith(("issue-unknown:", "check-by-")) for k in keep)
+                 or not s["claims"] and any(k.startswith("check-by-") for k in keep))):
         trial = dict(s, oracle_not_mine={})
         try:
             if not _decide(trial, dict(cfg, ORACLE_NOT_MINE="apply"), now) and trial["oracle_not_mine"]:
