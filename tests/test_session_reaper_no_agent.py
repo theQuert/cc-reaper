@@ -48,6 +48,21 @@ def one(cmds, dead="0"):
     return reaper.pane_agents(f"x\t$1\t10\t{dead}\t{ACT}\n", table(*rows))["x"]["agent"]
 
 
+class HandoffQuote(unittest.TestCase):
+    def test_a_quoted_handoff_is_inline_code_without_markers_or_backticks(self):
+        body = ("Claimed by x (abcdef12)\n<!-- session-status:v1 -->\ncheck-by 2026-12-08T00:00Z: `read` @someone\n"
+                "```\nfenced\n```")
+        comments = [{"id": 1, "body": "Claimed by Claude Code session abcdef12 (x)"},
+                    {"id": 2, "body": body, "createdAt": "2026-12-07T00:00:00Z"}]
+        got = reaper.no_agent_handoff(comments, "abcdef12-0000", "x", 1)
+        self.assertEqual(got, "2026-12-07T00:00:00Z: `Claimed by x (abcdef12) / check-by 2026-12-08T00:00Z: 'read' @someone`")
+        self.assertIsNone(reaper.CHECKBY_STAMP_RE.search(reaper.INLINE_CODE_RE.sub("", got)))
+
+    def test_a_comment_that_is_only_markup_is_no_handoff(self):
+        comments = [{"id": 1, "body": "claim"}, {"id": 2, "body": "<!-- abcdef12 -->", "createdAt": "t"}]
+        self.assertEqual(reaper.no_agent_handoff(comments, "abcdef12-0000", "x", 1), "")
+
+
 class Liveness(unittest.TestCase):
     def test_a_sleeping_pane_is_no_agent_and_a_claude_child_is_live(self):
         got = reaper.pane_agents(PANES, TABLE)

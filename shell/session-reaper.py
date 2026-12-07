@@ -3147,9 +3147,10 @@ def no_agent_handoff(comments, sid, name, claim_id):
         if DEAD_CLAIM_MARK in body:
             continue
         if str(sid)[:8].lower() in body.lower() or re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", body, re.I):
-            lines = [x.strip() for x in body.splitlines() if x.strip()]
-            text = " / ".join(lines[:3])
-            return f"{c.get('createdAt')}: {_cell(text, 300)}"
+            lines = [x.strip() for x in _outside_code(body).splitlines() if x.strip()]
+            text = _cell(" / ".join(lines[:3]), 300).replace("`", "'")
+            if text:  # inline code: a quoted check-by, marker, claim line or @mention acts on nothing
+                return f"{c.get('createdAt')}: `{text}`"
     return ""
 
 
