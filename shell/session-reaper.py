@@ -445,6 +445,10 @@ def _worktree_state(wt, cfg):
 
 
 def gh_repo(repo):
+    # An empty path is no worktree. `git -C ""` reads the current directory, so the answer was whatever repository the
+    # reaper happened to be started in (stima-api#12320).
+    if not repo:
+        return ""
     rc, url = run(["git", "-C", str(repo), "remote", "get-url", "origin"])
     m = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?$", url.strip())
     return m.group(1) if m else ""

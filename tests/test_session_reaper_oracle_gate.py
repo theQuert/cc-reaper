@@ -412,6 +412,18 @@ class IssueRe(unittest.TestCase):
         self.assertEqual(reaper.branch_issue("claude/7001-p0sla-skills", self.SKILLS, self.STIMA), (self.SKILLS, "7001"))
         self.assertIsNone(reaper.branch_issue("claude-7001-p0-apply", "", self.STIMA))
 
+    def test_an_empty_worktree_path_reads_no_repository(self):
+        # `git -C ""` answers for the current directory: started inside a stima-api checkout, a branch with no worktree
+        # was read as a stima-api claim (stima-api#12320). The answer must not depend on where the reaper runs.
+        inside_stima = mock.patch.object(reaper, "run", return_value=(0, "git@github.com:theQuert/stima-api.git\n"))
+        with inside_stima as run:
+            for path in ("", None):
+                self.assertEqual(reaper.gh_repo(path), "", path)
+                self.assertIsNone(reaper.branch_issue("claude-7001-p0-apply", path, self.STIMA), path)
+                self.assertIsNone(reaper.branch_issue("claude/7001-p0sla-skills", path, self.STIMA), path)
+            run.assert_not_called()
+            self.assertEqual(reaper.gh_repo("/some/tree"), self.STIMA)
+
     def test_a_number_deeper_in_the_name_is_no_issue(self):
         for branch in ("canary-main-1031", "chore/uiux-sync-1026", "uiux-accept-1029", "claude/prompt-size-403-4389",
                        "claude-acceptance-bc-20261103", "release-20261104", "v2-100-rc",
