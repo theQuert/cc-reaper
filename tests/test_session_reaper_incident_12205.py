@@ -230,5 +230,207 @@ class CloseComment(unittest.TestCase):
         self.assertTrue(re.search(r"next owner: the stranded-step dispatcher .*resuming session `" + SID, bodies["12165"]))
 
 
+
+# ---------- stima-api#12377 part 4: a held card whose only check-by is the session's own, still ahead ----------
+# A session with no branch claim that said SESSION-DONE and holds a card by claim comment, with a check-by it posted
+# itself, is not kept by that wait (the not-mine rule of stima-api#7001, applied by held_gate() as claim_class() applies
+# it to a branch claim). Live case: tmux kaka-10669 (b4833d08), done 2026-12-07T13:19Z, holding #11093, own check-by
+# 2026-12-08T06:00Z; the report read `keep | check-by-open, state DONE held: no-claim`. ORACLE_NOT_MINE=shadow reports
+# `would-close: oracle:not-mine` and closes nothing; `apply` closes with a not-mine comment and never releases the card.
+HW_SID = "b4833d08-1111-2222-3333-444455556666"
+HW_OTHER = "9f8e7d6c-1111-2222-3333-444455556666"
+HW_NOW = reaper.calendar.timegm((2026, 12, 7, 15, 0, 0, 0, 0, 0))
+HW_CFG = dict(reaper.DEFAULTS, IDLE_MINUTES="60", CHECKBY_REPO=REPO, DISPATCH_FILE="", NEVER_CLOSE="", DONE_GRACE="shadow",
+              PROTECT="", STATE_DONE="shadow")
+HW_DUE = "2026-12-08T06:00:00Z"
+HW_PAST = "2026-12-07T08:00:00Z"
+
+
+def wait_brief(num, due=HW_DUE):
+    return (f"delivery #{num}: claimed -> wait check-by  [d]\n  wake: {due}: check-by {due}\n"
+            f"  check-by scheduled for {due}; the stranded-step dispatcher wakes the session then: end the turn.")
+
+
+HW_CLAIM = {"createdAt": "2026-12-07T10:00:00Z", "body": f"Claimed by claude session {HW_SID[:8]} (kaka-10669)"}
+HW_CHECK = {"createdAt": "2026-12-07T13:10:00Z", "body": f"check-by {HW_DUE}: the window pass-when: green on-fail: repair"}
+HW_CHECK_BEFORE_CLAIM = dict(HW_CHECK, createdAt="2026-12-07T09:00:00Z")  # a former owner's, older than this session's claim
+HW_MINE = {"state": "open", "claimant": {"session": HW_SID[:8], "name": "kaka-10669", "harness": "claude"},
+        "pending_check_by": HW_DUE, "due_check": ""}
+HW_DONE_TEXT = "兩張卡都在等外部事件。\n\nSESSION-DONE: #11093 waits on its own check-by 12-08T06:00Z"
+
+
+def hw_session(**kw):
+    s = {"tmux": "kaka-10669", "name": "kaka-10669", "sid": HW_SID, "status": "idle", "idle_min": 340, "bg_shells": [],
+         "loop": False, "crons": 0, "scheduled": False, "asking": False, "last_text": HW_DONE_TEXT, "text_at": 2,
+         "prompt_at": 1, "claims": [], "owned": [], "other_sids": [], "cwd": "/w/stima-api", "pid": 41, "descendants": 0}
+    s.update(kw)
+    return s
+
+
+class HeldWait(unittest.TestCase):
+    def decide(self, cards=("11093",), briefs=None, js=None, comments=None, mode="apply", wt=(), **kw):
+        """decide() with the only reads stubbed: the sid search, each card's brief, --json and comments."""
+        cfg = dict(HW_CFG, ORACLE_NOT_MINE=mode, **{k: kw.pop(k) for k in list(kw) if k.isupper()})
+        s = hw_session(**kw)
+        briefs = briefs if briefs is not None else {n: wait_brief(n) for n in cards}
+        jsons = {n: dict(HW_MINE) for n in cards} if js is None else js
+        comments = comments if comments is not None else {n: [HW_CLAIM, HW_CHECK] for n in cards}
+        search = (0, f"false {len(cards)}\n" + "\n".join(cards))
+        with mock.patch.object(reaper, "run", return_value=search), \
+             mock.patch.object(reaper, "indexed_checkbys", return_value=set()), \
+             mock.patch.object(reaper, "oracle_brief", side_effect=lambda r, n, c, at: briefs.get(str(n))), \
+             mock.patch.object(reaper, "oracle_json", side_effect=lambda r, n, c: jsons.get(str(n))), \
+             mock.patch.object(reaper, "issue_comments", side_effect=lambda r, n, c=None: comments.get(str(n))), \
+             mock.patch.object(reaper, "checkby_state", side_effect=lambda r, n, c: self.fail(f"#{n}: no branch claim")), \
+             mock.patch.object(reaper, "issue_state", return_value="OPEN"), \
+             mock.patch.object(reaper, "shadow_verdict", return_value={"blocked": []}), \
+             mock.patch.object(reaper, "worktree_state", side_effect=lambda w, c: list(wt)):
+            keep = reaper.decide(s, cfg, HW_NOW)
+        return keep, s
+
+    def test_shadow_keeps_it_and_names_the_held_card(self):
+        keep, s = self.decide(mode="shadow")
+        self.assertEqual(keep, ["check-by-open"])
+        self.assertEqual(list(s["oracle_not_mine_shadow"]), ["11093"])
+        self.assertIn(f"wait check-by {HW_DUE}", s["oracle_not_mine_shadow"]["11093"])
+        self.assertNotIn("error", " ".join(k for k in s if k.endswith("_error")))
+        row = reaper.report_line(s, keep, "keep")
+        self.assertIn("would-close: oracle:not-mine #11093", row)
+        self.assertIn("(shadow)", row)
+
+    def test_apply_closes_it_and_the_card_is_a_held_card(self):
+        keep, s = self.decide(mode="apply")
+        self.assertEqual(keep, [])
+        self.assertEqual(list(s["held_cards"]), ["11093"])
+        self.assertEqual(reaper.close_claims(s, HW_CFG)[0], [(REPO, "11093")])
+        self.assertIn("11093", reaper.close_claims(s, HW_CFG)[1])
+
+    def test_a_close_comments_not_mine_and_never_releases(self):
+        _, s = self.decide(mode="apply")
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        cfg = dict(HW_CFG, REAPED_DIR=str(d / "reaped"), CLOSED_LOG=str(d / "closed.md"))
+        claims, not_mine = reaper.close_claims(s, cfg)
+        with mock.patch.object(reaper, "oracle_json", return_value=HW_MINE), \
+             mock.patch.object(reaper, "has_marker", side_effect=AssertionError("a release was looked for")), \
+             mock.patch.object(reaper, "issue_comments", return_value=[]), \
+             mock.patch.object(reaper, "comment", return_value=True) as comment:
+            ok = reaper.finish_close(s["tmux"], HW_SID, s["cwd"], claims, "x", "%1", "$1", True, cfg, HW_NOW, 41, not_mine)
+        self.assertTrue(ok)
+        self.assertEqual([c.args[0] for c in comment.call_args_list], [(REPO, "11093")])
+        body = comment.call_args_list[0].args[1]
+        self.assertIn("session-reaper-notmine:" + HW_SID, body)
+        self.assertNotRegex(body, r"(?im)^[ \t*_]*(released|claimed) by\b")
+
+    def test_the_default_mode_closes_nothing(self):
+        keep, s = self.decide(mode="shadow")
+        self.assertTrue(keep)
+        self.assertFalse(s["held_cards"])  # nothing is commented on or closed
+        self.assertNotIn("state_close", s)
+
+    def test_an_owner_line_wait_on_another_sessions_check_by_keeps_it(self):
+        # stima-api#12383, the reproduction of #12377 part 4: the oracle's owner line under `-> wait` reads `ended` in
+        # classify_claim(), but the pending check-by was posted before this session's claim (not its own)
+        owner = {"11093": "delivery #11093: claimed -> wait check-by  [d]\n  wake: " + HW_DUE + ": check-by " + HW_DUE
+                 + "\n  owner: tech.stima.stranded-step-dispatcher wakes it; no watcher needed, and the session may end"}
+        self.assertEqual(reaper.classify_claim(owner["11093"], HW_SID, HW_NOW)[0], "ended")
+        for comments in ([HW_CHECK_BEFORE_CLAIM, HW_CLAIM], [HW_CLAIM, HW_CHECK]):
+            with self.subTest(comments=comments):
+                keep, s = self.decide(briefs=owner, comments={"11093": comments})
+                self.assertEqual(keep, ["check-by-open"])
+                self.assertFalse(s["held_cards"])
+                self.assertFalse(s.get("oracle_not_mine"))
+
+    def test_an_owner_line_wait_on_an_open_card_does_not_end_the_reads_early(self):
+        owner = "delivery #11093: claimed -> wait x  [d]\n  owner: the b9 driver wakes it; no watcher needed, and the session may end"
+        keep, s = self.decide(cards=("11093", "11094"), briefs={"11093": owner, "11094": wait_brief("11094")})
+        self.assertEqual(keep, ["check-by-open"])
+        self.assertNotIn("11093", s["held_cards"])
+
+    def test_a_check_by_posted_before_its_claim_keeps_it(self):
+        keep, s = self.decide(comments={"11093": [HW_CHECK_BEFORE_CLAIM, HW_CLAIM]})
+        self.assertEqual(keep, ["check-by-open"])
+        self.assertFalse(s["held_cards"])
+
+    def test_a_pending_check_by_that_is_not_the_one_the_brief_names_keeps_it(self):
+        keep, _ = self.decide(js={"11093": dict(HW_MINE, pending_check_by="2026-12-08T09:00:00Z")})
+        self.assertEqual(keep, ["check-by-open"])
+
+    def test_a_claimant_that_is_another_session_is_not_held(self):
+        # not a held card at all: the oracle names someone else, so nothing here keeps or closes on it
+        other = dict(HW_MINE, claimant={"session": HW_OTHER[:8], "name": "x", "harness": "claude"})
+        keep, s = self.decide(js={"11093": other})
+        self.assertEqual(keep, [])
+        self.assertFalse(s["held_cards"])
+
+    def test_a_check_by_already_due_keeps_it(self):
+        due = dict(HW_MINE, pending_check_by=HW_PAST, due_check=HW_PAST)
+        keep, s = self.decide(js={"11093": due}, briefs={"11093": wait_brief("11093", HW_PAST)},
+                              comments={"11093": [HW_CLAIM, dict(HW_CHECK, body=f"check-by {HW_PAST}: x pass-when: y on-fail: z")]})
+        self.assertEqual(keep, ["check-by-open"])
+        self.assertFalse(s["held_cards"])
+
+    def test_a_check_by_already_due_ends_the_reads_as_before(self):
+        due = dict(HW_MINE, pending_check_by=HW_PAST, due_check=HW_PAST)
+        asked = []
+        js = {"11093": due, "11094": dict(HW_MINE)}
+        with mock.patch.object(reaper, "run", return_value=(0, "false 2\n11093\n11094")),              mock.patch.object(reaper, "indexed_checkbys", return_value=set()),              mock.patch.object(reaper, "oracle_json", side_effect=lambda r, n, c: asked.append(n) or js[n]):
+            states = reaper.held_checkbys(hw_session(), HW_CFG, at=HW_NOW)
+        self.assertEqual((states, asked), (["OPEN"], ["11093"]))
+
+    def test_a_brief_that_cannot_be_read_keeps_it(self):
+        for briefs in ({"11093": None}, {}):
+            with self.subTest(briefs=briefs):
+                keep, s = self.decide(briefs=briefs)
+                self.assertEqual(keep, ["check-by-open"])
+                self.assertFalse(s["held_cards"])
+
+    def test_an_oracle_that_cannot_be_read_keeps_it(self):
+        keep, _ = self.decide(js={"11093": None})
+        self.assertEqual(keep, ["check-by-unknown"])
+
+    def test_a_second_held_card_with_a_check_by_not_its_own_keeps_it_in_either_order(self):
+        for order in (("11093", "11094"), ("11094", "11093")):
+            with self.subTest(order=order):
+                comments = {"11093": [HW_CLAIM, HW_CHECK], "11094": [HW_CHECK_BEFORE_CLAIM, HW_CLAIM]}
+                keep, s = self.decide(cards=order, comments=comments)
+                self.assertEqual(keep, ["check-by-open"])
+                self.assertNotIn("11094", s["held_cards"])
+
+    def test_two_held_cards_with_their_own_check_bys_both_go_to_held_cards(self):
+        keep, s = self.decide(cards=("11093", "11094"))
+        self.assertEqual(keep, [])
+        self.assertEqual(sorted(s["held_cards"]), ["11093", "11094"])
+
+    def test_one_ended_open_card_does_not_hide_an_unknown_one(self):
+        js = {"11093": dict(HW_MINE), "11094": None}
+        keep, s = self.decide(cards=("11093", "11094"), js=js)
+        self.assertEqual(keep, ["check-by-unknown"])
+
+    def test_a_never_close_name_keeps_it(self):
+        for mode in ("shadow", "apply"):
+            with self.subTest(mode):
+                keep, s = self.decide(mode=mode, NEVER_CLOSE="kaka*")
+                self.assertEqual(keep, ["check-by-open"])
+                self.assertFalse(s.get("oracle_not_mine_shadow"))
+                self.assertFalse(s["held_cards"])
+
+    def test_an_unpushed_worktree_keeps_it_as_before(self):
+        wt = {"path": Path("/w/claude-11093-x"), "repo": "/w/stima-api", "branch": "claude/11093-x"}
+        for mode in ("shadow", "apply"):
+            with self.subTest(mode):
+                keep, s = self.decide(mode=mode, owned=[wt], wt=["unpushed:claude/11093-x"])
+                self.assertIn("unpushed:claude/11093-x", keep)
+                self.assertFalse(s.get("oracle_not_mine_shadow"))
+
+    def test_a_claimless_session_without_a_done_line_is_unchanged(self):
+        keep, _ = self.decide(last_text="working on it", mode="apply")
+        self.assertEqual(keep, ["claim-unknown"])
+
+    def test_the_round_counter_counts_the_held_candidate(self):
+        _, s = self.decide(mode="shadow")
+        self.assertTrue(reaper._source_hit(s, "ORACLE_NOT_MINE"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -816,7 +816,9 @@ the deployed config sets `APPLY=1`.**
   left) with its mode, its candidates and what it acted on. A `shadow` path only
   reports. Each shadow path is promoted to `apply` by its own clean-round counter
   (`SHADOW_CLEAN_ROUNDS`): a round counts for a path that was evaluated without error, with candidates or
-  without, and a streak must have verified at least 3 distinct sessions, so quiet rounds alone never promote. A path
+  without, and a streak must have verified at least 3 distinct sessions, so quiet rounds alone never promote.
+  `ORACLE_NOT_MINE` is the exception: it is counted and reported the same way, and promoted by a pull request only,
+  because its candidate stays idle until its check-by by design, so a clean streak verifies nothing. A path
   the round did not evaluate (the sweep aborted, a session went unjudged, an error in that path) counts nothing and
   resets nothing; `BARE_TMUX` and `BG_STOP` read their own candidates and count even when the sweep aborted.
 - **A sweep stays inside its budget:** the transcript scan keeps, per transcript, what it found and where it stopped

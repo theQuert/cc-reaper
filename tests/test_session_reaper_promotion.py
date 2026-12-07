@@ -86,6 +86,22 @@ class Counting(unittest.TestCase):
         self.assertEqual(self.counter()["STATE_DONE"]["verified"], 5)
         self.assertEqual(reaper.load_config(self.live)["STATE_DONE"], "apply")
 
+    def test_the_not_mine_path_counts_its_rounds_but_never_promotes_itself(self):
+        # stima-api#12383: a not-mine candidate is meant to stay idle until its check-by, so "still idle next round"
+        # verifies nothing about its close; STATE_DONE on the same streak promotes as before
+        lines = []
+        for i, sids in enumerate([("a0",), ("a1",), ("a2",), (), ("a0",), ("a1",), ()]):
+            seen = [({"sid": sid, "tmux": f"t-{sid}", "status": "idle", "idle_min": 90, "status_at": 1,
+                      "state_shadow": "STATE_DONE", "oracle_not_mine_shadow": {"1": "x"}}, ["claim-unknown"], "would-close")
+                    for sid in sids]
+            lines = reaper.shadow_rounds(reaper.load_config(self.live), str(self.live), seen, self.sdir, NOW + i * 1800)
+        data = self.counter()["ORACLE_NOT_MINE"]
+        self.assertEqual((data["verified"], len(data["sessions"])), (5, 3))
+        cfg = reaper.load_config(self.live)
+        self.assertEqual((cfg["ORACLE_NOT_MINE"], cfg["STATE_DONE"]), ("shadow", "apply"))
+        self.assertNotIn("ORACLE_NOT_MINE=apply", self.live.read_text())
+        self.assertTrue(any(ln.startswith("- ORACLE_NOT_MINE=shadow:") and "pull request" in ln for ln in lines))
+
     def test_empty_rounds_then_one_verified_round_do_not_promote(self):
         for i, sids in enumerate([(), (), (), (), (), ("a0", "a1", "a2"), ()]):
             self.sweep(i, sids)
