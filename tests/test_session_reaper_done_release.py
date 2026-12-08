@@ -49,6 +49,8 @@ JSON_HELD = {"state": "open", "claimant": {"session": SID, "name": "kaka-10669",
              "pending_check_by": DUE, "due_check": ""}
 JSON_HELD_CLEAR = dict(JSON_HELD, pending_check_by="")
 JSON_HELD_DUE = dict(JSON_HELD, pending_check_by="", due_check="2027-01-10T00:00:00Z")
+# Q2: its own check-by still ahead, and a check already due beside it (the session owes that check's result)
+JSON_HELD_OWN_AND_DUE = dict(JSON_HELD, due_check="2027-01-10T00:00:00Z")
 
 
 def own_wait(num="11371"):
@@ -310,19 +312,20 @@ class Unknowns(unittest.TestCase):
 class OpenHeldCards(unittest.TestCase):
     """F3: an open held card ends only on proof that the wait is this session's own (#12383)."""
 
-    def assertKept(self, **world):
+    def assertKept(self, why=("check-by-open",), **world):
         for mode in ("shadow", "apply"):
             t = session()
             keep = decide(t, dict(LIVE, DONE_RELEASE=mode), **world)
             self.assertIn("check-by-open", keep, mode)
             self.assertFalse(candidate(t), mode)
-            self.assertEqual(t["done_release_held"], ["check-by-open"], mode)
+            self.assertEqual(t["done_release_held"], list(why), mode)
 
     def test_an_open_card_whose_oracle_step_is_an_agent_step_it_owes(self):
-        self.assertKept(briefs={"11371": owed("11371")})
+        # Q2: an OPEN card claim_class() calls owed is named as the owed step it is
+        self.assertKept(("check-by-open", "owed-step:#11371"), briefs={"11371": owed("11371")})
 
     def test_an_open_card_with_an_overdue_check(self):
-        self.assertKept(held=JSON_HELD_DUE)
+        self.assertKept(("check-by-open", "owed-step:#11371"), held=JSON_HELD_DUE)
 
     def test_a_wait_line_that_is_not_the_oracles_own(self):
         self.assertKept(briefs={"11371": BRIEF_LOOSE})
@@ -520,7 +523,8 @@ class Kept(unittest.TestCase):
     def test_a_never_close_name(self):
         for mode in ("shadow", "apply"):
             t = session(tmux="uiux-1", name="uiux-1")
-            self.assertEqual(decide(t, dict(LIVE, DONE_RELEASE=mode, NEVER_CLOSE="uiux*")), ["check-by-open"])
+            # Q3: the name is a keep of decide() itself, so no held card is read for it
+            self.assertEqual(decide(t, dict(LIVE, DONE_RELEASE=mode, NEVER_CLOSE="uiux*")), ["never-close:uiux-1"])
             self.assertFalse(candidate(t))
 
     def test_a_failure_in_the_trial_keeps_the_session_and_says_so(self):
@@ -563,23 +567,63 @@ class Pinned(unittest.TestCase):
         self.assertNotIn("done_release_close", s)
 
     def test_never_close_is_in_the_gate(self):
-        # no held card: only the gate's own never_close() can keep it (claim_class() checks the name on held cards too)
+        # no held card: since Q3 decide() keeps the name itself (`never-close:`), and the gate's own never_close()
+        # still keeps it when handed only soft keeps
         for mode in ("shadow", "apply"):
             with self.subTest(mode=mode):
                 cfg = dict(LIVE, DONE_RELEASE=mode)
                 s = session(tmux="uiux-1", name="uiux-1", idle_min=45.0, text_at=NOW - 45 * 60)
-                self.assertEqual(decide(s, dict(cfg, NEVER_CLOSE="uiux*"), search=(0, "false 0")), ["idle:45<60min"])
+                self.assertEqual(decide(s, dict(cfg, NEVER_CLOSE="uiux*"), search=(0, "false 0")),
+                                 ["never-close:uiux-1", "idle:45<60min"])
                 self.assertFalse(candidate(s))
+                g = session(tmux="uiux-1", name="uiux-1", idle_min=45.0, text_at=NOW - 45 * 60)
+                with World(search=(0, "false 0")):
+                    self.assertEqual(reaper.done_release_keeps(g, dict(cfg, NEVER_CLOSE="uiux*"), ["idle:45<60min"], NOW),
+                                     ["idle:45<60min"])
+                self.assertFalse(candidate(g))
                 t = session(tmux="uiux-1", name="uiux-1", idle_min=45.0, text_at=NOW - 45 * 60)
                 decide(t, cfg, search=(0, "false 0"))
                 self.assertTrue(candidate(t))  # the same session under an empty NEVER_CLOSE: only the name keeps it
 
-    def test_an_unread_held_read_keeps_through_a_real_read(self):
-        # N2: #11371 is an own wait whose oracle also has a due check, so the first read ends there without a resume;
-        # held_gate() ends #11371 and asks nothing of #12000, an owed step: only the unread guard keeps it
+    def test_a_held_card_with_a_due_check_beside_its_own_check_by_is_an_owed_step(self):
+        # Q2: #11371's own check-by is still ahead (wait_bound() proves it), but a check is already due on it: the
+        # session owes that result, so neither the not-mine path (#12383) nor the release ends the card
+        world = {"jsons": {"11371": JSON_HELD_OWN_AND_DUE}}
+        for idle in (45.0, 836.0):
+            for mode in ("shadow", "apply"):
+                with self.subTest(path="DONE_RELEASE", idle=idle, mode=mode):
+                    s = session(idle_min=idle, text_at=NOW - idle * 60)
+                    keep = decide(s, dict(LIVE, DONE_RELEASE=mode), **world)
+                    self.assertTrue(keep)
+                    self.assertFalse(candidate(s))
+                    self.assertIn("owed-step:#11371", s["done_release_held"])
+                with self.subTest(path="ORACLE_NOT_MINE", idle=idle, mode=mode):
+                    s = session(idle_min=idle, text_at=NOW - idle * 60)
+                    keep = decide(s, dict(LIVE, DONE_RELEASE="off", ORACLE_NOT_MINE=mode), **world)
+                    self.assertTrue(keep)
+                    self.assertNotIn("oracle_not_mine_shadow", s)
+                    self.assertFalse(s.get("held_cards"))
+                    if idle > 60 and mode == "apply":
+                        self.assertIn("owed-step:#11371", keep)
+        # the claim_class() judgement itself, which a branch claim's not-mine wait also goes through
+        apply = dict(LIVE, ORACLE_NOT_MINE="apply")
+        with World(**world):
+            self.assertEqual(reaper.claim_class(own_wait(), REPO, "11371", session(), NOW, [], apply), ("owed", True))
+        # a card with only its own check-by ahead still ends, on both paths
+        with World():
+            self.assertEqual(reaper.claim_class(own_wait(), REPO, "11371", session(), NOW, [], apply)[0], "ended")
+        for idle in (45.0, 836.0):
+            s = session(idle_min=idle, text_at=NOW - idle * 60)
+            self.assertEqual(decide(s, APPLY), [], idle)
+            s = session()
+            self.assertEqual(decide(s, dict(LIVE, DONE_RELEASE="off", ORACLE_NOT_MINE="apply")), [])
+            self.assertEqual(list(s["held_cards"]), ["11371"])
+
+    def test_the_n2_left_guard_fixture_now_keeps_on_the_owed_step_and_reads_no_further(self):
+        # the N2 fixture (#11371 with a due check, #12000 after it): since Q2 the due check keeps #11371 itself, and
+        # #12000 is still never read
         world = {"search": (0, "false 2\n11371\n12000"),
-                 "jsons": {"11371": dict(JSON_HELD, due_check="2027-01-10T00:00:00Z"), "12000": JSON_HELD_CLEAR},
-                 "briefs": {"12000": owed("12000")}}
+                 "jsons": {"11371": JSON_HELD_OWN_AND_DUE, "12000": JSON_HELD_CLEAR}, "briefs": {"12000": owed("12000")}}
         for idle in (45.0, 836.0):
             for mode in ("shadow", "apply"):
                 with self.subTest(idle=idle, mode=mode):
@@ -588,7 +632,7 @@ class Pinned(unittest.TestCase):
                         keep = reaper.decide(s, dict(LIVE, DONE_RELEASE=mode), NOW)
                     self.assertTrue(keep)
                     self.assertFalse(candidate(s))
-                    self.assertEqual(s["done_release_held"], ["held-unread:#12000"])
+                    self.assertIn("owed-step:#11371", s["done_release_held"])
                     self.assertNotIn("12000", w.oracle_reads)
 
     def test_an_unread_held_read_keeps_even_when_held_gate_returns_no_keep(self):
@@ -602,6 +646,52 @@ class Pinned(unittest.TestCase):
                     self.assertTrue(decide(s, APPLY))
                 self.assertEqual(s["done_release_held"], [why])
                 self.assertFalse(candidate(s))
+
+
+class Questions(unittest.TestCase):
+    """Q1: a done reply that asks a person something contradicts itself, and keeps (`question:`), in both modes and at
+    every idle time. A line in a code fence or the SESSION-DONE line itself is no question."""
+
+    def assertQuestion(self, text, why):
+        for idle in (45.0, 836.0):
+            for mode in ("shadow", "apply"):
+                with self.subTest(text=text, idle=idle, mode=mode):
+                    s = session(last_text=text, idle_min=idle, text_at=NOW - idle * 60)
+                    self.assertTrue(decide(s, dict(LIVE, DONE_RELEASE=mode)))
+                    self.assertFalse(candidate(s))
+                    self.assertEqual(s["done_release_held"], [why])
+
+    def assertCandidate(self, text):
+        for idle in (45.0, 836.0):
+            with self.subTest(text=text, idle=idle):
+                s = session(last_text=text, idle_min=idle, text_at=NOW - idle * 60)
+                self.assertEqual(decide(s, APPLY), [])
+                self.assertNotIn("done_release_held", s)
+
+    def test_a_question_line_beside_the_done_line_keeps(self):
+        self.assertQuestion("Merge it now?\n\nSESSION-DONE: approval asked", "question:Merge it now?")
+        self.assertQuestion("要合併嗎？\n\nSESSION-DONE: approval asked", "question:要合併嗎？")
+        self.assertQuestion("**Ship it on Monday?**  \n\n" + DONE, "question:**Ship it on Monday?**")
+        self.assertQuestion("Which one (`A` or `B?`)\n\n" + DONE, "question:Which one (`A` or `B?`)")
+        self.assertQuestion("「要合併嗎？」\n\n" + DONE, "question:「要合併嗎？」")
+
+    def test_the_keep_is_forty_characters_without_control_characters(self):
+        self.assertQuestion("\x1b[1m" + "a" * 50 + "?\n\n" + DONE, "question:[1m" + "a" * 37)
+
+    def test_a_question_in_a_code_fence_or_the_done_line_does_not_keep(self):
+        self.assertCandidate("Ran:\n```\nwhy is it red?\n```\nAll green now.\n\n" + DONE)
+        self.assertCandidate("~~~\nok?\n~~~\n\n" + DONE)
+        self.assertCandidate("All shipped.\n\nSESSION-DONE: who wakes it? its check-by")
+
+    def test_a_reply_with_no_question_is_unchanged(self):
+        self.assertCandidate("Everything is merged.\n\n" + DONE)
+        self.assertCandidate("Is it merged? Yes, all of it.\n\n" + DONE)
+
+    def test_a_question_costs_no_read(self):
+        with World() as w:
+            s = session(last_text="Merge it now?\n\n" + DONE, idle_min=45.0, text_at=NOW - 45 * 60)
+            reaper.decide(s, dict(APPLY, DONE_GRACE="off"), NOW)
+        self.assertEqual((w.searches, w.oracle_reads), ([], []))
 
 
 class Cost(unittest.TestCase):
@@ -674,11 +764,42 @@ class NameFloor(unittest.TestCase):
         s = session(tmux="infra", name="infra", claims=[(REPO, "7981")], owned=[wt()])
         with World(search=(0, "false 0"), card="CLOSED"):
             keep = reaper.decide(s, self.every_path(DONE_RELEASE="off", DONE_GRACE="off", STATE_DONE="off"), NOW)
-        self.assertEqual(keep, ["protected"])
+        self.assertEqual(keep, ["protected", "never-close:infra"])
         s = session(tmux="infra-tools", name="infra-tools", claims=[(REPO, "7981")], owned=[wt()])
         with World(search=(0, "false 0"), card="CLOSED"):
             self.assertEqual(reaper.decide(s, self.every_path(DONE_RELEASE="off", DONE_GRACE="off", STATE_DONE="off"),
                                            NOW), [])
+
+    def test_a_never_close_name_nothing_else_keeps_is_kept_on_every_path(self):
+        # Q3 (review probe G): NEVER_CLOSE was read only by some close paths, so a NEVER_CLOSE name nothing else kept
+        # was closed by the idle reap; decide() now keeps it as `never-close:<name>`, so no path closes it
+        modes = {"shadow": dict(LIVE, DONE_RELEASE="shadow"),
+                 "apply": self.every_path(), "off": self.every_path(DONE_RELEASE="off", DONE_GRACE="off",
+                                                                     STATE_DONE="off", ORACLE_NOT_MINE="off")}
+        for name, extra in (("uiux-1", {"NEVER_CLOSE": "uiux*"}), ("Homepage-2", {"NEVER_CLOSE": "uiux* homepage*"}),
+                            ("infra", {}), ("relay-sop-11230", {})):
+            for mode, cfg in modes.items():
+                for field in ("tmux", "name"):
+                    with self.subTest(name=name, mode=mode, field=field):
+                        other = "work" if field == "tmux" else "other"
+                        s = session(**{field: name, ("name" if field == "tmux" else "tmux"): other},
+                                    state={"state": "DONE", "claims": []})
+                        keep = decide(s, dict(cfg, **extra), search=(0, "false 0"))
+                        self.assertIn(f"never-close:{name}", keep)
+                        for k in ("done_release_close", "done_release_shadow", "state_close", "state_shadow",
+                                  "oracle_not_mine_shadow"):
+                            self.assertFalse(s.get(k), k)
+                        self.assertFalse(s.get("done_grace_shadow"))
+        # an ordinary name in the same state still closes on the idle path
+        for mode, cfg in modes.items():
+            with self.subTest(name="kaka-10669", mode=mode):
+                s = session(state={"state": "DONE", "claims": []})
+                self.assertEqual(decide(s, dict(cfg, NEVER_CLOSE="uiux*"), search=(0, "false 0")), [])
+        # done_held still counts such a session as excused
+        s = session(tmux="uiux-1", name="uiux-1", text_at=NOW - 3 * H)
+        with mock.patch.dict(reaper._issue_cache, {}, clear=True):
+            rows = reaper.done_held_rows([(s, ["never-close:uiux-1"], "keep")], dict(LIVE, NEVER_CLOSE="uiux*"), NOW)
+        self.assertIs(rows[0]["excused"], True)
 
     def test_infra_is_an_exact_name_and_the_others_are_prefixes(self):
         cfg = self.every_path()

@@ -1310,7 +1310,8 @@ class WaitingUntil(unittest.TestCase):
             s = session(last_text=self.WAIT, descendants=0, owned=[dict(self.WT)], cwd="/repo")
             self.assertIn("uncommitted:repo", reaper.waiting_keeps(
                 s, dict(CFG, CHECKBY_REPO="o/r"), reaper.calendar.timegm((2026, 10, 30, 10, 0, 0))))
-        self.assertEqual(self.run_decide("apply", tmux="homepage", name="homepage"), ["never-close"])
+        # stima-api#12453 Q3: decide() keeps the name itself as well as the alarm's own gate
+        self.assertEqual(self.run_decide("apply", tmux="homepage", name="homepage"), ["never-close:homepage", "never-close"])
         self.brief = self.OWN.format(n=909, step="repair", at="2026-10-31T09:00Z")  # a claim it names, no branch
         self.assertEqual(self.run_decide("apply", last_text="fixing #909\n" + self.WAIT), ["named-claim:#909"])
 

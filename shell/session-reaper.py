@@ -35,9 +35,11 @@ stima-api#12453: DONE_RELEASE (off | shadow | apply, default shadow; DONE_RELEAS
 an interactive session that meets every one of these (done_release_keeps(), done_release_held()):
   1. idle at least DONE_RELEASE_MINUTES, its newest reply written after its last prompt and ending on a `SESSION-DONE:`
      line (`SESSION-STATE: IDLE_NO_WORK` is not one), with no `BLOCKED:#N` in it, and its transcript on disk;
-  2. not a name the floor, NEVER_CLOSE or PROTECT holds;
+  2. not a name the floor, NEVER_CLOSE or PROTECT holds (decide() keeps one on every path: `protected`, and
+     `never-close:<name>` for a NEVER_CLOSE or floor name, stima-api#12453 Q3);
   3. kept only by `idle:`, `check-by-open` or `waiting-keyword` (a `waiting` keep, a question on the pane or a
-     keyword outside the SESSION-DONE line, always keeps it);
+     keyword outside the SESSION-DONE line, always keeps it), and no line of the reply outside the SESSION-DONE line
+     and outside a code fence ends on `?` or `？` once trailing markdown is stripped (`question:`);
   4. every branch claim's card reads closed, released or none (open or unknown keeps it);
   5. its cwd, when not a worktree it owns, has no uncommitted, unpushed or unchecked work;
   6. for `waiting-keyword`, the reply names at least one `#N`, each reads closed or merged in this run's issue reads
@@ -45,9 +47,9 @@ an interactive session that meets every one of these (done_release_keeps(), done
      among the open ones the named numbers find;
   7. every card it holds by comment read to the end with no UNKNOWN (a failed or incomplete search, an unreadable
      oracle, the HELD_LOOKUPS cap), no owed or unknown step, each OPEN one proven this session's own wait on a
-     check-by still ahead (ORACLE_NOT_MINE's judgement, stima-api#12383, applied to the OPEN cards in every
-     DONE_RELEASE mode), and each CLEAR one ended by the judgement the conf's ORACLE_NOT_MINE gives it, as decide()
-     itself judges it past IDLE_MINUTES.
+     check-by still ahead with no due check beside it (ORACLE_NOT_MINE's judgement, stima-api#12383, applied to the
+     OPEN cards in every DONE_RELEASE mode; a due check is an owed step, `owed-step:#N`), and each CLEAR one ended by
+     the judgement the conf's ORACLE_NOT_MINE gives it, as decide() itself judges it past IDLE_MINUTES.
 Shadow evaluates exactly what apply runs and records it; apply closes, and the held cards get a not-mine comment, never
 a release, so the dispatcher resumes the session at its check-by. Its clean rounds are counted and reported, and only a
 pull request promotes it (PR_ONLY_SOURCES). The names `anyfast*`, `infra` and `relay-sop-*` are never closed by any path
@@ -75,6 +77,7 @@ import sys
 import threading
 import time
 import types
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -105,7 +108,9 @@ DEFAULTS = {
     "ORACLE_CACHE_MINUTES": "45",
     "JUDGE_TIMEOUT_SECONDS": "120",  # one session's judgement; past it the session is KEEP judge-timeout (cc-reaper#173)
     "ORACLE_TIMEOUT_SECONDS": "60",  # one --brief read; 30 s timed out under load with 8 parallel reads (stima-api #7061)
-    "NEVER_CLOSE": "uiux* homepage*",  # fnmatch over tmux/session names, case-insensitive: never `would-close`
+    # fnmatch over tmux/session names, case-insensitive: never closed by any path (decide() keeps it as
+    # `never-close:<name>`, stima-api#12453 Q3) and never `would-close`
+    "NEVER_CLOSE": "uiux* homepage*",
     "DISPATCH_FILE": "~/.claude/state/dispatcher-routes.json",  # dispatcher routes a card to a live session; empty: off
     "DISPATCH_KEEP_MINUTES": "30",  # a route younger than this keeps the session it names (`routed:#N`)
     "IDLE_LIST_EXCLUDE": "",
@@ -854,7 +859,9 @@ def wait_bound(repo, num, s, mine, cfg, due):
     """True only when the posted check-by the wait names is this session's own (stima-api #7001 P1-2): the oracle's
     `--json` claimant is this session (its id or a worktree marker it owns), its pending check-by is `due`, and a
     comment scheduling that check-by was posted after this session's newest claim. The issue-wide earliest check-by
-    can be another session's or a former owner's (a 7-day tripwire); anything unread or unmatched is False (kept)."""
+    can be another session's or a former owner's (a 7-day tripwire); anything unread or unmatched is False (kept).
+    None when the claimant is this session and the oracle also reports a due check (stima-api#12453 Q2): the session
+    owes that check's result, an agent step of its own, whatever its next check-by says; claim_class() calls it owed."""
     d = oracle_json(repo, num, cfg)
     if not isinstance(d, dict):
         return False
@@ -862,6 +869,8 @@ def wait_bound(repo, num, s, mine, cfg, due):
     cs = str(c.get("session") or "").lower() if isinstance(c, dict) else ""
     if not (_same_session(cs, s["sid"].lower()) or any(_same_session(cs, str(x).lower()) for x in mine)):
         return False
+    if d.get("due_check"):
+        return None
     if _iso_epoch(d.get("pending_check_by")) != due:
         return False
     comments = issue_comments(repo, num)
@@ -890,7 +899,9 @@ def claim_class(brief, repo, num, s, at, mine, cfg):
     A stop still keeps the session while the issue has a pending or due check-by (checkby_state() not CLEAR): at a
     stop the dispatcher does not take a due check (delivery_state `_deferred` does not run), so the session is the
     only one to answer it. A wait's check-by is the one the brief names, so it needs no second look; it needs
-    wait_bound() instead, and a scheduled time still ahead of `at` (a cached brief can name a past one)."""
+    wait_bound() instead, and a scheduled time still ahead of `at` (a cached brief can name a past one). A wait on this
+    session's own card that also has a due check is `owed` (overdue): the due check's result is the session's step
+    (stima-api#12453 Q2), so neither the not-mine close nor DONE_RELEASE ends it."""
     cls, overdue = classify_claim(brief, s["sid"], at, s.get("other_sids", ()), mine)
     if cls == "unknown" and cfg.get("ORACLE_NOT_MINE") == "apply":
         names = [n for n in (s["tmux"], s.get("name")) if n]
@@ -900,8 +911,12 @@ def claim_class(brief, repo, num, s, at, mine, cfg):
         kind, why, due = nm
         if kind == "stop" and checkby_state(repo, num, cfg) != "CLEAR":
             return cls, overdue
-        if kind == "wait" and not (due > at and wait_bound(repo, num, s, mine, cfg, due)):
-            return cls, overdue
+        if kind == "wait":
+            bound = due > at and wait_bound(repo, num, s, mine, cfg, due)
+            if bound is None:
+                return "owed", True
+            if not bound:
+                return cls, overdue
         s.setdefault("oracle_not_mine", {})[num] = why
         return "ended", False
     return cls, overdue
@@ -1639,7 +1654,8 @@ def held_gate(s, cfg, at, mine, open_apply=False):
     comment-only claim #12165 had a check-by pending). One held_checkbys() search per session (kept on s["_held"], so the
     shadow trials and confirm_close() do not search again). A pending or due check-by is `check-by-open`, a search or
     oracle that cannot say is `check-by-unknown`; a CLEAR card not already a branch claim keeps the session unless
-    claim_class() reads its step ended (`owed-step:#N`, else `held-unknown:#N`). The ended ones go to s["held_cards"]:
+    claim_class() reads its step ended (`owed-step:#N`, else `held-unknown:#N`); an OPEN card claim_class() calls owed
+    when asked (a due check beside its own check-by) adds `owed-step:#N` too. The ended ones go to s["held_cards"]:
     a close comments on them and never releases them, so the stranded-step dispatcher can resume this session.
     `open_apply` (done_release_held(), stima-api#12453): the OPEN cards are judged as under ORACLE_NOT_MINE=apply
     whatever the conf says; a CLEAR card keeps the judgement the conf gives it, so a person's reported stop the conf
@@ -1676,6 +1692,8 @@ def held_gate(s, cfg, at, mine, open_apply=False):
             open_left = open_left or not waits_own(n)
             if waits_own(n):
                 cards[n] = s["oracle_not_mine"][n]
+            elif cls_of(n, open_cfg) == "owed":  # stima-api#12453 Q2: a due check beside its own check-by, among others
+                keep.append(f"owed-step:#{n}")
             continue
         cls = cls_of(n)
         if cls == "owed":
@@ -1855,9 +1873,28 @@ def state_keeps(s, cfg, keep, now=None):
 # for a question on the pane or a WAITING_RE hit outside the SESSION-DONE lines, both a person's turn. Every other keep
 # stands, every unknown included (`check-by-unknown`, `card-unknown:`, `held-unknown:`, `open-pr-unknown:`,
 # `unchecked:`), as do uncommitted:, unpushed:, shell-child, loop-pending, scheduled-task, subagent-active, status:,
-# transcript-unread, owed-step:, card-open:, open-pr:, protected, never-kill:, routed: and handoff-...
+# transcript-unread, owed-step:, card-open:, open-pr:, protected, never-close:, never-kill:, routed: and handoff-...
 DONE_RELEASE_SOFT = ("idle:", "check-by-open", "waiting-keyword")
 DONE_RELEASE_NOTE = "done release: SESSION-DONE with nothing of its own open; its check-by wakes a session"
+QUESTION_ENDS = ("?", "？")
+QUESTION_CLOSERS = " \t\r*_`)）\"'”’」』"
+
+
+def done_question(s):
+    """`question:<the line's first 40 characters, control characters removed>` for the first line of the newest reply
+    that asks a person something, else "" (stima-api#12453 Q1: a done reply that asks a question contradicts itself, so
+    it keeps). A line asks when it ends on `?` or `？` once trailing whitespace and closing markdown (`*`, `_`, a
+    backtick, a parenthesis, a quote) are stripped. The SESSION-DONE line itself and the lines of a fenced code block
+    (``` or ~~~) never count."""
+    fenced = False
+    for ln in (s.get("last_text") or "").splitlines():
+        if ln.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+            continue
+        if fenced or DONE_RE.match(ln) or not ln.rstrip(QUESTION_CLOSERS).endswith(QUESTION_ENDS):
+            continue
+        return "question:" + "".join(ch for ch in ln.strip() if unicodedata.category(ch) != "Cc")[:40]
+    return ""
 
 
 def waiting_keyword_keeps(s, cfg):
@@ -1895,9 +1932,14 @@ def done_release_held(s, cfg, keep, at):
     waiting_keyword_keeps(); and the held cards, judged by held_gate() on a copy with its OPEN cards under the
     ORACLE_NOT_MINE=apply judgement whatever the conf says (stima-api#12383: an open card ends only on proof that the
     wait is this session's own) and its CLEAR cards under the conf's (`open_apply`), leave no keep and no card unread
-    (`held-unread:`: an OPEN card with a due check ended the first read, so the cards after it were never asked). An
+    (`held-unread:`; since Q2 every early end of the read also leaves a held_gate() keep, so this is a second line
+    that no known read reaches). An
     UNKNOWN in the read is always a held_gate() keep (`check-by-open` or `check-by-unknown`). The held search is the
-    sweep's own (held_search(): none when held_gate() already ran on the session, else one)."""
+    sweep's own (held_search(): none when held_gate() already ran on the session, else one). First of all, before any
+    read: a line of the reply that asks a person something keeps it (done_question(), `question:`)."""
+    question = done_question(s)
+    if question:
+        return [question], {}
     for r, n in s["claims"]:
         card = claim_card_state(r, n, s["sid"], cfg)
         if card not in ("closed", "released", "none"):
@@ -1932,14 +1974,16 @@ def done_release_keeps(s, cfg, keep, now=None):
     - an interactive session, idle at least DONE_RELEASE_MINUTES;
     - its newest reply, written after its last prompt, ends on a `SESSION-DONE:` line (DONE_RE; `SESSION-STATE:
       IDLE_NO_WORK` is not one);
-    - not a name the floor, NEVER_CLOSE or PROTECT holds, no `BLOCKED:#N` in the reply, its transcript on disk (the
+    - not a name the floor, NEVER_CLOSE or PROTECT holds (decide() already keeps one as `protected` or
+      `never-close:<name>`; the gate checks again), no `BLOCKED:#N` in the reply, its transcript on disk (the
       dispatcher resumes it from there);
     - every keep is `idle:`, `check-by-open` or `waiting-keyword` (DONE_RELEASE_SOFT; a `waiting` keep always keeps);
-    - done_release_held() leaves nothing: branch cards closed, released or none; a clean cwd; for `waiting-keyword`
+    - done_release_held() leaves nothing: no question in the reply (done_question()); branch cards closed, released or
+      none; a clean cwd; for `waiting-keyword`
       at least one named `#N`, every named one closed or merged in this run's reads, and no open or unknown pull
-      request; the held cards all read to the end, none UNKNOWN, each OPEN one proven this session's own wait
-      (ORACLE_NOT_MINE's judgement, applied to the OPEN cards in every mode) and each CLEAR one ended under the conf's
-      own ORACLE_NOT_MINE, as decide() judges it past IDLE_MINUTES.
+      request; the held cards all read to the end, none UNKNOWN, each OPEN one proven this session's own wait with
+      no due check (ORACLE_NOT_MINE's judgement, applied to the OPEN cards in every mode) and each CLEAR one ended
+      under the conf's own ORACLE_NOT_MINE, as decide() judges it past IDLE_MINUTES.
     The same function decides in both modes: `apply` clears the keeps and puts the held cards in s["held_cards"], so
     the close comments on them not-mine and never releases them; `shadow` records the same verdict in
     s["done_release_shadow"]. A session it keeps has the reason in s["done_release_held"]. Any error keeps the session
@@ -2394,6 +2438,11 @@ def _decide(s, cfg, now=None):
         keep.append("never-kill:" + ",".join(str(p) for p in s["never_kill"]))
     if protected(cfg, s["tmux"], s["name"]):
         keep.append("protected")
+    # stima-api#12453 Q3: a NEVER_CLOSE or floor name was skipped by some close paths only, so the idle reap closed one
+    # nothing else kept; a keep here holds it on every path that reads decide()
+    held_name = next((n for n in (s["tmux"], s.get("name")) if n and name_hit(never_patterns(cfg), [n])), None)
+    if held_name:
+        keep.append(f"never-close:{held_name}")
     if cfg.get("DISPATCH_FILE") and (route := routed(cfg, s["tmux"], now if now is not None else time.time())):
         keep.append(route)
     if not s.get("fg", True):

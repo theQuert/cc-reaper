@@ -662,12 +662,13 @@ class ReaperConsumes(unittest.TestCase):
         self.assertTrue(any(k.startswith("waiting") for k in self.dec(s, STATE_DONE="apply")))
 
     def test_existing_gates_hold_under_state_done_apply(self):
-        cases = {"never-close": dict(tmux="uiux-work"),
-                 "blocked:#7100": dict(last_text="all good, BLOCKED:#7100 on Leo")}
-        for held, kw in cases.items():
+        # stima-api#12453 Q3: a NEVER_CLOSE name is a keep of decide() itself, so the state never reaches its gate
+        cases = {None: (dict(tmux="uiux-work"), ["never-close:uiux-work", "issue-unknown:#6634"]),
+                 "blocked:#7100": (dict(last_text="all good, BLOCKED:#7100 on Leo"), ["issue-unknown:#6634"])}
+        for held, (kw, keep) in cases.items():
             with self.subTest(held):
                 s = self.done(**kw)
-                self.assertEqual(self.dec(s, STATE_DONE="apply", NEVER_CLOSE="uiux*"), ["issue-unknown:#6634"])
+                self.assertEqual(self.dec(s, STATE_DONE="apply", NEVER_CLOSE="uiux*"), keep)
                 self.assertEqual((s.get("state_held"), "state_close" in s), (held, False))
         # a claimed stop with a wake line closes only once its check-by is CLEAR
         stop = STOP_REPORTED + "\n  wake: a person answers on the issue"
@@ -679,8 +680,9 @@ class ReaperConsumes(unittest.TestCase):
         self.assertEqual(self.decide(s, {"6842": stop}, checkby="CLEAR", STATE_DONE="apply"), [])
         s = dict(claimed, tmux="homepage-x")  # NEVER_CLOSE wins over a claim claim_class() would end
         self.assertEqual(self.decide(s, {"6842": stop}, checkby="CLEAR", STATE_DONE="apply", NEVER_CLOSE="homepage*"),
-                         ["issue-unknown:#6842"])
-        self.assertEqual(s["state_held"], "never-close")
+                         ["never-close:homepage-x", "issue-unknown:#6842"])
+        self.assertNotIn("state_close", s)
+        self.assertEqual(reaper.state_gates(s, dict(CFG, NEVER_CLOSE="homepage*"), [], NOW), "never-close")
 
     def test_the_guards_still_keep(self):
         cases = {"unpushed:a": dict(owned=[wt("a", ["unpushed:a"])]), "protected": dict(tmux="keep-me"),
