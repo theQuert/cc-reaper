@@ -52,7 +52,7 @@ its meaning for every verdict above; a `report` pass never stops anything, whate
 
 | Class | Applies to | Bound | Kept while | Past it |
 |---|---|---|---|---|
-| `workflow-step` | a ppid-1 tree kept as `owner-live` with positive Actions evidence: `GITHUB_RUN_ID` or `GITHUB_ACTIONS` in the readable environment of its root or a member, or a working directory under a runner's work directory (`ci-runner-macos.../_work/`). Script text (`$GITHUB_*`, `::error`) or a path that merely contains `/_work/` is no evidence: such a tree is `owner-live-idle` | 360 minutes (above the largest `timeout-minutes`, 300) | a live lease; `gh run view <id> --json status -R <repo>` says the run is `in_progress` (or queued, waiting, requested, pending) | `WOULD-REAP(workflow-step ...)`; a step with no run id, its environment readable, has no run that can be live |
+| `workflow-step` | a ppid-1 tree kept as `owner-live` with positive Actions evidence: `GITHUB_RUN_ID`, or `GITHUB_ACTIONS=true`, in the environment part of the `ps eww` line (after the command) of its root or a member, or a working directory under a runner's work directory (`ci-runner-macos.../_work/`). Script text (`$GITHUB_*`, `::error`, a `GITHUB_RUN_ID=` in the command itself) or a path that merely contains `/_work/` is no evidence: such a tree is `owner-live-idle` | 360 minutes (above the largest `timeout-minutes`, 300) | a live lease; `gh run view <id> --json status -R <repo>` says the run is `in_progress` (or queued, waiting, requested, pending) | `WOULD-REAP(workflow-step ...)`; a step with no run id, its environment readable, has no run that can be live, and is kept while its owner's transcript was written within 24 h (`owner-transcript-Nh run=none`) |
 | `dev-server-idle` | a tree kept as `serving` | 72 h | a live lease; an ESTABLISHED connection to a port the tree listens on from outside the tree (loopback between its own processes does not count, nor does a node talking to its own workerd), or the owner's transcript or the worktree it runs in touched within 24 h | `WOULD-REAP(dev-server-idle ...)` |
 | `owner-live-idle` | any other tree kept as `owner-live` | 72 h | a live lease (`with_local_resource.py`, or any unowned `--detach --ttl` lease); the owner's transcript written within 24 h; for a tree that listens, a client outside the tree connected now (as for `dev-server-idle`); or the tree's CPU time up by 10 s or more since the pass about 24 h earlier | `WOULD-REAP(owner-live-idle ...)` |
 | `unclassified-old` | a ppid-1 process of this user that none of the above covers (not a launchd job, not a system path, not a protected family) | 72 h | none | `LIST(unclassified-old age=Nh cmd='...') pid=N`, counted, never stopped by this rule |
@@ -69,32 +69,62 @@ its meaning for every verdict above; a `report` pass never stops anything, whate
   environment of the step, the listener and connection listings, the transcript, the CPU listing, the working directory, the worktree). It never reads as idle. The CPU rule has a
   `cpu-baseline-pending` state until a sample from 23 to 48 hours earlier exists; the samples are kept in
   `~/.cc-reaper/state/age-bound-cpu.json` (`CC_DJ_PROC_AGE_BOUND_STATE_DIR` moves the directory), for owner-live trees older than 48 h,
-  written through a temp file named for the pid. A tree's CPU time is the sum over the members present in both
-  process listings (a child that exited in between does not void the sample; a root that is gone does). A sample that is
-  not two finite numbers, or is dated after now, is no sample.
+  written through a temp file named for the pid and a rename. The listing is `ps -S -axo pid=,uid=,time=`; `man ps`
+  says `-S` sums exited children into their parent, but on this host a child's CPU time did not show in its waiting
+  bash (0:00.00 either way), so work done in short-lived children is not proven by it. CPU is compared per process
+  (pid and start time): a member missing from the listing is `probe-failed:cpu`; a tree whose members differ from the
+  baseline's (a child exited or started) is kept as `cpu-members-changed`, never read as idle; only a tree with the
+  same members is summed per process and compared with 10 s. A baseline is accepted only when the samples from it to
+  now are never more than 6 h apart (`cpu-sample-gap` otherwise, a keep): a forward clock jump, or passes that did not
+  run, cannot turn a recent sample into a day-old one. A file over 16 MB, not JSON, of another version, or holding a
+  number no float holds is no file: read as empty and rewritten.
+- Who owns a tree, by name: an owner session's name is **established** when (i) the live registry
+  `~/.claude/sessions/*.json`, the job record `~/.claude/jobs/<first 8>/state.json` or the name map
+  `session-names.json` in the state directory has a row for its id (a row with an empty name establishes an unnamed,
+  unprotected session), or (ii) its transcript `~/.claude/projects/*/<id>.jsonl` was read to its end within the cap
+  below (its titles, or the absence of any, are then established). Nothing else establishes it: a lost, corrupt or
+  over-cap map establishes nothing, and neither does a transcript that is missing, unreadable or cut by the cap.
 - Leo's standing prohibition (stima-api#12289): a tree, or a stale wait-loop shell, whose owner session is named
   `AnyFast`, `anyfast-pricing`, `infra` or `relay-sop-N` (case-insensitive, stripped, the whole name) is written
   `LIST(protected: #12289 session=NAME age=Nh) pid=...` and never stopped, in every mode including `off`, and this
   covers the older verdicts too. Both names of a session count: its Claude Code name and its tmux session name (the
-  registry's `tmux` field, `AnyFast:@23.%23`, up to the colon). They are read, in this order, from the live registry
-  `~/.claude/sessions/*.json`, the job record `~/.claude/jobs/<first 8>/state.json`, and the name map
-  `session-names.json` in the state directory; only for an id none of those names, the last `custom-title` record
-  (what `/rename` writes) within the final 2 MB of its transcript `~/.claude/projects/*/<id>.jsonl`.
+  registry's `tmux` field, `AnyFast:@23.%23`, up to the colon). The sources, in order: the live registry, the job
+  record, the name map; a member whose readable environment carries `TMUX_PANE` that a live registry row's tmux field
+  names (`%23` above) brings in that row's names too, so a `/clear` no pass saw is still covered (when two live rows
+  name the same pane, either row's protected name protects); and last, only for an id none of the earlier sources has
+  a row for and only for a tree about to be stopped, its transcript, read whole as a stream (1 MB chunks, a line over
+  64 KB skipped, never loaded into memory), every `custom-title` (what `/rename` writes) and `agent-name` record:
+  any record ever carrying a protected name protects, and the read stops at the first one. The transcript reads of
+  one pass share one 60 s wall-clock cap; a read the cap ends establishes nothing. A name is printed and logged with
+  control characters and line separators removed, and matched after that.
 - The name map: every pass, in every mode including `off`, writes `{session id: {name, tmux, last_seen}}` from the
   registry and the job records, merged with what the file holds, so an id keeps its names after it leaves the
   registry: after a `/clear` (the registry record of the same pid moves to a new id, the tree still carries the old
-  one) and after the session ended. An entry not seen for 90 days is dropped. It is written through a temp file named
-  for the pid and a rename; a file that cannot be read, or is not the map's own shape, is read as empty and rewritten.
-  The map only knows what a pass saw: a name given and cleared between two passes, with no title in the transcript,
-  is not known.
-- An owner no source can name: a tree the age bound would select (`workflow-step`, `dev-server-idle`,
-  `owner-live-idle`) is written `LIST(owner-name-unknown: class=... sessions=<first 8>) pid=...` and never stopped,
-  in every mode, since a protected session cannot be ruled out. The verdicts that existed before the age bound (a
-  dead owner, a stale wait loop) keep their behaviour for such an id: they stop it as before. That is a limit of
-  the prohibition for an id whose name nothing on the host records.
-- `shell/dev-server-reaper.py` applies the same check through the same helper (`SessionNames`, defined there and
-  imported here): a tree it would stop whose owner (a session id in a member's environment, or the scratchpad of its
-  root) is a protected session is written `LIST(protected: #12289 session=NAME age=Nh)`, in report and apply.
+  one) and after the session ended. A protected name is never replaced by one that is not. An entry not seen for 90
+  days is dropped. The file is read again just before it is written, and merged, so two overlapping passes keep each
+  other's ids; it is written through a temp file named for the pid and a rename. A file over 8 MB, not JSON, not the
+  map's own shape, or holding a number no float holds is read as empty and rewritten.
+- An owner whose name is not established: every verdict that would stop a tree (the dead owner and the stale wait
+  loop above, and the age-bound classes) writes `LIST(owner-name-unknown: <verdict or class> sessions=<first 8>)
+  pid=...` instead, in every mode, since a protected session cannot be ruled out. The summary line then ends
+  ` owner-name-unknown=N` (printed only when N is not 0, so a pass with none reads as before).
+- `ps eww`, which gives the environment, must show at least one process's environment; a view with none is a failed
+  probe and the pass ends without a decision (`stopped early`). The session ids are read from the whole line; the
+  Actions keys and `TMUX_PANE` only from the environment part after the command.
+- `shell/dev-server-reaper.py` applies the same check through the same helpers (`SessionNames`, `env_scan` and
+  `env_failed`, defined there and imported here): a tree it would stop is listed `LIST(protected: ...)` when a
+  protected session owns it (a session id in a member's environment, the scratchpad of its root, or a member's pane),
+  `LIST(owner-name-unknown: sessions=...)` when an owner's name is not established, or `LIST(owner-name-unknown: no
+  session id and no member's environment readable)`; a `ps eww` view with no environment keeps every tree it would
+  stop (`KEEP ... the session ids could not be read`). Its summary always ends ` owner-name-unknown=N`.
+- What remains: a protected session's tree can still be stopped only when the owner id is in neither the registry, a
+  job record, nor the map (the map row was lost, corrupt, over its cap, or past 90 days), its transcript was read to
+  the end and holds no `custom-title` or `agent-name` record with the protected name (the name was never written to
+  it), and no member carries the `TMUX_PANE` of a live registry row with that name; and, in the dev-server reaper
+  only, a tree none of whose members carries a session id or sits in a scratchpad, with at least one member's
+  environment readable, which is treated as nobody's session and judged as before. Pinned by
+  `tests/orphan-process-reaper.sh` sections 12h and 13 and `ProtectedSessionTest`/`NameMapTest` in
+  `tests/dev-server-reaper.py`.
 - Each pass ends with one line, `age-bound: would=N stopped=N unclassified=N kept-past-bound=N oldest=Nh`: `would`
   counts the trees the rules selected (stopped or not), `kept-past-bound` the trees past their bound that a live
   signal keeps (a run in progress, a lease, an outside connection, a transcript, a worktree, CPU growth; not a failed
@@ -144,7 +174,8 @@ orphan processes: stopped=0/25 kept=18 (report only)                            
 WOULD-REAP(dev-server-idle age=369h bound=72h signal=none) pid=... owner=... cmd='npm'   # age bound, shadow
 LIST(unclassified-old age=103h cmd='cat') pid=...                                  # age bound, listed only
 LIST(protected: #12289 session=AnyFast age=80h) pid=...                          # every mode, never stopped
-LIST(owner-name-unknown: class=owner-live-idle ... sessions=1a2b3c4d) pid=...      # age bound, nothing names the owner
+LIST(owner-name-unknown: class=owner-live-idle ... sessions=1a2b3c4d) pid=...      # any stop verdict, owner's name not established
+orphan processes: stopped=0/25 kept=19 owner-name-unknown=1 (report only)         # the summary, when one was listed so
 age-bound: would=1 stopped=0 unclassified=12 kept-past-bound=3 oldest=369h         # one per run, not in off
 ```
 

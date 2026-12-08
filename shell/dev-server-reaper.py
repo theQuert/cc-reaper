@@ -83,10 +83,15 @@ group, cwd in a linked worktree with no live claim. Twelve sat 5-7 days on 2026-
 swap was 13.6 of 14.3 GB, each holding memory for a dev server that no longer existed.
 
 A tree a session named AnyFast, anyfast-pricing, infra or relay-sop-N owns (the session id in a
-member's environment, or the scratchpad of its root; the name from SessionNames: the registry, the job
-record, the name map, the transcript's title, the Claude Code name or the tmux session name) is never
-stopped, in report and apply alike: it is printed `LIST(protected: #12289 session=NAME age=Nh)`
-(stima-api#12289, #12429). An environment listing that fails keeps every tree that would have gone.
+member's environment, the scratchpad of its root, or a live registry row whose pane a member's TMUX_PANE
+names; the name from SessionNames: the registry, the job record, the name map, then any custom-title or
+agent-name record of the transcript; the Claude Code name or the tmux session name) is never stopped, in
+report and apply alike: it is printed `LIST(protected: #12289 session=NAME age=Nh)` (stima-api#12289,
+#12429). A tree whose owner's name is not established (no registry, job or map row for the id, and its
+transcript not read to the end within one 60 s cap per pass), or with no session id and no member's
+environment readable, is printed `LIST(owner-name-unknown: ...)` and kept, counted in the summary's
+`owner-name-unknown=N`. An environment listing that fails, or shows no process's environment, keeps
+every tree that would have gone.
 
 After the verdicts, `STALE-SERVE backend port N` names each `tailscale serve` handler whose
 backend nothing listens on any more. It is a list for a person: nothing here edits the serve
@@ -109,6 +114,7 @@ import signal
 import subprocess
 import sys
 import time
+import unicodedata
 
 
 AGENT = re.compile(r"(?:^|/)(?:claude|codex)(?:\s|$)")
@@ -138,7 +144,20 @@ ENV_KEY = re.compile(r"(?:^|\s)CLAUDE_CODE_SESSION_ID=(" + UUID + r")(?=\s|$)")
 NAME_MAP = "session-names.json"
 NAME_MAP_VERSION = 1
 NAME_KEEP_SECONDS = 90 * 86400
-TITLE_TAIL_BYTES = 2 * 1024 * 1024
+NAME_MAP_MAX_BYTES = 8 * 1024 * 1024
+# The transcript source: whole files, streamed, under one wall-clock cap per pass (the four protected sessions'
+# transcripts were 115 MB to 1.6 GB on 2026-12-08; a plain grep of four of them took over 2 minutes).
+TRANSCRIPT_READ_SECONDS = 60
+TRANSCRIPT_CHUNK = 1024 * 1024
+TITLE_LINE_MAX = 64 * 1024
+TITLE_TYPES = ("custom-title", "agent-name")
+TITLE_MARKS = tuple(b'"' + t.encode() + b'"' for t in TITLE_TYPES)
+# Read only from the environment part of a `ps eww` line (env_scan).
+RUN_KEY = re.compile(r"(?:^|\s)GITHUB_RUN_ID=(\d+)(?=\s|$)")
+REPO_KEY = re.compile(r"(?:^|\s)GITHUB_REPOSITORY=([\w.-]+/[\w.-]+)(?=\s|$)")
+ACTIONS_KEY = re.compile(r"(?:^|\s)GITHUB_ACTIONS=true(?=\s|$)")
+PANE_KEY = re.compile(r"(?:^|\s)TMUX_PANE=(%\d+)(?=\s|$)")
+REGISTRY_PANE = re.compile(r"\.(%\d+)$")
 # A Claude session's scratchpad and task directories: /tmp/claude-<uid>/<project>/<session id>/...
 SCRATCH = re.compile(r"/claude-\d+/[^/\s]+/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})(?:/|\s|$)")
 SERVER_ROOTS = {"node", "bun", "deno", "npm", "npx", "python", "python3", "zsh", "bash", "sh"}
@@ -384,21 +403,58 @@ def transcripts_ended(sids, now):
     return {sid for sid, path in files.items() if str(path) not in held}
 
 
-def env_sessions():
-    """{pid: session id} from `CLAUDE_CODE_SESSION_ID` in one `ps eww` over the host; None when ps
-    fails. Only that key is kept; no other environment value leaves this function."""
+def pid_alive(pid):
     try:
-        out = subprocess.run(["ps", "eww", "-axo", "pid=,command="],
-                             capture_output=True, text=True, timeout=60, check=True).stdout
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, OverflowError, ValueError, TypeError):
+        return isinstance(pid, int) and pid > 0
+    return True
+
+
+def env_scan(rows=None):
+    """What one `ps eww` over the host says of each process; None when ps fails. Keys, each {pid: value}:
+    owners (`CLAUDE_CODE_SESSION_ID`, read from the whole line as it always was), and, read only from the
+    environment part of a line (the text after the command `rows` holds for that pid): runs (`GITHUB_RUN_ID`,
+    digits), repos (`GITHUB_REPOSITORY`), actions (`GITHUB_ACTIONS=true`), panes (`TMUX_PANE`). readable[pid]
+    says the line carried an environment after the command; a line whose command differs from rows' is not
+    readable and gives none of the environment-only keys. No other value is kept, printed or logged."""
+    try:
+        out = subprocess.run(["ps", "eww", "-axo", "pid=,command="], capture_output=True, text=True,
+                             errors="replace", timeout=60, check=True).stdout
     except (OSError, subprocess.SubprocessError):
         return None
-    owners = {}
+    scan = {"owners": {}, "runs": {}, "repos": {}, "actions": {}, "panes": {}, "readable": {}}
     for line in out.splitlines():
-        head = re.match(r"\s*(\d+)\s", line)
-        found = ENV_KEY.findall(line) if head else []
+        head = re.match(r"\s*(\d+)\s(.*)$", line)
+        if not head:
+            continue
+        pid, rest = int(head.group(1)), head.group(2)
+        found = ENV_KEY.findall(rest)
         if found:
-            owners[int(head.group(1))] = found[-1].lower()   # the environment follows the command
-    return owners
+            scan["owners"][pid] = found[-1].lower()   # the environment follows the command
+        if rows is None or pid not in rows:
+            continue
+        command = rows[pid][4]
+        environment = rest[len(command):] if rest.startswith(command) else ""
+        scan["readable"][pid] = bool(environment.strip())
+        if not scan["readable"][pid]:
+            continue
+        for table, pattern in (("runs", RUN_KEY), ("repos", REPO_KEY), ("panes", PANE_KEY)):
+            found = pattern.findall(environment)
+            if found:
+                scan[table][pid] = found[-1]
+        if ACTIONS_KEY.search(environment):
+            scan["actions"][pid] = True
+    return scan
+
+
+def env_failed(scan):
+    """True when the environment listing cannot be used: ps failed, or it answered and showed no process's
+    environment at all (a probe that failed, not a host where nothing has one). Both reapers keep every tree
+    they would have stopped while this holds."""
+    return scan is None or not any(scan["readable"].values())
 
 
 def name_state_dir(home=None):
@@ -407,65 +463,85 @@ def name_state_dir(home=None):
     return Path(os.environ.get("CC_DJ_PROC_AGE_BOUND_STATE_DIR") or home / ".cc-reaper" / "state")
 
 
+def clean(value):
+    """A name as it may be matched, printed or logged: no control, format or line-separator character, stripped."""
+    if not isinstance(value, str):
+        return ""
+    return "".join(ch for ch in value if unicodedata.category(ch)[0] != "C"
+                   and unicodedata.category(ch) not in ("Zl", "Zp")).strip()
+
+
+_text = clean
+
+
+def protected_name(name):
+    return bool(name) and PROTECTED_SESSION.fullmatch(name) is not None
+
+
 def tmux_session(value):
     """The tmux session name of a registry `tmux` field (`AnyFast:@23.%23`)."""
-    return value.split(":", 1)[0].strip() if isinstance(value, str) else ""
+    return clean(value.split(":", 1)[0]) if isinstance(value, str) else ""
 
 
-def _text(value):
-    return value.strip() if isinstance(value, str) else ""
+def tmux_pane(value):
+    """The pane id of a registry `tmux` field (`AnyFast:@23.%23` -> `%23`); "" when it names none."""
+    found = REGISTRY_PANE.search(value.strip()) if isinstance(value, str) else None
+    return found.group(1) if found else ""
+
+
+def _rows(records, prefix_dir):
+    found = {}
+    for record in records:
+        try:
+            data = json.loads(record.read_text())
+            sid = str(data.get("sessionId") or "").lower()
+            pid = data.get("pid")
+            tmux = data.get("tmux")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if not sid or (prefix_dir and not sid.startswith(record.parent.name.lower())):
+            continue
+        found[sid] = {"name": clean(data.get("name")), "tmux": tmux_session(tmux), "pane": tmux_pane(tmux),
+                      "pid": pid if isinstance(pid, int) else None}
+    return found
 
 
 def registry_names(home):
-    """{session id: {"name", "tmux"}} from the live registry `~/.claude/sessions/*.json`."""
-    found = {}
-    for record in sorted((Path(home) / ".claude" / "sessions").glob("*.json")):
-        try:
-            data = json.loads(record.read_text())
-            sid = str(data.get("sessionId") or "").lower()
-        except (OSError, ValueError, AttributeError):
-            continue
-        entry = {"name": _text(data.get("name")), "tmux": tmux_session(data.get("tmux"))}
-        if sid and (entry["name"] or entry["tmux"]):
-            found[sid] = entry
-    return found
+    """{session id: {"name", "tmux", "pane", "pid"}} for every record of the registry `~/.claude/sessions/*.json`,
+    a record with no name included: it says the session has none."""
+    return _rows(sorted((Path(home) / ".claude" / "sessions").glob("*.json")), False)
 
 
 def job_names(home):
-    """{session id: {"name", "tmux"}} from the job records `~/.claude/jobs/<first 8>/state.json`."""
-    found = {}
-    for record in sorted((Path(home) / ".claude" / "jobs").glob("*/state.json")):
-        try:
-            data = json.loads(record.read_text())
-            sid = str(data.get("sessionId") or "").lower()
-        except (OSError, ValueError, AttributeError):
-            continue
-        entry = {"name": _text(data.get("name")), "tmux": tmux_session(data.get("tmux"))}
-        if sid and sid.startswith(record.parent.name.lower()) and (entry["name"] or entry["tmux"]):
-            found[sid] = entry
-    return found
+    """The same from the job records `~/.claude/jobs/<first 8>/state.json`."""
+    return _rows(sorted((Path(home) / ".claude" / "jobs").glob("*/state.json")), True)
 
 
 def load_name_map(path, now):
-    """{session id: {"name", "tmux", "last_seen"}} from the map; an unreadable or foreign file is empty,
-    and an entry that is not of the map's own shape is left out."""
+    """{session id: {"name", "tmux", "last_seen"}} from the map. A file over NAME_MAP_MAX_BYTES, not JSON, foreign, or
+    holding a number no float can hold (a 400-digit last_seen) is malformed and read as empty, so it is rewritten
+    on save; an entry that is not of the map's own shape is left out."""
     try:
-        data = json.loads(Path(path).read_text())
+        with open(path, "rb") as handle:
+            raw = handle.read(NAME_MAP_MAX_BYTES + 1)
+        if len(raw) > NAME_MAP_MAX_BYTES:
+            return {}
+        data = json.loads(raw)
         sessions = data["sessions"] if data.get("version") == NAME_MAP_VERSION else None
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        if not isinstance(sessions, dict):
+            return {}
+        found = {}
+        for sid, entry in sessions.items():
+            try:
+                seen = float(entry["last_seen"])
+                name, tmux = clean(entry.get("name")), clean(entry.get("tmux"))
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
+            if isinstance(sid, str) and sid and math.isfinite(seen) and (name or tmux):
+                found[sid.lower()] = {"name": name, "tmux": tmux, "last_seen": min(seen, now)}
+        return found
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
         return {}
-    if not isinstance(sessions, dict):
-        return {}
-    found = {}
-    for sid, entry in sessions.items():
-        try:
-            seen = float(entry["last_seen"])
-            name, tmux = _text(entry.get("name")), _text(entry.get("tmux"))
-        except (KeyError, TypeError, ValueError, AttributeError):
-            continue
-        if isinstance(sid, str) and sid and math.isfinite(seen) and (name or tmux):
-            found[sid.lower()] = {"name": name, "tmux": tmux, "last_seen": min(seen, now)}
-    return found
 
 
 def save_name_map(path, sessions):
@@ -483,87 +559,198 @@ def save_name_map(path, sessions):
             pass
 
 
-def transcript_title(home, sid):
-    """The last `custom-title` record (what /rename writes) within the final TITLE_TAIL_BYTES of the
-    session's newest transcript; None when there is none or it cannot be read."""
-    paths = []
-    for path in (Path(home) / ".claude" / "projects").glob(f"*/{sid}.jsonl"):
-        try:
-            paths.append((path.stat().st_mtime, path))
-        except OSError:
-            continue
-    if not paths:
+def merge_entry(old, new, seen):
+    """One map entry from an older and a newer one: each name the newer one has, except that a protected name is
+    never replaced by one that is not (a session that ever carried a protected name stays protected)."""
+    kept = {"name": "", "tmux": ""}
+    for field in ("name", "tmux"):
+        before, after = (old or {}).get(field) or "", (new or {}).get(field) or ""
+        kept[field] = before if protected_name(before) and not protected_name(after) else (after or before)
+    kept["last_seen"] = max(seen, (old or {}).get("last_seen", seen))
+    return kept
+
+
+def title_of(line):
+    """The names a `custom-title` (what /rename writes) or `agent-name` record carries: every top-level string but
+    its type and session id, so a field this does not know by name still counts; None for any other line."""
+    if len(line) > TITLE_LINE_MAX:
         return None
-    path = max(paths)[1]
+    try:
+        record = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(record, dict) or record.get("type") not in TITLE_TYPES:
+        return None
+    return [n for n in (clean(v) for k, v in record.items() if k not in ("type", "sessionId")) if n]
+
+
+def transcript_lines(body):
+    """Each line of body holding a title record's type, once."""
+    starts = set()
+    for mark in TITLE_MARKS:
+        at = body.find(mark)
+        while at >= 0:
+            start = body.rfind(b"\n", 0, at) + 1
+            if start not in starts:
+                starts.add(start)
+                stop = body.find(b"\n", at)
+                yield body[start:stop if stop >= 0 else len(body)]
+            at = body.find(mark, at + len(mark))
+
+
+def scan_titles(path, deadline, clock):
+    """("protected", name) at the first title record of the file that carries a protected name; ("named", names)
+    when the read reached the end without one; None when the file cannot be read or the deadline ended the read.
+    A stream of TRANSCRIPT_CHUNK reads, so a file of gigabytes is never held in memory; a line longer than
+    TITLE_LINE_MAX (a title record never is) is skipped, not buffered."""
+    names, carry, skipping = [], b"", False
     try:
         with open(path, "rb") as handle:
-            size = handle.seek(0, os.SEEK_END)
-            handle.seek(max(0, size - TITLE_TAIL_BYTES))
-            tail = handle.read(TITLE_TAIL_BYTES)
+            while True:
+                if clock() > deadline:
+                    return None
+                chunk = handle.read(TRANSCRIPT_CHUNK)
+                if not chunk:
+                    break
+                if skipping:
+                    cut = chunk.find(b"\n")
+                    if cut < 0:
+                        continue
+                    chunk, skipping = chunk[cut + 1:], False
+                data = carry + chunk
+                end = data.rfind(b"\n") + 1
+                body, carry = data[:end], data[end:]
+                for line in transcript_lines(body):
+                    for name in title_of(line) or []:
+                        if protected_name(name):
+                            return "protected", name
+                        names.append(name)
+                if len(carry) > TITLE_LINE_MAX:
+                    carry, skipping = b"", True
     except OSError:
         return None
-    lines = tail.split(b"\n")
-    if size > TITLE_TAIL_BYTES:
-        lines = lines[1:]   # the first line is cut
-    for line in reversed(lines):
-        if b'"custom-title"' not in line:
-            continue
-        try:
-            record = json.loads(line)
-        except ValueError:
-            continue
-        if (isinstance(record, dict) and record.get("type") == "custom-title"
-                and str(record.get("sessionId") or sid).lower() == sid and _text(record.get("customTitle"))):
-            return _text(record.get("customTitle"))
-    return None
+    for line in transcript_lines(carry):
+        for name in title_of(line) or []:
+            if protected_name(name):
+                return "protected", name
+            names.append(name)
+    return "named", names
+
+
+def transcript_names(home, sid, deadline, clock=time.monotonic):
+    """What every transcript `~/.claude/projects/*/<id>.jsonl` of the session says of its names, read whole:
+    ("protected", name) as soon as any title record carries a protected name, ("named", names) when every file was
+    read to its end, None when there is no transcript, one cannot be read, or the deadline ended a read."""
+    paths = sorted((Path(home) / ".claude" / "projects").glob(f"*/{sid}.jsonl")) if re.fullmatch(UUID, sid) else []
+    if not paths:
+        return None
+    names = []
+    for path in paths:
+        found = scan_titles(path, deadline, clock)
+        if found is None or found[0] == "protected":
+            return found
+        names += found[1]
+    return "named", names
 
 
 class SessionNames:
     """The names of a session (Leo's prohibition, stima-api#12289, #12429): its Claude Code name and its tmux
-    session name, read in this order: the live registry, the job record, the map this keeps in the state
-    directory (so an id keeps its names after a `/clear` or after its session ended), and only for an id none of
-    those names, the last `custom-title` record of its transcript."""
+    session name. An id's name is established by, in this order: the registry `~/.claude/sessions/*.json`, the job
+    record, the map this keeps in the state directory (a row in any of them, even one with no name, establishes it),
+    and only for an id none of those has a row for, its whole transcript read to the end within
+    TRANSCRIPT_READ_SECONDS a pass (its `custom-title` and `agent-name` records, or the absence of any). Any name a
+    source ever gave that matches the protected pattern protects. A tree whose members' environment carries the
+    TMUX_PANE a live registry record names is also checked against that record's names."""
 
-    def __init__(self, home=None, state_dir=None, now=None, write=False):
+    def __init__(self, home=None, state_dir=None, now=None, write=False, alive=None, clock=time.monotonic):
         self.home = Path.home() if home is None else Path(home)
-        now = time.time() if now is None else now
+        self.now = time.time() if now is None else now
+        self.alive = alive or pid_alive
+        self.clock = clock
         self.registry = registry_names(self.home)
         self.jobs = job_names(self.home)
         self.path = Path(state_dir or name_state_dir(self.home)) / NAME_MAP
-        merged = {sid: entry for sid, entry in load_name_map(self.path, now).items()
-                  if now - entry["last_seen"] <= NAME_KEEP_SECONDS}
+        merged = {sid: entry for sid, entry in load_name_map(self.path, self.now).items()
+                  if self.now - entry["last_seen"] <= NAME_KEEP_SECONDS}
         for source in (self.jobs, self.registry):
             for sid, entry in source.items():
-                kept = dict(merged.get(sid) or {"name": "", "tmux": ""})
-                kept.update({k: v for k, v in entry.items() if v})
-                kept["last_seen"] = now
-                merged[sid] = kept
+                if entry["name"] or entry["tmux"]:
+                    merged[sid] = merge_entry(merged.get(sid), entry, self.now)
         self.map = merged
-        self.titles = {}
+        self.transcripts = {}
+        self.deadline = None
         if write:
-            save_name_map(self.path, merged)
+            self.save()
+
+    def save(self):
+        """Merged with the file as it is now, read again just before the rename, so a pass that wrote since this
+        one read it loses no id."""
+        for sid, entry in load_name_map(self.path, self.now).items():
+            if self.now - entry["last_seen"] <= NAME_KEEP_SECONDS:
+                self.map[sid] = merge_entry(entry, self.map.get(sid), entry["last_seen"])
+        save_name_map(self.path, self.map)
 
     def names(self, sid):
+        """Every name the registry, the job record and the map give the id, the Claude Code name first."""
         sid = str(sid or "").lower()
-        sources = [s.get(sid) or {} for s in (self.registry, self.jobs, self.map)]
-        name = next((s["name"] for s in sources if s.get("name")), "")
-        tmux = next((s["tmux"] for s in sources if s.get("tmux")), "")
-        if not name and not tmux and sid:
-            if sid not in self.titles:
-                self.titles[sid] = transcript_title(self.home, sid) or ""
-            name = self.titles[sid]
-        return [n for n in (name, tmux) if n]
+        found = []
+        for field in ("name", "tmux"):
+            for source in (self.registry, self.jobs, self.map):
+                value = (source.get(sid) or {}).get(field)
+                if value and value not in found:
+                    found.append(value)
+        return found
 
-    def protected(self, sids):
-        """The first name of any of sids that the prohibition covers; None when none is."""
+    def known(self, sid):
+        sid = str(sid or "").lower()
+        return sid in self.registry or sid in self.jobs or sid in self.map
+
+    def pane_names(self, pane):
+        """The names of every live registry record whose tmux field names the pane; two records naming one pane
+        both count."""
+        return [n for entry in self.registry.values() if pane and entry["pane"] == pane
+                and entry["pid"] is not None and self.alive(entry["pid"]) for n in (entry["name"], entry["tmux"]) if n]
+
+    def protected(self, sids, panes=()):
+        """The first protected name the registry, the job records, the map or a pane's live record gives any of
+        sids or panes; None when none does. No transcript is read here."""
         for sid in sids:
             for name in self.names(sid):
-                if PROTECTED_SESSION.fullmatch(name.strip()):
-                    return name.strip()
+                if protected_name(name):
+                    return name
+        for pane in panes:
+            for name in self.pane_names(pane):
+                if protected_name(name):
+                    return name
         return None
 
+    def transcript(self, sid):
+        if sid not in self.transcripts:
+            if self.deadline is None:
+                self.deadline = self.clock() + TRANSCRIPT_READ_SECONDS
+            self.transcripts[sid] = transcript_names(self.home, sid, self.deadline, self.clock)
+        return self.transcripts[sid]
+
+    def establish(self, sids, panes=()):
+        """(protected name or None, the ids whose name no source establishes). Called only for a tree about to be
+        stopped: the transcripts are read only here, for the ids no other source has a row for."""
+        sids = [str(sid).lower() for sid in sids]
+        name = self.protected(sids, panes)
+        if name:
+            return name, []
+        unknown = []
+        for sid in sids:
+            if self.known(sid):
+                continue
+            found = self.transcript(sid)
+            if found is None:
+                unknown.append(sid)
+            elif found[0] == "protected":
+                return found[1], []
+        return None, unknown
+
     def unnamed(self, sids):
-        return [sid for sid in sids if not self.names(sid)]
+        return self.establish(sids)[1]
 
 
 def processes():
@@ -1133,23 +1320,36 @@ def reap(apply=False, min_age=6 * 3600, grace=10, now=None, janitor=None, send=o
     prune_idle(state_dir, rows)
     orphans = []
     seen = {}
+    counts = {"unknown": 0}
 
     def protected_tree(root, members, label):
-        """True when the tree is a protected session's (stima-api#12289): listed, in report and apply alike,
-        never stopped. The owners are every session id in the tree's environment and a scratchpad of the root;
-        an environment that cannot be read keeps the tree."""
+        """True when the tree stays, listed, in report and apply alike (stima-api#12289, #12429): its environment
+        could not be read at all; a protected session owns it; or an owner's name is not established (C1). The
+        owners are every session id in the tree's environment and a scratchpad of the root, and, for the protected
+        check only, the live registry record whose pane a member's TMUX_PANE names. A tree with no owner id is
+        nobody's session only when the environment of one of its members was read; otherwise who owns it is unknown."""
         if "names" not in seen:
-            seen["names"], seen["env"] = SessionNames(home, now=now), env_sessions()
-        if seen["env"] is None:
+            seen["names"], seen["env"] = SessionNames(home, now=now), env_scan(rows)
+        scan = seen["env"]
+        if env_failed(scan):
             print(f"KEEP {label} (the session ids could not be read, so a protected session cannot be ruled out)")
             return True
-        sids = sorted({seen["env"][p] for p in members if p in seen["env"]}
+        sids = sorted({scan["owners"][p] for p in members if p in scan["owners"]}
                       | set(scratch_sessions(cwd(root), script_paths(rows[root][4]))))
-        name = seen["names"].protected(sids)
+        panes = sorted({scan["panes"][p] for p in members if p in scan["panes"]})
+        name, unknown = seen["names"].establish(sids, panes)
         if name:
             begun = started(rows[root][3])
             age = int((now - begun) // 3600) if begun is not None else 0
             print(f"LIST(protected: #12289 session={name} age={age}h) {label}")
+            return True
+        if not sids and not any(scan["readable"].get(p) for p in members):
+            counts["unknown"] += 1
+            print(f"LIST(owner-name-unknown: no session id and no member's environment readable) {label}")
+            return True
+        if unknown:
+            counts["unknown"] += 1
+            print(f"LIST(owner-name-unknown: sessions={','.join(i[:8] for i in unknown)}) {label}")
             return True
         return False
 
@@ -1236,6 +1436,7 @@ def reap(apply=False, min_age=6 * 3600, grace=10, now=None, janitor=None, send=o
     for port in stale_serves():
         print(f"STALE-SERVE backend port {port} (nothing listens; listed only, the serve config is untouched)")
     print(f"dev servers: stopped={reaped}/{candidates} rss={rss_kb // 1024}MB idle-window={window}h"
+          f" owner-name-unknown={counts['unknown']}"
           + (f" ({short_why})" if short else "") + ("" if apply else " (report only)"))
     return reaped, candidates
 

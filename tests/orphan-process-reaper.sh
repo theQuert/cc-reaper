@@ -634,8 +634,8 @@ def no_bound_text(out):
     return out.replace("age-bound: would=", "")
 
 
-def step_world(age=7 * HOUR, run_env=RUN_ENV, sid=LIVE, command=STEP):
-    w = World(); w.session(7000100, sid, name="ci"); w.transcript(sid, 5 * MIN)
+def step_world(age=7 * HOUR, run_env=RUN_ENV, sid=LIVE, command=STEP, transcript_age=5 * MIN):
+    w = World(); w.session(7000100, sid, name="ci"); w.transcript(sid, transcript_age)
     w.proc(7000300, 1, age, command, sid, extra_env=run_env)
     w.proc(7000301, 7000300, age, "sleep 0.2")
     return w
@@ -672,11 +672,14 @@ check(w.sent == [] and "KEEP(owner-live) pid=7000300" in w.out and "age-bound" n
 w = step_world(run_env=""); w.run(apply=True, age_bound="apply")
 check(w.sent == [] and "workflow-step" not in w.out and "KEEP(owner-live) pid=7000300" in w.out,
       "F4: script text alone, env readable and no run id: not a workflow step, kept inside the 72 h bound")
-w = step_world(run_env="GITHUB_ACTIONS=true"); w.run(apply=False, age_bound="shadow")
+w = step_world(run_env="GITHUB_ACTIONS=true", transcript_age=2 * 86400); w.run(apply=False, age_bound="shadow")
 check(w.sent == [] and "WOULD-REAP(workflow-step age=7h bound=6h signal=none run=none) pid=7000300" in w.out,
-      "GITHUB_ACTIONS in a readable environment and no run id: WOULD-REAP(workflow-step ... signal=none run=none)")
-w = step_world(run_env="GITHUB_ACTIONS=true"); w.run(apply=True, age_bound="apply")
+      "GITHUB_ACTIONS=true in a readable environment, no run id, owner quiet 2 days: WOULD-REAP(workflow-step ... signal=none run=none)")
+w = step_world(run_env="GITHUB_ACTIONS=true", transcript_age=2 * 86400); w.run(apply=True, age_bound="apply")
 check(w.stopped() == [7000301, 7000300] and "run=none" in w.out, "the same in apply: no run can be live, so it is stopped")
+w = step_world(run_env="GITHUB_ACTIONS=true"); w.run(apply=True, age_bound="apply")
+check(w.sent == [] and "class=workflow-step age=7h bound=6h signal=owner-transcript-0h run=none" in w.out,
+      "D2: a step with no run id is kept by its owner's transcript written within 24 h, as an owner-live tree is")
 w = World(); w.session(7000100, LIVE, name="ci"); w.transcript(LIVE, 5 * MIN)
 w.proc(7000300, 1, 7 * HOUR, "/bin/bash -c ./run-tests.sh", None); w.proc(7000301, 7000300, 7 * HOUR, "sleep 1", LIVE)
 (FAKE / "cwd.7000300").write_text("/Users/x/ci-runner-macos/slot1/_work/stima-api/stima-api")
@@ -693,7 +696,7 @@ def unreadable_root():
 w.write = unreadable_root
 w.run(apply=True, age_bound="apply")
 check(w.sent == [] and "signal=probe-failed:environment" in w.out and "WOULD-REAP" not in w.out, "a runner step whose environment cannot be read is kept as probe-failed")
-w = World(); w.session(7000100, LIVE, name="ci"); w.transcript(LIVE, 5 * MIN)
+w = World(); w.session(7000100, LIVE, name="ci"); w.transcript(LIVE, 2 * 86400)
 w.proc(7000300, 1, 7 * HOUR, "/bin/bash -c ./run-tests.sh", LIVE); (FAKE / "cwd.7000300").write_text("/Users/x/ci-runner-macos/slot1/_work/stima-api/stima-api")
 w.run(apply=True, age_bound="apply")
 check(w.stopped() == [7000300] and "workflow-step" in w.out and "run=none" in w.out, "a runner _work working directory marks a step too")
@@ -714,12 +717,18 @@ def live_tree(transcript_age=5 * 86400, age=80 * HOUR, name="ci"):
     return w
 
 
+def sample_day(w, **kw):
+    """Shadow passes 24, 18, 12 and 6 h before NOW, as the hourly janitor leaves samples no more than 6 h apart."""
+    for back in (24, 18, 12, 6):
+        w.run(apply=False, age_bound="shadow", now=NOW - back * HOUR, **kw)
+
+
 w = live_tree()
 w.run(apply=True, age_bound="apply")
 check(w.sent == [] and "signal=cpu-baseline-pending" in w.out and "WOULD-REAP" not in w.out,
       "no CPU sample from 24 h ago yet: kept as cpu-baseline-pending, never read as idle")
 w = live_tree(); w.cpu = {7000010: "1:00.00", 7000012: "2:00.00"}
-w.run(apply=False, age_bound="shadow", now=NOW - 24 * HOUR)
+sample_day(w)
 w.cpu = {7000010: "1:03.00", 7000012: "2:04.00"}
 w.run(apply=False, age_bound="shadow")
 check(w.sent == [] and "WOULD-REAP(owner-live-idle age=80h bound=72h signal=none" in w.out and "cpu=+7s" in w.out,
@@ -728,7 +737,7 @@ check(summary(w) == (1, 0, 0, 0, 80), "the summary: would=1 oldest=80h")
 w.run(apply=True, age_bound="apply")
 check(w.stopped() == [7000012, 7000011, 7000010] and "age-bound owner-live-idle" in w.out, "apply: the tree is stopped children first")
 w = live_tree(); w.cpu = {7000010: "1:00.00"}
-w.run(apply=False, age_bound="shadow", now=NOW - 24 * HOUR)
+sample_day(w)
 w.cpu = {7000010: "1:30.00"}
 w.run(apply=True, age_bound="apply")
 check(w.sent == [] and "signal=cpu+30s" in w.out, "CPU time grown by 30 s since the pass 24 h earlier keeps the tree, the line naming it")
@@ -739,7 +748,7 @@ w = live_tree(age=60 * HOUR)
 w.run(apply=True, age_bound="apply")
 check(w.sent == [] and "age-bound" not in no_bound_text(w.out), "a live tree inside 72 h is kept as before")
 w = live_tree(); w.cpu = {7000010: "1:00.00"}
-w.run(apply=False, age_bound="shadow", now=NOW - 24 * HOUR)
+sample_day(w)
 w.write(); (FAKE / "ps.facts").unlink()
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
@@ -794,7 +803,7 @@ w = World(); w.session(7000100, LIVE, name="ci"); w.transcript(LIVE, 5 * 86400);
 (FAKE / "lsof.listen").write_text("p7000012\nn*:4165\n")
 w.established((7000011, "127.0.0.1:55555", "127.0.0.1:4165"), (7000012, "127.0.0.1:4165", "127.0.0.1:55555"))
 w.cpu = {7000010: "1:00.00"}
-w.run(apply=False, age_bound="shadow", now=NOW - 24 * HOUR)
+sample_day(w)
 w.run(apply=True, age_bound="apply")
 check("owner-live-idle" in w.out and "dev-server-idle" not in w.out, "a live owner's tree is judged by the owner-live rule, not the dev-server one")
 
@@ -947,7 +956,8 @@ with open(path, "a") as handle:
     handle.write(("{\"type\":\"user\",\"pad\":\"" + "x" * 1000 + "\"}\n") * 2200)
 os.utime(path, (NOW - 5 * 86400, NOW - 5 * 86400))
 w.run(apply=True, age_bound="off")
-check(w.stopped() == [7000012, 7000011, 7000010], "F1d: the read is bounded: a title before the final 2 MB is not read")
+check(w.sent == [] and "LIST(protected: #12289 session=AnyFast" in w.out,
+      "C2: the whole transcript is read: a title 2.2 MB before the end still protects")
 
 # 12c. F1a: an interactive session that ended: no registry record, no job record; the map still names it.
 w = World(); w.session(7000100, OLD, name="AnyFast"); w.transcript(OLD, 5 * 86400); tree(w, OLD)
@@ -1009,21 +1019,51 @@ check(pid_tmp.get("session-names.json") == f"session-names.json.{os.getpid()}.tm
       and pid_tmp.get("age-bound-cpu.json") == f"age-bound-cpu.json.{os.getpid()}.tmp",
       f"F1a/N2: the name map and the CPU samples are written through a per-pid temp file (got {pid_tmp})")
 
-# 12h. F1e: an owner id no source can name: the new classes list it, never stop it; the older verdicts are unchanged.
+# 12h. F1e/C1: an owner id whose name no source establishes is listed by every verdict, never stopped.
 for mode in ("shadow", "apply"):
     w = World(); w.session(7000100, LIVE); w.transcript(LIVE, 5 * 86400); tree(w, LIVE, age=80 * HOUR)
     w.cpu = {7000010: "1:00.00"}
-    w.run(apply=False, age_bound="shadow", now=NOW - 24 * HOUR)
+    sample_day(w)
     w.run(apply=True, age_bound=mode)
-    check(w.sent == [] and "LIST(owner-name-unknown: class=owner-live-idle age=80h bound=72h signal=none" in w.out
-          and f"sessions={LIVE[:8]}) pid=7000010" in w.out and "WOULD-REAP" not in w.out,
-          f"F1e: a live tree whose owner nothing names is listed as owner-name-unknown, not stopped (mode {mode})")
-w = server_tree(); (HOME / ".claude/jobs" / DEAD[:8] / "state.json").unlink()
-w.run(apply=True, age_bound="apply")
-check(w.sent == [] and "LIST(owner-name-unknown: class=dev-server-idle" in w.out, "F1e: a serving tree of an unnamed dead owner past 72 h is listed, not stopped")
+    check(w.sent == [] if mode == "shadow" else w.stopped() == [7000012, 7000011, 7000010],
+          f"C1: a registry record with no name establishes the owner (no name, not protected): mode {mode} acts as for any name")
+real_cap = getattr(opr.dsr, "TRANSCRIPT_READ_SECONDS", None)   # getattr: the file also runs against older sources
+opr.dsr.TRANSCRIPT_READ_SECONDS = -1
+try:
+    for mode in ("shadow", "apply"):
+        w = World(); w.roster = {"w1": {"sessionId": DAEMON, "pid": 7000150}}; w.alive.add(7000150)
+        w.transcript(DAEMON, 5 * 86400); tree(w, DAEMON, age=80 * HOUR); w.cpu = {7000010: "1:00.00"}
+        sample_day(w)
+        w.run(apply=True, age_bound=mode)
+        check(w.sent == [] and "LIST(owner-name-unknown: class=owner-live-idle age=80h bound=72h signal=none" in w.out
+              and f"sessions={DAEMON[:8]}) pid=7000010" in w.out and "WOULD-REAP" not in w.out,
+              f"C1/C2: a live owner only the roster knows, its transcript read past the cap: listed owner-name-unknown (mode {mode})")
+    w = server_tree(); (HOME / ".claude/jobs" / DEAD[:8] / "state.json").unlink()
+    w.run(apply=True, age_bound="apply")
+    check(w.sent == [] and "LIST(owner-name-unknown: class=dev-server-idle" in w.out, "C1: a serving tree of a dead owner no source names, past 72 h, is listed")
+    for mode in ("off", "shadow", "apply"):
+        w = World(); w.transcript(DEAD, 2 * 86400); tree(w, DEAD)
+        w.run(apply=True, age_bound=mode)
+        check(w.sent == [] and f"LIST(owner-name-unknown: verdict=session-ended sessions={DEAD[:8]}) pid=7000010" in w.out
+              and "orphan processes: stopped=0/0 kept=1 owner-name-unknown=1" in w.out,
+              f"C1: the dead-owner verdict that existed before lists an owner whose name is not established (mode {mode})")
+    w = World(); w.proc(7000100, 1, 3 * 86400, "/Users/x/.local/share/claude/versions/2.1.323 --resume", DAEMON)
+    w.roster = {"w1": {"sessionId": DAEMON, "pid": 7000100}}
+    shell(w, 7000040, 25 * HOUR, loop, sid=DAEMON); w.transcript(DAEMON, 5 * 86400)
+    w.run(apply=True, age_bound="off")
+    check(w.sent == [] and f"LIST(owner-name-unknown: verdict=wait-loop sessions={DAEMON[:8]}) pid=7000040" in w.out,
+          "C1: the stale wait-loop verdict lists a live owner whose name is not established")
+finally:
+    opr.dsr.TRANSCRIPT_READ_SECONDS = real_cap
 w = World(); w.transcript(DEAD, 2 * 86400); tree(w, DEAD)
 w.run(apply=True, age_bound="apply")
-check(w.stopped() == [7000012, 7000011, 7000010], "F1e: the dead-owner verdict that existed before keeps its behaviour for an unnamed id")
+check(w.stopped() == [7000012, 7000011, 7000010] and "owner-name-unknown" not in w.out,
+      "C1: a transcript read to its end with no title establishes the owner (no name): the dead-owner verdict stops it as before")
+w = World(); w.job(DEAD, ""); tree(w, DEAD)
+(HOME / ".claude/jobs" / DEAD[:8] / "state.json").write_text(json.dumps({"sessionId": DEAD, "state": "done"}))
+os.utime(HOME / ".claude/jobs" / DEAD[:8] / "state.json", (NOW - 5 * 86400, NOW - 5 * 86400))
+w.run(apply=True, age_bound="off")
+check(w.stopped() == [7000012, 7000011, 7000010], "C1: a job record with no name establishes the owner (no transcript needed)")
 
 # 12i. F2: the lease checks come first in the age-bound path, for every class.
 for kind, record in (("lease", {"owner_pid": 7000011, "ttl": None, "started": NOW - 80 * HOUR}),
@@ -1089,34 +1129,60 @@ for value in ("bogus", "Shadow", " SHADOW "):
 
 # 12n. N2: a CPU sample that is not finite, not a number or dated after now is no sample; none of them stops a tree.
 start = int(opr.dsr.started(lstart(80 * HOUR)))
+KEYS = [f"{pid}-{start}" for pid in (7000010, 7000011, 7000012)]
+CPU_FILE = NAMES.parent / "age-bound-cpu.json"
+
+
+def cpu_file(samples, extra=None):
+    """The age-bound CPU state of the one tree of live_tree(): samples are (time, cpu of the root); the children are 0."""
+    trees = {f"7000010-{start}": [[t, {KEYS[0]: c, KEYS[1]: 0.0, KEYS[2]: 0.0}] for t, c in samples] + (extra or [])}
+    NAMES.parent.mkdir(parents=True, exist_ok=True)
+    CPU_FILE.write_text(json.dumps({"version": 2, "trees": trees}))
+
+
 for bad_value in ("Infinity", "NaN", "-Infinity"):
     w = live_tree(); w.cpu = {7000010: "50:00.00"}
     NAMES.parent.mkdir(parents=True, exist_ok=True)
-    (NAMES.parent / "age-bound-cpu.json").write_text('{"samples": {"7000010-%d": [[%f, %s]]}}' % (start, NOW - 24 * HOUR, bad_value))
+    CPU_FILE.write_text('{"version": 2, "trees": {"7000010-%d": [[%f, {"%s": %s, "%s": 0, "%s": 0}]]}}'
+                        % (start, NOW - 24 * HOUR, KEYS[0], bad_value, KEYS[1], KEYS[2]))
     careful(w, apply=True, age_bound="apply")
     check(w.sent == [] and "signal=cpu-baseline-pending" in w.out, f"N2: a baseline of {bad_value} is no sample: kept as cpu-baseline-pending")
 w = live_tree(); w.cpu = {7000010: "50:00.00"}
-NAMES.parent.mkdir(parents=True, exist_ok=True)
-(NAMES.parent / "age-bound-cpu.json").write_text(json.dumps({"samples": {f"7000010-{start}": [[NOW - 24 * HOUR, 3000.0], ["x", 1], [NOW - 20 * HOUR]]}}))
+cpu_file([(NOW - h * HOUR, 3000.0) for h in (24, 18, 12, 6)], extra=[["x", {KEYS[0]: 1}], [NOW - 20 * HOUR]])
 w.run(apply=False, age_bound="shadow")
 check("WOULD-REAP(owner-live-idle" in w.out and "cpu=+0s/24.0h" in w.out, "N2: a malformed sample is dropped alone; the good one beside it is still the baseline")
 w = live_tree(); w.cpu = {7000010: "50:00.00"}
-NAMES.parent.mkdir(parents=True, exist_ok=True)
-(NAMES.parent / "age-bound-cpu.json").write_text(json.dumps({"samples": {f"7000010-{start}": [[NOW + HOUR, 99999.0]]}}))
+cpu_file([], extra=[[NOW + HOUR, {KEYS[0]: 99999.0, KEYS[1]: 0.0, KEYS[2]: 0.0}]])
 w.run(apply=False, age_bound="shadow")
+for later in (6, 12, 18, 24):
+    w.run(apply=False, age_bound="shadow", now=NOW + later * HOUR)
 w.cpu = {7000010: "51:40.00"}
 w.run(apply=True, age_bound="apply", now=NOW + 25 * HOUR)
 check(w.sent == [] and "signal=cpu+100s" in w.out, f"N2: a sample dated after now is dropped, so it can never be the baseline later (got {w.stopped()})")
 
-# 12o. N3: a child missing from the second listing leaves the tree's CPU the sum of the others.
-w = live_tree(); w.cpu = {7000010: "1:00.00", 7000011: "0:30.00"}; w.no_facts = {7000012}
-w.run(apply=False, age_bound="shadow", now=NOW - 24 * HOUR)
+# 12o. D3: CPU is compared per process; a member missing from the CPU listing, or members that changed, keep the tree.
+w = live_tree(); w.cpu = {7000010: "1:00.00", 7000011: "0:30.00"}
+sample_day(w)
+w.no_facts = {7000012}
 w.run(apply=True, age_bound="apply")
-check(w.stopped() == [7000012, 7000011, 7000010] and "probe-failed:cpu" not in w.out and "cpu=+0s" in w.out,
-      "N3: member churn still gives a CPU sample (sum over the members present in both listings)")
+check(w.sent == [] and "signal=probe-failed:cpu" in w.out,
+      f"D3 (f2): a member in the process table but missing from the CPU listing is a failed probe that keeps (got {w.stopped()})")
 w = live_tree(); w.no_facts = {7000010}
 w.run(apply=True, age_bound="apply")
 check(w.sent == [] and "signal=probe-failed:cpu" in w.out, "N3: the root missing from the listing is no sample")
+w = live_tree(); w.cpu = {7000010: "0:01.00", 7000012: "10:00.00"}
+sample_day(w)
+del w.rows[7000012]; del w.env[7000012]; w.alive.discard(7000012)
+w.proc(7000013, 7000011, HOUR, "node worker.js"); w.cpu = {7000010: "0:02.00", 7000013: "0:03.00"}
+w.run(apply=True, age_bound="apply")
+check(w.sent == [] and "signal=cpu-members-changed" in w.out,
+      f"D3 (f1): a busy child that exited and was replaced is not read as idle: the tree's members changed (got {w.stopped()})")
+w = live_tree(); w.cpu = {7000010: "1:00.00", 7000011: "1:00.00", 7000012: "1:00.00"}
+sample_day(w)
+w.cpu = {7000010: "1:04.00", 7000011: "1:04.00", 7000012: "1:04.00"}
+w.run(apply=True, age_bound="apply")
+check(w.sent == [] and "signal=cpu+12s" in w.out, "D3: per-process growth adds up (4 s in each of three members keeps the tree)")
+check('run("ps", "-S", "-axo", "pid=,uid=,time=")' in Path(SOURCE).read_text(), "D3: the CPU listing asks ps for exited children's time (-S)")
 
 # 12p. The summary counts the trees past their bound that a live signal keeps.
 w = live_tree(transcript_age=2 * HOUR)
@@ -1125,6 +1191,161 @@ check(summary(w) == (0, 0, 0, 1, 80), "kept-past-bound counts a tree a live sign
 w = live_tree()
 w.run(apply=True, age_bound="apply")
 check(summary(w) == (0, 0, 0, 0, 80), "a tree kept only by cpu-baseline-pending is not counted as kept by a live signal")
+
+
+# 13. Second repair (stima-api#12429): no stop verdict acts on a tree whose owner's name is not established.
+def raw_transcript(sid, lines, age=5 * 86400):
+    path = HOME / ".claude/projects/-x" / f"{sid}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(line + "\n" for line in lines))
+    os.utime(path, (NOW - age, NOW - age))
+
+
+# 13a. C2: the transcript source reads the whole file, custom-title and agent-name alike; any protected record protects.
+w = World(); w.session(7000100, NEWID, name="AnyFast"); w.transcript(NEWID, 5 * MIN); tree(w, OLD)
+raw_transcript(OLD, ["{}", json.dumps({"type": "agent-name", "agentName": "AnyFast", "sessionId": OLD})])
+w.run(apply=True, age_bound="apply")
+check(w.sent == [] and "LIST(protected: #12289 session=AnyFast" in w.out, "C2 (A3b): an agent-name record alone names the id")
+w = World(); tree(w, OLD)
+raw_transcript(OLD, [json.dumps({"type": "custom-title", "customTitle": "relay-sop-11230", "sessionId": OLD}),
+                     json.dumps({"type": "custom-title", "customTitle": "sop-done", "sessionId": OLD})])
+w.run(apply=True, age_bound="off")
+check(w.sent == [] and "LIST(protected: #12289 session=relay-sop-11230" in w.out,
+      "C2: a session that ever carried a protected name stays protected, whatever its last title")
+w = World(); tree(w, OLD)
+raw_transcript(OLD, [json.dumps({"type": "user", "text": "x" * 5000}),
+                     json.dumps({"type": "custom-title", "customTitle": "infra", "sessionId": OLD})])
+saved_sizes = (getattr(opr.dsr, "TRANSCRIPT_CHUNK", None), getattr(opr.dsr, "TITLE_LINE_MAX", None))
+opr.dsr.TRANSCRIPT_CHUNK, opr.dsr.TITLE_LINE_MAX = 7, 300
+try:
+    w.run(apply=True, age_bound="off")
+finally:
+    opr.dsr.TRANSCRIPT_CHUNK, opr.dsr.TITLE_LINE_MAX = saved_sizes
+check(w.sent == [] and "LIST(protected: #12289 session=infra" in w.out,
+      "C2: read as a stream of small chunks, a record split across chunks after a line too long to buffer is still found")
+w = World(); tree(w, OLD); raw_transcript(OLD, ["{}", json.dumps({"type": "custom-title", "customTitle": "api-fix"})])
+w.run(apply=True, age_bound="off")
+check(w.stopped() == [7000012, 7000011, 7000010], "C2: a transcript read to its end with only other titles establishes the name: stopped as before")
+reads = []
+real_names = getattr(opr.dsr, "transcript_names", None)
+
+
+def counting(*args, **kw):
+    reads.append(args[1])
+    return real_names(*args, **kw)
+
+
+opr.dsr.transcript_names = counting
+try:
+    w = World(); w.roster = {"w1": {"sessionId": DAEMON, "pid": 7000150}}; w.alive.add(7000150)
+    w.transcript(DAEMON, 5 * 86400); tree(w, DAEMON, age=10 * HOUR)
+    w.run(apply=True, age_bound="apply")
+finally:
+    opr.dsr.transcript_names = real_names
+check(w.sent == [] and reads == [] and "KEEP(owner-live)" in w.out,
+      "C2: no transcript is read for a tree no verdict would stop (a live tree inside its bound)")
+w = World(); tree(w, OLD); raw_transcript(OLD, [json.dumps({"type": "custom-title", "customTitle": "AnyFast"})])
+NAMES.parent.mkdir(parents=True, exist_ok=True); NAMES.write_text("{lost")
+w.run(apply=True, age_bound="off")
+check(w.sent == [] and "LIST(protected: #12289 session=AnyFast" in w.out, "C1: a corrupt name map establishes nothing; the transcript still names the id")
+
+# 13b. C3: a member's TMUX_PANE that a live registry record names joins that record's names to the check.
+w = World(); w.session(7000100, NEWID, name="pricing-batch", tmux="AnyFast:@23.%23"); w.transcript(NEWID, 5 * MIN)
+w.transcript(OLD, 5 * 86400); tree(w, OLD); w.env[7000012] += " TMUX_PANE=%23"
+w.run(apply=True, age_bound="off")
+check(w.sent == [] and "LIST(protected: #12289 session=AnyFast" in w.out,
+      "C3: a /clear with no pass in between: the tree's pane is the live AnyFast pane, so it is listed")
+w = World(); w.session(7000100, NEWID, name="ci", tmux="ci:@1.%23"); w.session(7000101, LIVE, name="infra", tmux="work:@2.%23")
+w.transcript(OLD, 5 * 86400); tree(w, OLD); w.env[7000010] += " TMUX_PANE=%23"
+w.run(apply=True, age_bound="off")
+check(w.sent == [] and "LIST(protected: #12289 session=infra" in w.out, "C3: two live records naming one pane: either one's protected name protects")
+w = World(); w.session(7000100, NEWID, name="ci", tmux="AnyFast:@23.%23"); w.alive.discard(7000100)
+w.transcript(OLD, 5 * 86400); tree(w, OLD); w.env[7000010] += " TMUX_PANE=%23"
+w.run(apply=True, age_bound="off")
+check(w.stopped() == [7000012, 7000011, 7000010], "C3: a registry record whose pid is gone names no pane")
+w = World(); w.session(7000100, NEWID, name="ci", tmux="AnyFast:@23.%23"); w.transcript(OLD, 5 * 86400)
+tree(w, OLD, root_command="/bin/zsh -c source /Users/x/.claude/shell-snapshots/snapshot-zsh-1.sh && eval 'TMUX_PANE=%23 npx next dev'")
+w.run(apply=True, age_bound="off")
+check(w.stopped() == [7000012, 7000011, 7000010], "C3: TMUX_PANE in the command text, not the environment, names no pane")
+
+# 13c. D1: a ps eww that answers with no environment for any process is a failed probe: nothing is stopped.
+SCRATCH_ROOT = f"/bin/zsh -c node /private/tmp/claude-501/-x/{DEAD}/scratchpad/proxy.mjs"
+w = World(); w.transcript(DEAD, 5 * 86400); tree(w, None, root_command=SCRATCH_ROOT)
+real_write = w.write
+
+
+def no_environment():
+    real_write()
+    (FAKE / "ps.env").write_text("".join(f"{pid} {w.rows[pid][2]}\n" for pid in sorted(w.rows)))
+
+
+w.write = no_environment
+careful(w, apply=True, age_bound="apply")
+check(w.sent == [] and "STOPPED" not in w.out, f"D1: an environment listing that shows no environment stops nothing (got {w.out[:80]!r})")
+w = World(); w.transcript(DEAD, 5 * 86400); tree(w, None, root_command=SCRATCH_ROOT)
+w.run(apply=True, age_bound="off")
+check(w.stopped() == [7000012, 7000011, 7000010], "D1: the same tree with a readable environment is stopped as before")
+check("dsr.env_failed(scan)" in Path(SOURCE).read_text() and "def env_failed" in (Path(SOURCE).parent / "dev-server-reaper.py").read_text(),
+      "D1: the orphan reaper uses the dev-server reaper's check, not a copy")
+
+# 13d. D2: Actions evidence is read only from the environment, and GITHUB_ACTIONS only as true.
+w = World(); w.session(7000100, LIVE, name="ci"); w.transcript(LIVE, 2 * MIN)
+w.proc(7000300, 1, 7 * HOUR, "/bin/bash -c GITHUB_ACTIONS=false CI=1 npx vitest --watch", LIVE)
+w.run(apply=True, age_bound="apply")
+check(w.sent == [] and "KEEP(owner-live) pid=7000300" in w.out and "workflow-step" not in w.out, "D2 (E3): GITHUB_ACTIONS=false in the command text marks no step")
+for text in ("GITHUB_ACTIONS=true", "GITHUB_RUN_ID=9001 GITHUB_REPOSITORY=theQuert/stima-api"):
+    w = World(); w.session(7000100, LIVE, name="ci"); w.transcript(LIVE, 2 * 86400); gh_status(9001, "completed")
+    w.proc(7000300, 1, 7 * HOUR, f"/bin/bash -c {text} ./run.sh", LIVE)
+    w.run(apply=True, age_bound="apply")
+    check(w.sent == [] and "workflow-step" not in w.out, f"D2: {text.split('=')[0]} in the command text only marks no step")
+w = World(); w.session(7000100, LIVE, name="ci"); w.transcript(LIVE, 2 * 86400)
+w.proc(7000300, 1, 7 * HOUR, "/bin/bash -c ./run.sh", LIVE, extra_env="GITHUB_ACTIONS=false")
+w.run(apply=True, age_bound="apply")
+check(w.sent == [] and "workflow-step" not in w.out, "D2: GITHUB_ACTIONS=false in the environment marks no step")
+
+# 13e. N4: a number no float can hold, or a file over its size cap, is a malformed file: read as empty, rewritten.
+w = live_tree(); w.cpu = {7000010: "1:00.00"}
+NAMES.parent.mkdir(parents=True, exist_ok=True)
+huge = "1" + "0" * 400
+CPU_FILE.write_text('{"version": 2, "samples": {"7000010-%d": [[%s, 1]]}, "trees": {"7000010-%d": [[%s, {"%s": 1}]]}}'
+                    % (start, huge, start, huge, KEYS[0]))
+careful(w, apply=True, age_bound="apply")
+check(not w.out.startswith("raised") and "signal=cpu-baseline-pending" in w.out and huge not in CPU_FILE.read_text(),
+      "N4: a 400-digit time in the CPU samples is a malformed file, rewritten, not an exception every pass")
+w = World(); w.transcript(OLD, 5 * 86400, title="AnyFast"); tree(w, OLD)
+NAMES.parent.mkdir(parents=True, exist_ok=True)
+NAMES.write_text('{"version": 1, "sessions": {"%s": {"name": "AnyFast", "tmux": "", "last_seen": %s}}}' % (OLD, huge))
+careful(w, apply=True, age_bound="apply")
+check(not w.out.startswith("raised") and w.sent == [] and "LIST(protected: #12289 session=AnyFast" in w.out
+      and huge not in NAMES.read_text(), "N4 (A6): a 400-digit last_seen is a malformed map, rewritten; the transcript still names the id")
+saved_caps = (getattr(opr, "CPU_STATE_MAX_BYTES", None), getattr(opr.dsr, "NAME_MAP_MAX_BYTES", None))
+opr.CPU_STATE_MAX_BYTES, opr.dsr.NAME_MAP_MAX_BYTES = 64, 64
+try:
+    w = World(); w.transcript(OLD, 5 * 86400); tree(w, OLD)
+    NAMES.parent.mkdir(parents=True, exist_ok=True)
+    NAMES.write_text(json.dumps({"version": 1, "sessions": {OLD: {"name": "AnyFast", "tmux": "", "last_seen": NOW - HOUR}}}))
+    w.run(apply=True, age_bound="off")
+finally:
+    opr.CPU_STATE_MAX_BYTES, opr.dsr.NAME_MAP_MAX_BYTES = saved_caps
+check(w.stopped() == [7000012, 7000011, 7000010] and OLD not in (name_map() or {"sessions": {}})["sessions"],
+      "N4: a name map over its size cap is malformed: it names nothing and is rewritten")
+
+# 13f. N6: samples more than 6 h apart do not vouch for the time between them (a forward clock jump reads the same).
+w = live_tree(); w.cpu = {7000010: "1:00.00"}
+w.run(apply=False, age_bound="shadow", now=NOW - 26 * HOUR)
+w.run(apply=False, age_bound="shadow", now=NOW - 25 * HOUR)
+w.run(apply=True, age_bound="apply")
+check(w.sent == [] and "signal=cpu-sample-gap" in w.out and "WOULD-REAP" not in w.out,
+      f"N6: a baseline followed by no sample for 25 h is no baseline: kept (got {w.stopped()})")
+
+# 13g. Names are printed and matched without control, format or line-separator characters.
+for raw, shown in (("Any\x07Fast", "AnyFast"), ("relay-sop-7‮", "relay-sop-7")):
+    w = World(); w.transcript(DEAD, 5 * 86400); w.job(DEAD, raw); tree(w, DEAD)
+    w.run(apply=True, age_bound="off")
+    lines = [l for l in w.out.splitlines() if l.startswith("LIST(protected")]
+    check(w.sent == [], f"nit: a name carrying {raw!r} is matched without it")
+    check(any(f"session={shown} " in l for l in lines) and not any(c in w.out for c in ("\x07", "‮")),
+          f"nit: it is printed as {shown!r}, no control character in the output")
 
 print(f"{failures} failure(s)")
 sys.exit(1 if failures else 0)

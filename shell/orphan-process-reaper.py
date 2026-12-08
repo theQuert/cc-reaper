@@ -41,15 +41,20 @@ to the tree like the rest, never SIGKILL): a tree the rules above keep as live i
 age, after every protection and before the keep. A past-bound tree with nothing to show it is used is
 `WOULD-REAP(class age bound signal)` in shadow and stopped in apply; a signal that cannot be read keeps it
 as `probe-failed`; a live lease keeps it first, in every class. Classes: workflow-step (a ppid-1 tree with
-positive Actions evidence: GITHUB_RUN_ID or GITHUB_ACTIONS in a readable environment, or a cwd under a runner's work
-directory; 360 minutes, kept while its run is in progress), dev-server-idle (a tree kept as serving, 72 h; kept by a
+positive Actions evidence: GITHUB_RUN_ID or GITHUB_ACTIONS=true in the environment part of a ps eww line, or a cwd under
+a runner's work directory; 360 minutes, kept while its run is in progress, or, with no run id, while its owner's
+transcript was written within 24 h), dev-server-idle (a tree kept as serving, 72 h; kept by a
 connection from outside the tree to a port it listens on, or an owner transcript or worktree touched within 24 h),
 owner-live-idle (any other live-owner tree, 72 h; kept by an owner transcript within 24 h, an outside client of a port
-it listens on, or 10 s of CPU in 24 h), and unclassified-old (a ppid-1 tree no class covers, 72 h: listed and
+it listens on, or 10 s of CPU in 24 h compared per process; a member missing from the CPU listing, a member set
+that changed, or samples more than 6 h apart keep it), and unclassified-old (a ppid-1 tree no class covers, 72 h: listed and
 counted, never stopped). A tree of a session named AnyFast, anyfast-pricing, infra or relay-sop-N (its Claude Code
-name or its tmux session name, from the registry, the job record, the name map this keeps, or the transcript's
-title) is only ever listed (stima-api#12289), in every mode; one whose owner no source names is listed as
-owner-name-unknown by the age bound, never stopped by it. Any knob value but off or apply is shadow.
+name or its tmux session name, from the registry, the job record, the name map this keeps, a live registry row whose
+pane a member's TMUX_PANE names, or any custom-title or agent-name record of the transcript) is only ever listed
+(stima-api#12289), in every mode. Every stop verdict, rules 1 and 2 included, lists a tree as owner-name-unknown
+instead when its owner's name is not established: no registry, job or map row for the id, and its transcript not
+read to the end within the pass's 60 s cap (docs/orphan-process-reaper.md). A ps eww view with no process's
+environment ends the pass without a decision. Any knob value but off or apply is shadow.
 Each pass ends with `age-bound: would=N stopped=N unclassified=N kept-past-bound=N oldest=Nh`.
 
 Never touched, owner or no owner: the tmux server, any process `launchctl list` names (whatever the label:
@@ -114,12 +119,13 @@ CPU_GROWTH_SECONDS = 10
 CPU_BASELINE_FROM = 23 * 3600
 CPU_BASELINE_UNTIL = 48 * 3600
 CPU_STATE = "age-bound-cpu.json"
+CPU_STATE_VERSION = 2
+CPU_STATE_MAX_BYTES = 16 * 1024 * 1024
+# Samples further apart than this cannot vouch for the time between them: the reaper did not run, or the clock jumped.
+CPU_SAMPLE_GAP = 6 * 3600
 LIVE_RUN = {"in_progress", "queued", "waiting", "requested", "pending"}
 # Whose tree is only ever listed (Leo, stima-api#12289): the session's name, not its id.
 PROTECTED_SESSION = dsr.PROTECTED_SESSION
-RUN_KEY = re.compile(r"(?:^|\s)GITHUB_RUN_ID=(\d+)(?=\s|$)")
-REPO_KEY = re.compile(r"(?:^|\s)GITHUB_REPOSITORY=([\w.-]+/[\w.-]+)(?=\s|$)")
-ACTIONS_KEY = re.compile(r"(?:^|\s)GITHUB_ACTIONS=(\S+)(?=\s|$)")
 # A runner's work directory: what places a step without its environment (ci-runner-macos/<slot>/_work/...).
 RUNNER_WORK = re.compile(r"/ci-runner-macos[^/]*/(?:[^/]+/)*_work/")
 SYSTEM_PATH = ("/System/", "/usr/libexec/", "/usr/sbin/", "/usr/bin/", "/sbin/", "/bin/", "/Library/", "/Applications/")
@@ -165,50 +171,6 @@ def run(*argv, timeout=60):
     return done.stdout if done.returncode == 0 else None
 
 
-def env_owners():
-    """{pid: session id} from one `ps eww` over the host; None when ps fails. Only the one key is
-    kept, the rest of each line is dropped here."""
-    out = run("ps", "eww", "-axo", "pid=,command=")
-    if out is None:
-        return None
-    owners = {}
-    for line in out.splitlines():
-        head = re.match(r"\s*(\d+)\s", line)
-        found = ENV_KEY.findall(line) if head else []
-        if found:
-            owners[int(head.group(1))] = found[-1].lower()   # the environment follows the command
-    return owners
-
-
-def env_scan(rows=None):
-    """{"owners", "runs", "repos", "readable"} keyed by pid from one `ps eww` over the host; None when ps
-    fails. Only four keys are read, the session id, the run id (digits), the repository and GITHUB_ACTIONS; no environment
-    value is printed or logged. readable[pid] says the line carried an environment after the command."""
-    out = run("ps", "eww", "-axo", "pid=,command=")
-    if out is None:
-        return None
-    scan = {"owners": {}, "runs": {}, "repos": {}, "actions": {}, "readable": {}}
-    for line in out.splitlines():
-        head = re.match(r"\s*(\d+)\s(.*)$", line)
-        if not head:
-            continue
-        pid, rest = int(head.group(1)), head.group(2)
-        for table, pattern in (("owners", ENV_KEY), ("runs", RUN_KEY), ("repos", REPO_KEY), ("actions", ACTIONS_KEY)):
-            found = pattern.findall(rest)
-            if found:
-                scan[table][pid] = found[-1].lower() if table == "owners" else found[-1]   # the environment follows the command
-        if rows is not None and pid in rows:
-            command = rows[pid][4]
-            scan["readable"][pid] = rest.startswith(command) and bool(rest[len(command):].strip())
-    return scan
-
-
-def env_owners():
-    """{pid: session id} from one `ps eww` over the host; None when ps fails."""
-    scan = env_scan()
-    return None if scan is None else scan["owners"]
-
-
 def cpu_seconds(text):
     found = re.fullmatch(r"(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)", text)
     if not found:
@@ -218,8 +180,10 @@ def cpu_seconds(text):
 
 
 def proc_facts():
-    """{pid: (uid, cpu seconds)} of the host; None when ps cannot answer."""
-    out = run("ps", "-axo", "pid=,uid=,time=")
+    """{pid: (uid, cpu seconds)} of the host; None when ps cannot answer. `-S` asks ps to add the time of exited
+    children to their parent (macOS `man ps`); on the host it did not (a child's 3 s of CPU, waited for by its
+    shell, left the shell at 0:00.00 with -S on 2026-12-08), so a tree whose members changed is kept instead."""
+    out = run("ps", "-S", "-axo", "pid=,uid=,time=")
     if out is None:
         return None
     facts = {}
@@ -423,39 +387,60 @@ def hours(seconds):
 
 
 def load_cpu(path, now):
-    """{tree key: [(time, cpu seconds)]}; a sample that is not two finite numbers, or is dated after now, is
-    no sample, and a file that cannot be read is no samples."""
+    """{tree key: [(time, {process key: cpu seconds})]}, a process key being `<pid>-<start>`. A file over
+    CPU_STATE_MAX_BYTES, not of CPU_STATE_VERSION, or holding a number no float can hold is malformed: no samples,
+    and it is rewritten on save. Within a good file, a sample that is not a finite time with finite CPU values, or
+    is dated after now, is no sample."""
     try:
-        data = json.loads(path.read_text())["samples"]
-        items = data.items()
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        with open(path, "rb") as handle:
+            raw = handle.read(CPU_STATE_MAX_BYTES + 1)
+        if len(raw) > CPU_STATE_MAX_BYTES:
+            return {}
+        data = json.loads(raw)
+        if data.get("version") != CPU_STATE_VERSION:
+            return {}
+        samples = {}
+        for key, values in data["trees"].items():
+            kept = []
+            for value in values if isinstance(values, list) else []:
+                try:
+                    then, cpus = float(value[0]), {str(k): float(c) for k, c in value[1].items()}
+                except (TypeError, ValueError, IndexError, KeyError, AttributeError):
+                    continue
+                if math.isfinite(then) and then <= now and cpus and all(math.isfinite(c) for c in cpus.values()):
+                    kept.append((then, cpus))
+            if kept:
+                samples[str(key)] = kept
+        return samples
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
         return {}
-    samples = {}
-    for key, values in items:
-        kept = []
-        for value in values if isinstance(values, list) else []:
-            try:
-                then, cpu = float(value[0]), float(value[1])
-            except (TypeError, ValueError, IndexError, KeyError):
-                continue
-            if math.isfinite(then) and math.isfinite(cpu) and then <= now:
-                kept.append((then, cpu))
-        if kept:
-            samples[str(key)] = kept
-    return samples
 
 
 def save_cpu(path, samples):
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps({"samples": samples}))
+        tmp.write_text(json.dumps({"version": CPU_STATE_VERSION, "trees": samples}))
         os.replace(tmp, path)
     except OSError:
         try:
             tmp.unlink()
         except OSError:
             pass
+
+
+def cpu_baseline(history, now):
+    """(time, {process key: cpu}) of the newest sample 23 to 48 hours old, else "pending"; "gap" when the samples
+    from it to now are ever more than CPU_SAMPLE_GAP apart, since then the age of the sample is not proven (the
+    reaper did not run, or the clock jumped forward and a recent sample reads as a day old)."""
+    base = [(t, c) for t, c in history if CPU_BASELINE_FROM <= now - t <= CPU_BASELINE_UNTIL]
+    if not base:
+        return "pending"
+    then, before = max(base, key=lambda sample: sample[0])
+    times = sorted(t for t, _ in history if t >= then) + [now]
+    if any(b - a > CPU_SAMPLE_GAP for a, b in zip(times, times[1:])):
+        return "gap"
+    return then, before
 
 
 def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=120, now=None, home=None, send=os.kill,
@@ -470,17 +455,19 @@ def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=12
     janitor = janitor or home / ".cc-reaper" / "worktree-janitor.sh"
     keep = dsr.never_kill_pids() if keep_pids is None else set(keep_pids)
     rows = processes()
-    scan = env_scan(rows)
-    owners = None if scan is None else scan["owners"]
+    scan = dsr.env_scan(rows) if rows is not None else None
     labels = launchd_labels()
     live = live_sessions(home, alive, now)
-    if rows is None or owners is None or labels is None or live is None:
+    if rows is None or scan is None or labels is None or live is None:
         raise RuntimeError("ps, launchctl or the session registry could not answer; kept everything")
+    if dsr.env_failed(scan):
+        raise RuntimeError("ps eww showed no process's environment, so no owner can be read; kept everything")
+    owners = scan["owners"]
     live_ids, live_pids = live
     own = ancestors(rows, os.getpid() if self_pid is None else self_pid)
     leases, unowned_lease = lease_owners(home, alive, now)
     # Every pass, in every mode: the name map keeps a session's names after it leaves the registry.
-    names = dsr.SessionNames(home, state_dir, now, write=True)
+    names = dsr.SessionNames(home, state_dir, now, write=True, alive=alive)
     facts = proc_facts() if mode != "off" else None
     cpu_path = state_dir / CPU_STATE
     samples = load_cpu(cpu_path, now) if mode != "off" else {}
@@ -489,21 +476,42 @@ def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=12
     bounded = {}    # root -> recheck of an age-bound verdict: None while it stands, else why it no longer does
     bound = {"would": 0, "stopped": 0, "unclassified": 0, "kept": 0, "oldest": 0.0}
     kept = 0
+    unknown_trees = 0
 
     def keep_line(why, pid, owner=None, note=""):
         nonlocal kept
         kept += 1
         print(f"KEEP({why}) {label(pid, rows[pid], owner)}{note}")
 
-    def protected_owner(sids):
-        return names.protected(sids)
+    def protected_owner(sids, panes=()):
+        return names.protected(sids, panes)
+
+    def tree_panes(members):
+        return sorted({scan["panes"][p] for p in members if p in scan["panes"]})
+
+    def unestablished(root, sids, panes, owner, what):
+        """True when the tree must be listed, not stopped (stima-api#12289, #12429): a source names a protected
+        session (the transcripts read only now, for ids no other source has a row for), or an owner's name is not
+        established, printed `LIST(owner-name-unknown: ...)`. Called for every verdict that would stop a tree."""
+        nonlocal kept, unknown_trees
+        name, unknown = names.establish(sids, panes)
+        if name:
+            list_protected(root, name, owner)
+            return True
+        if unknown:
+            kept += 1
+            unknown_trees += 1
+            print(f"LIST(owner-name-unknown: {what} sessions={','.join(i[:8] for i in unknown)}) "
+                  f"{label(root, rows[root], owner)}")
+            return True
+        return False
 
     def list_protected(pid, name, owner=None):
         nonlocal kept
         kept += 1
         begun = dsr.started(rows[pid][3])
         age = hours(now - begun) if begun is not None else 0
-        print(f"LIST(protected: #12289 session={name} age={age}h) {label(pid, rows[pid], owner)}")
+        print(f"LIST(protected: #12289 session={dsr.clean(name)} age={age}h) {label(pid, rows[pid], owner)}")
 
     def serving(members, fresh=False):
         if "ports" not in cache or fresh:
@@ -547,8 +555,9 @@ def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=12
 
     def step_marker(root, members):
         """(run id, repository) when the tree is a workflow step; None when nothing marks it. Only positive
-        Actions evidence marks one: GITHUB_RUN_ID or GITHUB_ACTIONS in a readable environment of the root or a
-        member, or a working directory under a runner's work directory. Script text alone marks nothing."""
+        Actions evidence marks one: GITHUB_RUN_ID, or GITHUB_ACTIONS=true, in the environment part of the `ps eww`
+        line of the root or a member (never the command text), or a working directory under a runner's work
+        directory. Script text alone marks nothing."""
         pids = [root] + list(members)
         run_id = next((scan["runs"][p] for p in pids if p in scan["runs"]), None)
         repo = next((scan["repos"][p] for p in pids if p in scan["repos"]), None)
@@ -557,11 +566,12 @@ def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=12
         where = dsr.cwd(root)
         return (None, None) if where is not None and RUNNER_WORK.search(f"{where}/") else None
 
-    def tree_cpu(members, root):
-        """The CPU seconds of the members present in both listings; None when the root is not in them."""
-        if facts is None or root not in facts:
+    def tree_cpu(members, table):
+        """{process key: CPU seconds} of every member; None when any member is missing from the CPU listing (a
+        failed probe: its time cannot be compared)."""
+        if facts is None or any(p not in facts or p not in table for p in members):
             return None
-        return sum(facts[p][1] for p in members if p in facts)
+        return {f"{p}-{int(dsr.started(table[p][3]) or 0)}": facts[p][1] for p in members}
 
     def judge_bound(kind, root, members, sids, table, fresh=False):
         """None while the tree is inside its class's bound, else (state, class, age, bound, signal, extra) with
@@ -582,6 +592,12 @@ def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=12
                 if run_id is None:
                     if not scan["readable"].get(root):
                         return "keep", "workflow-step", age, BOUND_STEP, "probe-failed:environment", ""
+                    # No run can be live; the owner's transcript keeps it as it keeps an owner-live tree.
+                    ages = [transcript_age(i, home, now) for i in sids]
+                    if any(a is None for a in ages):
+                        return "keep", "workflow-step", age, BOUND_STEP, "probe-failed:transcript", " run=none"
+                    if min(ages) < SIGNAL_QUIET:
+                        return "keep", "workflow-step", age, BOUND_STEP, f"owner-transcript-{hours(min(ages))}h", " run=none"
                     return "would", "workflow-step", age, BOUND_STEP, "none", " run=none"
                 status = run_state(run_id, repo, fresh)
                 if status is None:
@@ -592,7 +608,7 @@ def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=12
                     return "would", "workflow-step", age, BOUND_STEP, "none", f" run={run_id} status={status}"
                 return "keep", "workflow-step", age, BOUND_STEP, "probe-failed:gh-run-status", f" run={run_id} status={status}"
             key = f"{root}-{int(begun)}"
-            current = tree_cpu(members, root)
+            current = tree_cpu(members, table)
             history = samples.get(key, [])
             if current is not None and age >= BOUND_IDLE - SIGNAL_QUIET and not fresh:
                 samples[key] = [(t, c) for t, c in history if now - t <= CPU_BASELINE_UNTIL + 3600][-120:] + [(now, current)]
@@ -619,11 +635,17 @@ def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=12
                     return "keep", "owner-live-idle", age, BOUND_IDLE, "outside-connection", ""
             if current is None:
                 return "keep", "owner-live-idle", age, BOUND_IDLE, "probe-failed:cpu", ""
-            base = [(t, c) for t, c in history if CPU_BASELINE_FROM <= now - t <= CPU_BASELINE_UNTIL]
-            if not base:
+            base = cpu_baseline(history, now)
+            if base == "pending":
                 return "keep", "owner-live-idle", age, BOUND_IDLE, "cpu-baseline-pending", ""
-            then, before = max(base)
-            grown = max(0, current - before)
+            if base == "gap":
+                return "keep", "owner-live-idle", age, BOUND_IDLE, "cpu-sample-gap", ""
+            then, before = base
+            # Per process: a member that exited took its CPU time with it, and one that started since may have
+            # done its work in children that are gone, so a tree whose members changed is not proven idle.
+            if set(before) != set(current):
+                return "keep", "owner-live-idle", age, BOUND_IDLE, "cpu-members-changed", f" cpu-window={(now - then) / 3600:.1f}h"
+            grown = sum(max(0.0, current[k] - before[k]) for k in current)
             if grown >= CPU_GROWTH_SECONDS:
                 return "keep", "owner-live-idle", age, BOUND_IDLE, f"cpu+{int(grown)}s", f" cpu-window={(now - then) / 3600:.1f}h"
             return "would", "owner-live-idle", age, BOUND_IDLE, "none", f" transcript={hours(min(ages))}h cpu=+{int(grown)}s/{(now - then) / 3600:.1f}h"
@@ -670,8 +692,8 @@ def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=12
     def age_bound_line(kind, root, members, sids, why, owner, owner_ids):
         """Judge a tree the rules above keep as live; True when the age bound has said what to print. The
         tree is kept in every case but a `would` in apply, which becomes a verdict to stop. owner_ids are every
-        session id the tree was judged by: one that no source can name keeps the tree (a protected session
-        cannot be ruled out), listed as owner-name-unknown."""
+        session id the tree was judged by: one whose name no source establishes keeps the tree (a protected
+        session cannot be ruled out), listed as owner-name-unknown."""
         nonlocal kept
         if mode == "off":
             return False
@@ -682,15 +704,11 @@ def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=12
         bound["oldest"] = max(bound["oldest"], age)
         detail = f"age={hours(age)}h bound={hours(limit)}h signal={signal_text}{extra}"
         if state == "keep":
-            if not signal_text.startswith("probe-failed") and signal_text != "cpu-baseline-pending":
+            if not signal_text.startswith("probe-failed") and signal_text not in ("cpu-baseline-pending", "cpu-sample-gap"):
                 bound["kept"] += 1
             keep_line(why, root, owner, f" age-bound: class={cls} {detail}")
             return True
-        unnamed = names.unnamed(owner_ids)
-        if unnamed:
-            kept += 1
-            print(f"LIST(owner-name-unknown: class={cls} {detail} sessions={','.join(i[:8] for i in unnamed)}) "
-                  f"{label(root, rows[root], owner)}")
+        if unestablished(root, owner_ids, tree_panes(members), owner, f"class={cls} {detail}"):
             return True
         bound["would"] += 1
         if apply and mode == "apply":
@@ -722,7 +740,8 @@ def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=12
         if protected:
             keep_line(f"protected: {protected}", root, sid)
             continue
-        named = protected_owner(tree_ids)
+        panes = tree_panes(members)
+        named = protected_owner(tree_ids, panes)
         if named:
             list_protected(root, named, sid)
             continue
@@ -744,7 +763,7 @@ def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=12
             keep_line("unknown-owner", root)
             continue
         sid = ids[0]
-        named = protected_owner(ids)
+        named = protected_owner(ids, panes)
         if named:
             list_protected(root, named, sid)
             continue
@@ -779,6 +798,8 @@ def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=12
             if busy != "serving" or not age_bound_line("serving", root, members, ids, busy, sid, ids):
                 keep_line(busy, root, sid)
             continue
+        if unestablished(root, sorted(set(ids) | set(tree_ids)), panes, sid, "verdict=session-ended"):
+            continue
         verdicts.append((root, sid, f"its session ended; {len(members)} processes"))
 
     # 2. A live session's own tool shells that wait.
@@ -800,7 +821,8 @@ def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=12
         if protected:
             keep_line(f"protected: {protected}", pid, live_pids[ppid])
             continue
-        named = protected_owner([live_pids[ppid]])
+        shell_ids = sorted({live_pids[ppid]} | {owners[p] for p in members if p in owners})
+        named = protected_owner(shell_ids, tree_panes(members))
         if named:
             list_protected(pid, named, live_pids[ppid])
             continue
@@ -815,6 +837,8 @@ def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=12
             keep_line(busy, pid, live_pids[ppid])
             continue
         shape = "a loop that runs nothing" if spin else "a wait loop"
+        if unestablished(pid, shell_ids, tree_panes(members), live_pids[ppid], "verdict=wait-loop"):
+            continue
         verdicts.append((pid, live_pids[ppid], f"{shape} of a live session for {age / 3600:.1f}h; {len(members)} processes"))
 
     # 3. A ppid-1 tree of this user that no class above covers, past the bound: listed and counted, never stopped.
@@ -881,7 +905,9 @@ def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=12
                 print(f"KEEP(changed) {text}")
         for pid in left:
             print(f"SURVIVOR pid={pid} cmd={describe(after[pid][4])!r} (still running {grace}s after SIGTERM; not killed)")
-    print(f"orphan processes: stopped={stopped}/{len(verdicts)} kept={kept}" + ("" if apply else " (report only)"))
+    # owner-name-unknown is printed only when a tree was listed for it, so a pass with none reads as it always did.
+    print(f"orphan processes: stopped={stopped}/{len(verdicts)} kept={kept}"
+          + (f" owner-name-unknown={unknown_trees}" if unknown_trees else "") + ("" if apply else " (report only)"))
     if mode != "off":
         live_keys = {f"{pid}-{int(dsr.started(row[3]) or 0)}" for pid, row in rows.items()}
         save_cpu(cpu_path, {k: v for k, v in samples.items() if k in live_keys})

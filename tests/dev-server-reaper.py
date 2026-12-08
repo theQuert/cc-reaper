@@ -52,11 +52,16 @@ class Fixture(unittest.TestCase):
         self.addCleanup(home.cleanup)
         self.home = Path(home.name)
         (self.home / ".claude" / "sessions").mkdir(parents=True)
+        # env_scan's answer: self.env {pid: session id} (None: ps failed), self.panes {pid: TMUX_PANE}, every
+        # process readable unless named in self.unreadable (True: no process is).
         self.env = {}
+        self.panes = {}
+        self.unreadable = set()
+        self.live_pids = {4242}
         for patcher in (mock.patch.dict(os.environ, {"HOME": str(self.home)}),
                         mock.patch.dict(os.environ, {"CC_DJ_PROC_AGE_BOUND_STATE_DIR": ""}),
-                        mock.patch.object(reaper, "env_sessions", create=True,
-                                          side_effect=lambda: None if self.env is None else dict(self.env))):
+                        mock.patch.object(reaper, "env_scan", side_effect=self.fake_scan),
+                        mock.patch.object(reaper, "pid_alive", side_effect=lambda pid: pid in self.live_pids)):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.sent = []
@@ -82,6 +87,13 @@ class Fixture(unittest.TestCase):
             patcher = mock.patch.object(reaper, name, side_effect=fake)
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def fake_scan(self, rows=None):
+        if self.env is None:
+            return None
+        pids = rows or self.rows
+        return {"owners": dict(self.env), "panes": dict(self.panes), "runs": {}, "repos": {}, "actions": {},
+                "readable": {pid: self.unreadable is not True and pid not in self.unreadable for pid in pids}}
 
     def fake_linked(self, path):
         self.worktree_calls.append(path)
@@ -594,6 +606,11 @@ class EndedOwnerTest(Fixture):
         super().setUp()
         self.recent.clear()           # the owner has ended unless a test says otherwise
         self.forwarded = {4162}
+        # An ended session leaves its transcript; with no title record in it, its name is established as none.
+        for sid in (SID, LIVE_SID):
+            path = self.home / ".claude" / "projects" / "-p" / f"{sid}.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{}\n")
 
     def next_dev(self, root=100, port=4162, **kw):
         self.server(root, cmd=f"node ./node_modules/.bin/next dev --hostname 127.0.0.1 --port {port}", **kw)
@@ -1085,6 +1102,181 @@ class ProtectedSessionTest(Fixture):
         self.assertEqual(self.sent, [])
         self.assertEqual(result, (0, 0))
         self.assertIn("the session ids could not be read", out)
+
+    def transcript(self, sid, lines):
+        path = self.home / ".claude" / "projects" / "-x" / f"{sid}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(line + "\n" for line in lines))
+
+    def test_d1_an_environment_view_with_no_environment_keeps_every_tree(self):
+        self.server(100)
+        self.unreadable = True
+        result, out = self.reap_quietly()
+        self.assertEqual(self.sent, [])
+        self.assertEqual(result, (0, 0))
+        self.assertIn("the session ids could not be read", out)
+
+    def test_c1_an_id_no_source_establishes_is_listed_and_counted(self):
+        self.server(100)
+        self.env = {100: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}   # a cleared id: the registry names the new one
+        self.register(name="AnyFast")
+        result, out = self.reap_quietly()
+        self.assertEqual(self.sent, [])
+        self.assertEqual(result, (0, 0))
+        self.assertIn("LIST(owner-name-unknown: sessions=aaaaaaaa) pid=100", out)
+        self.assertIn("owner-name-unknown=1", out.splitlines()[-1])
+
+    def test_c1_a_transcript_read_to_its_end_establishes_the_id(self):
+        self.server(100)
+        sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        self.env = {100: sid}
+        self.transcript(sid, ["{}", json.dumps({"type": "custom-title", "customTitle": "docs"})])
+        self.assertEqual(self.reap_quietly()[0], (1, 1))
+        self.transcript(sid, [json.dumps({"type": "agent-name", "agentName": "anyfast-pricing"}),
+                              json.dumps({"type": "custom-title", "customTitle": "docs"})])
+        self.sent = []
+        self.server(100)
+        result, out = self.reap_quietly()
+        self.assertEqual((result, self.sent), ((0, 0), []))
+        self.assertIn("LIST(protected: #12289 session=anyfast-pricing", out)
+
+    def test_c2_a_read_the_cap_ends_establishes_nothing(self):
+        self.server(100)
+        sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        self.env = {100: sid}
+        self.transcript(sid, ["{}"] * 1000)
+        with mock.patch.object(reaper, "TRANSCRIPT_READ_SECONDS", -1):
+            result, out = self.reap_quietly()
+        self.assertEqual((result, self.sent), ((0, 0), []))
+        self.assertIn("LIST(owner-name-unknown: sessions=aaaaaaaa)", out)
+
+    def test_c1_a_tree_with_no_id_and_no_readable_environment_is_listed(self):
+        self.server(100)
+        self.unreadable = {100, 101, 102}
+        self.rows[999] = (1, 999, 10, OLD, "sleep 1")    # the listing itself worked for another process
+        result, out = self.reap_quietly()
+        self.assertEqual((result, self.sent), ((0, 0), []))
+        self.assertIn("LIST(owner-name-unknown: no session id and no member's environment readable) pid=100", out)
+
+    def test_c1_a_readable_tree_no_session_owns_is_judged_as_before(self):
+        self.server(100)
+        self.assertEqual(self.reap_quietly()[0], (1, 1))
+        self.assertEqual(self.terms(), [100, 101, 102])
+
+    def test_c3_a_member_in_a_live_protected_pane_protects_the_tree(self):
+        self.server(100)
+        self.env = {100: self.SID}
+        self.register(name="pricing-batch", tmux="AnyFast:@23.%23", sid="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+        self.transcript(self.SID, ["{}"])
+        self.panes = {102: "%23"}
+        result, out = self.reap_quietly()
+        self.assertEqual((result, self.sent), ((0, 0), []))
+        self.assertIn("LIST(protected: #12289 session=AnyFast", out)
+        self.sent = []
+        self.server(100)
+        self.live_pids = set()                          # the record's claude process is gone: it names no pane
+        self.assertEqual(self.reap_quietly()[0], (1, 1))
+
+    def test_nit_a_name_is_matched_and_printed_without_control_characters(self):
+        self.server(100)
+        self.env = {100: self.SID}
+        self.register(name="Any\x1bFast\x07", tmux="x\n:@1.%1")
+        result, out = self.reap_quietly()
+        self.assertEqual(self.sent, [])
+        self.assertIn("LIST(protected: #12289 session=AnyFast age=", out)
+        self.assertNotIn("\x1b", out)
+        self.assertNotIn("\x07", out)
+        self.assertEqual(reaper.clean(" in fra‮\r\n"), "infra")
+
+
+class NameMapTest(unittest.TestCase):
+    """The name map's own failure modes (stima-api#12429): malformed files and overlapping writers."""
+
+    SID1, SID2 = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        (self.home / ".claude" / "sessions").mkdir(parents=True)
+        self.state = self.home / "state"
+        self.path = self.state / "session-names.json"
+
+    def register(self, sid, name):
+        (self.home / ".claude" / "sessions" / "1.json").write_text(json.dumps({"pid": 1, "sessionId": sid, "name": name}))
+
+    def test_n4_a_number_no_float_holds_is_a_malformed_map_rewritten_on_save(self):
+        self.state.mkdir()
+        self.path.write_text('{"version": 1, "sessions": {"%s": {"name": "infra", "last_seen": 1%s}}}' % (self.SID1, "0" * 400))
+        self.assertEqual(reaper.load_name_map(self.path, NOW), {})
+        self.register(self.SID2, "docs")
+        reaper.SessionNames(self.home, self.state, NOW, write=True)
+        self.assertEqual(set(json.loads(self.path.read_text())["sessions"]), {self.SID2})
+
+    def test_n4_a_map_over_its_size_cap_is_malformed(self):
+        self.state.mkdir()
+        self.path.write_text(json.dumps({"version": 1, "sessions": {self.SID1: {"name": "infra", "tmux": "", "last_seen": NOW}}}))
+        self.assertIn(self.SID1, reaper.load_name_map(self.path, NOW))
+        with mock.patch.object(reaper, "NAME_MAP_MAX_BYTES", 32):
+            self.assertEqual(reaper.load_name_map(self.path, NOW), {})
+
+    def test_n5_a_writer_that_overlaps_another_keeps_the_others_ids(self):
+        self.register(self.SID1, "AnyFast")
+        real_load = reaper.load_name_map
+        calls = []
+
+        def another_pass_writes_after_this_one_reads(path, now):
+            found = real_load(path, now)
+            if not calls:
+                reaper.save_name_map(path, {self.SID2: {"name": "infra", "tmux": "", "last_seen": NOW}})
+            calls.append(path)
+            return found
+
+        with mock.patch.object(reaper, "load_name_map", side_effect=another_pass_writes_after_this_one_reads):
+            reaper.SessionNames(self.home, self.state, NOW, write=True)
+        self.assertEqual(set(json.loads(self.path.read_text())["sessions"]), {self.SID1, self.SID2})
+
+    def test_a_protected_name_is_never_replaced_by_one_that_is_not(self):
+        self.register(self.SID1, "AnyFast")
+        reaper.SessionNames(self.home, self.state, NOW, write=True)
+        self.register(self.SID1, "docs")
+        names = reaper.SessionNames(self.home, self.state, NOW + 60, write=True)
+        self.assertEqual(json.loads(self.path.read_text())["sessions"][self.SID1]["name"], "AnyFast")
+        self.assertEqual(names.protected([self.SID1]), "AnyFast")
+
+    def test_a_registry_record_with_no_name_establishes_the_id_without_a_map_row(self):
+        self.register(self.SID1, "")
+        names = reaper.SessionNames(self.home, self.state, NOW, write=True)
+        self.assertEqual(names.establish([self.SID1]), (None, []))
+        self.assertEqual(json.loads(self.path.read_text())["sessions"], {})
+
+    def test_c2_the_transcript_is_streamed_never_read_whole(self):
+        path = self.home / ".claude" / "projects" / "-x" / f"{self.SID1}.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text("{}\n" * 5000 + json.dumps({"type": "custom-title", "customTitle": "relay-sop-11230"}) + "\n")
+        sizes = []
+        real_open = open
+
+        class Spy:
+            def __init__(self, handle):
+                self.handle = handle
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.handle.close()
+
+            def read(self, size=-1):
+                sizes.append(size)
+                return self.handle.read(size)
+
+        with mock.patch("builtins.open", side_effect=lambda p, mode="r", *a, **k: Spy(real_open(p, mode, *a, **k))
+                        if str(p) == str(path) else real_open(p, mode, *a, **k)), \
+                mock.patch.object(reaper, "TRANSCRIPT_CHUNK", 1024):
+            found = reaper.transcript_names(self.home, self.SID1, time.monotonic() + 60)
+        self.assertEqual(found, ("protected", "relay-sop-11230"))
+        self.assertTrue(sizes and all(0 < s <= 1024 for s in sizes), sizes[:5])
 
     def test_the_orphan_reaper_uses_this_implementation(self):
         source = (SOURCE.parent / "orphan-process-reaper.py").read_text()
