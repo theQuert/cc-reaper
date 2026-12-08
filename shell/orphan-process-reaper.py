@@ -36,6 +36,18 @@ report of the survivors; there is no SIGKILL.
    spin-shaped or not (the loop ended; the shell runs something). Both kinds keep the lease and serving
    rules of 1.
 
+Age bound (stima-api#12429, `CC_DJ_PROC_AGE_BOUND` off|shadow|apply, default shadow; apply stops with SIGTERM
+to the tree like the rest, never SIGKILL): a tree the rules above keep as live is read against its class's
+age, after every protection and before the keep. A past-bound tree with nothing to show it is used is
+`WOULD-REAP(class age bound signal)` in shadow and stopped in apply; a signal that cannot be read keeps it
+as `probe-failed`. Classes: workflow-step (a ppid-1 tree with GitHub Actions markers, 360 minutes, kept while its
+run is in progress), dev-server-idle (a tree kept as serving, 72 h; kept by a connection from outside the tree
+to a port it listens on, or an owner transcript or worktree touched within 24 h), owner-live-idle (any
+other live-owner tree, 72 h; kept by an owner transcript within 24 h or 10 s of CPU in 24 h), and
+unclassified-old (a ppid-1 tree no class covers, 72 h: listed and counted, never stopped). A tree of a
+session named AnyFast, anyfast-pricing or relay-sop-N is only ever listed (stima-api#12289), in every mode.
+Each pass ends with `age-bound: would=N stopped=N unclassified=N oldest=Nh`.
+
 Never touched, owner or no owner: the tmux server, any process `launchctl list` names (whatever the label:
 the ci-runner-macos and gce-jit-broker families, Chrome), docker and OrbStack, a claude daemon, a pid the
 registry or roster lists as live, any claude or codex process in the tree, a tree holding a live
@@ -49,6 +61,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -88,6 +101,22 @@ PROTECTED_TOOL = re.compile(r"(?:tmux|docker|dockerd|containerd|com\.docker\..*|
 LOOKS = re.compile(r"/\.local-stack/|/claude-\d+/")
 OWNER_QUIET_SECONDS = 3600
 LONG_CHILD_SECONDS = 600
+AGE_MODES = ("off", "shadow", "apply")
+BOUND_STEP = 360 * 60
+BOUND_IDLE = 72 * 3600
+SIGNAL_QUIET = 24 * 3600
+CPU_GROWTH_SECONDS = 10
+CPU_BASELINE_FROM = 23 * 3600
+CPU_BASELINE_UNTIL = 48 * 3600
+CPU_STATE = "age-bound-cpu.json"
+LIVE_RUN = {"in_progress", "queued", "waiting", "requested", "pending"}
+# Whose tree is only ever listed (Leo, stima-api#12289): the session's name, not its id.
+PROTECTED_SESSION = re.compile(r"(?i)anyfast|anyfast-pricing|relay-sop-\d+")
+RUN_KEY = re.compile(r"(?:^|\s)GITHUB_RUN_ID=(\d+)(?=\s|$)")
+REPO_KEY = re.compile(r"(?:^|\s)GITHUB_REPOSITORY=([\w.-]+/[\w.-]+)(?=\s|$)")
+# What a workflow step's script says of itself when its environment cannot be read.
+STEP_TEXT = re.compile(r"\$\{?GITHUB_[A-Z_]+|::(?:error|warning|notice)(?: |::)")
+SYSTEM_PATH = ("/System/", "/usr/libexec/", "/usr/sbin/", "/usr/bin/", "/sbin/", "/bin/", "/Library/", "/Applications/")
 # What a log line must not carry, applied in order: a credential variable, flag or header (the name may
 # carry a prefix: OPENAI_API_KEY=, x-api-key:), a Bearer or Basic token, the password of `curl -u`,
 # the password of a URL.
@@ -143,6 +172,102 @@ def env_owners():
         if found:
             owners[int(head.group(1))] = found[-1].lower()   # the environment follows the command
     return owners
+
+
+def env_scan(rows=None):
+    """{"owners", "runs", "repos", "readable"} keyed by pid from one `ps eww` over the host; None when ps
+    fails. Only three keys are read, the session id, the run id (digits) and the repository; no environment
+    value is printed or logged. readable[pid] says the line carried an environment after the command."""
+    out = run("ps", "eww", "-axo", "pid=,command=")
+    if out is None:
+        return None
+    scan = {"owners": {}, "runs": {}, "repos": {}, "readable": {}}
+    for line in out.splitlines():
+        head = re.match(r"\s*(\d+)\s(.*)$", line)
+        if not head:
+            continue
+        pid, rest = int(head.group(1)), head.group(2)
+        for table, pattern in (("owners", ENV_KEY), ("runs", RUN_KEY), ("repos", REPO_KEY)):
+            found = pattern.findall(rest)
+            if found:
+                scan[table][pid] = found[-1].lower() if table == "owners" else found[-1]   # the environment follows the command
+        if rows is not None and pid in rows:
+            command = rows[pid][4]
+            scan["readable"][pid] = rest.startswith(command) and bool(rest[len(command):].strip())
+    return scan
+
+
+def env_owners():
+    """{pid: session id} from one `ps eww` over the host; None when ps fails."""
+    scan = env_scan()
+    return None if scan is None else scan["owners"]
+
+
+def cpu_seconds(text):
+    found = re.fullmatch(r"(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)", text)
+    if not found:
+        return None
+    days, hours, minutes, seconds = found.groups()
+    return int(days or 0) * 86400 + int(hours or 0) * 3600 + int(minutes) * 60 + float(seconds)
+
+
+def proc_facts():
+    """{pid: (uid, cpu seconds)} of the host; None when ps cannot answer."""
+    out = run("ps", "-axo", "pid=,uid=,time=")
+    if out is None:
+        return None
+    facts = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit() and cpu_seconds(parts[2]) is not None:
+            facts[int(parts[0])] = (int(parts[1]), cpu_seconds(parts[2]))
+    return facts or None
+
+
+def age_bound_mode(value=None):
+    mode = (os.environ.get("CC_DJ_PROC_AGE_BOUND") or "shadow") if value is None else value
+    if mode not in AGE_MODES:
+        raise ValueError(f"CC_DJ_PROC_AGE_BOUND={mode} is not off, shadow or apply")
+    return mode
+
+
+def session_names(home):
+    """{session id: name} from the registry of live sessions; a record that cannot be read is left out."""
+    names = {}
+    for record in sorted((home / ".claude" / "sessions").glob("*.json")):
+        try:
+            data = json.loads(record.read_text())
+            sid, name = str(data.get("sessionId") or "").lower(), data.get("name")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if sid and isinstance(name, str) and name.strip():
+            names[sid] = name.strip()
+    return names
+
+
+def session_name(sid, home, names):
+    """The name of a session: its registry record, else the job record an ended or background session leaves."""
+    if sid in names:
+        return names[sid]
+    try:
+        data = json.loads((home / ".claude" / "jobs" / sid[:8] / "state.json").read_text())
+        name = data.get("name") if str(data.get("sessionId") or "").lower() == sid else None
+    except (OSError, ValueError, AttributeError):
+        return None
+    return name.strip() if isinstance(name, str) and name.strip() else None
+
+
+def run_status(run_id, repo):
+    """The status `gh run view` reports for a run; None when it cannot be read."""
+    binary = shutil.which("gh") or next((p for p in ("/opt/homebrew/bin/gh", "/usr/local/bin/gh") if os.access(p, os.X_OK)), None)
+    if binary is None or not repo:
+        return None
+    out = run(binary, "run", "view", run_id, "--json", "status", "-R", repo)
+    try:
+        status = json.loads(out)["status"] if out else None
+    except (ValueError, KeyError, TypeError):
+        return None
+    return status if isinstance(status, str) and status else None
 
 
 def launchd_labels():
@@ -304,15 +429,40 @@ def why_protected(rows, members, own, live_pids, labels, keep):
     return None
 
 
+def hours(seconds):
+    return int(seconds // 3600)
+
+
+def load_cpu(path):
+    try:
+        data = json.loads(path.read_text())
+        return {k: [(float(t), float(c)) for t, c in v] for k, v in data["samples"].items()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def save_cpu(path, samples):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps({"samples": samples}))
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
 def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=120, now=None, home=None, send=os.kill,
-         sleep=time.sleep, alive=pid_alive, janitor=None, self_pid=None, keep_pids=None):
+         sleep=time.sleep, alive=pid_alive, janitor=None, self_pid=None, keep_pids=None, age_bound=None, state_dir=None):
     """Print one line per decision and a summary; return (stopped, candidates)."""
     now = time.time() if now is None else now
     home = Path.home() if home is None else Path(home)
+    mode = age_bound_mode(age_bound)
+    state_dir = Path(state_dir or os.environ.get("CC_DJ_PROC_AGE_BOUND_STATE_DIR") or home / ".cc-reaper" / "state")
     janitor = janitor or home / ".cc-reaper" / "worktree-janitor.sh"
     keep = dsr.never_kill_pids() if keep_pids is None else set(keep_pids)
     rows = processes()
-    owners = env_owners()
+    scan = env_scan(rows)
+    owners = None if scan is None else scan["owners"]
     labels = launchd_labels()
     live = live_sessions(home, alive, now)
     if rows is None or owners is None or labels is None or live is None:
@@ -320,17 +470,37 @@ def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=12
     live_ids, live_pids = live
     own = ancestors(rows, os.getpid() if self_pid is None else self_pid)
     leases, unowned_lease = lease_owners(home, alive, now)
+    names = session_names(home)
+    facts = proc_facts() if mode != "off" else None
+    cpu_path = state_dir / CPU_STATE
+    samples = load_cpu(cpu_path) if mode != "off" else {}
     cache = {}
     verdicts = []   # (root, label text, reason)
+    bounded = {}    # root -> recheck of an age-bound verdict: None while it stands, else why it no longer does
+    bound = {"would": 0, "stopped": 0, "unclassified": 0, "oldest": 0.0}
     kept = 0
 
-    def keep_line(why, pid, owner=None):
+    def keep_line(why, pid, owner=None, note=""):
         nonlocal kept
         kept += 1
-        print(f"KEEP({why}) {label(pid, rows[pid], owner)}")
+        print(f"KEEP({why}) {label(pid, rows[pid], owner)}{note}")
 
-    def serving(members):
-        if "ports" not in cache:
+    def protected_owner(sids):
+        for sid in sids:
+            name = session_name(sid, home, names)
+            if name and PROTECTED_SESSION.fullmatch(name):
+                return name
+        return None
+
+    def list_protected(pid, name, owner=None):
+        nonlocal kept
+        kept += 1
+        begun = dsr.started(rows[pid][3])
+        age = hours(now - begun) if begun is not None else 0
+        print(f"LIST(protected: #12289 session={name} age={age}h) {label(pid, rows[pid], owner)}")
+
+    def serving(members, fresh=False):
+        if "ports" not in cache or fresh:
             cache["ports"], cache["connected"] = dsr.listening(), None
         ports = cache["ports"]
         if ports is None:
@@ -344,7 +514,128 @@ def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=12
             return "probe-failed"
         return "serving" if listens & cache["connected"] else None
 
+    def run_state(run_id, repo, fresh):
+        if fresh or ("run", run_id) not in cache:
+            cache[("run", run_id)] = run_status(run_id, repo)
+        return cache[("run", run_id)]
+
+    def step_marker(root, members, table, where=None):
+        """(run id, repository) when the tree is a workflow step; None when nothing marks it."""
+        run_id = next((scan["runs"][p] for p in [root] + list(members) if p in scan["runs"]), None)
+        repo = next((scan["repos"][p] for p in [root] + list(members) if p in scan["repos"]), None)
+        if run_id or (SNAPSHOT not in table[root][4] and STEP_TEXT.search(table[root][4])):
+            return run_id, repo
+        where = where or dsr.cwd(root)
+        return (None, None) if where is not None and "/_work/" in f"{where}/" else None
+
+    def tree_cpu(members):
+        if facts is None or any(p not in facts for p in members):
+            return None
+        return sum(facts[p][1] for p in members)
+
+    def judge_bound(kind, root, members, sids, table, fresh=False):
+        """None while the tree is inside its class's bound, else (state, class, age, bound, signal, extra) with
+        state `keep` (a live signal, or one that could not be read) or `would` (nothing shows it is used)."""
+        begun = dsr.started(table[root][3])
+        if begun is None:
+            return None
+        age = now - begun
+        if kind == "owner-live":
+            if age < BOUND_STEP:
+                return None
+            marker = step_marker(root, members, table)
+            if marker:
+                run_id, repo = marker
+                if run_id is None:
+                    if not scan["readable"].get(root):
+                        return "keep", "workflow-step", age, BOUND_STEP, "probe-failed:environment", ""
+                    return "would", "workflow-step", age, BOUND_STEP, "none", " run=none"
+                status = run_state(run_id, repo, fresh)
+                if status is None:
+                    return "keep", "workflow-step", age, BOUND_STEP, "probe-failed:gh-run-view", f" run={run_id}"
+                if status in LIVE_RUN:
+                    return "keep", "workflow-step", age, BOUND_STEP, f"run-{status}", f" run={run_id} status={status}"
+                if status == "completed":
+                    return "would", "workflow-step", age, BOUND_STEP, "none", f" run={run_id} status={status}"
+                return "keep", "workflow-step", age, BOUND_STEP, "probe-failed:gh-run-status", f" run={run_id} status={status}"
+            key = f"{root}-{int(begun)}"
+            current = tree_cpu(members)
+            history = samples.get(key, [])
+            if current is not None and age >= BOUND_IDLE - SIGNAL_QUIET and not fresh:
+                samples[key] = [(t, c) for t, c in history if now - t <= CPU_BASELINE_UNTIL + 3600][-120:] + [(now, current)]
+            if age < BOUND_IDLE:
+                return None
+            ages = [transcript_age(i, home, now) for i in sids]
+            if any(a is None for a in ages):
+                return "keep", "owner-live-idle", age, BOUND_IDLE, "probe-failed:transcript", ""
+            if min(ages) < SIGNAL_QUIET:
+                return "keep", "owner-live-idle", age, BOUND_IDLE, f"owner-transcript-{hours(min(ages))}h", ""
+            if current is None:
+                return "keep", "owner-live-idle", age, BOUND_IDLE, "probe-failed:cpu", ""
+            base = [(t, c) for t, c in history if CPU_BASELINE_FROM <= now - t <= CPU_BASELINE_UNTIL]
+            if not base:
+                return "keep", "owner-live-idle", age, BOUND_IDLE, "cpu-baseline-pending", ""
+            then, before = max(base)
+            grown = max(0, current - before)
+            if grown >= CPU_GROWTH_SECONDS:
+                return "keep", "owner-live-idle", age, BOUND_IDLE, f"cpu+{int(grown)}s", f" cpu-window={(now - then) / 3600:.1f}h"
+            return "would", "owner-live-idle", age, BOUND_IDLE, "none", f" transcript={hours(min(ages))}h cpu=+{int(grown)}s/{(now - then) / 3600:.1f}h"
+        if age < BOUND_IDLE:
+            return None
+        ports = (dsr.listening() if fresh else cache["ports"]) or {}
+        listens = {p for pid in members for p in ports.get(pid, ())}
+        if fresh or "connections" not in cache:
+            cache["connections"] = dsr.connections()
+        if cache["connections"] is None:
+            return "keep", "dev-server-idle", age, BOUND_IDLE, "probe-failed:connections", ""
+        if dsr.outside_client(cache["connections"], members, listens):
+            return "keep", "dev-server-idle", age, BOUND_IDLE, "outside-connection", ""
+        ages = [transcript_age(i, home, now) for i in sids]
+        if any(a is None for a in ages):
+            return "keep", "dev-server-idle", age, BOUND_IDLE, "probe-failed:transcript", ""
+        if min(ages) < SIGNAL_QUIET:
+            return "keep", "dev-server-idle", age, BOUND_IDLE, f"owner-transcript-{hours(min(ages))}h", ""
+        where = dsr.cwd(root)
+        if where is None:
+            return "keep", "dev-server-idle", age, BOUND_IDLE, "probe-failed:cwd", ""
+        worktree = dsr.linked_worktree(where)
+        if worktree is not None:
+            idle = dsr.worktree_idle(worktree, now)
+            if idle is None:
+                return "keep", "dev-server-idle", age, BOUND_IDLE, "probe-failed:worktree", ""
+            if idle < SIGNAL_QUIET:
+                return "keep", "dev-server-idle", age, BOUND_IDLE, f"worktree-modified-{hours(idle)}h", ""
+        return "would", "dev-server-idle", age, BOUND_IDLE, "none", ""
+
+    def age_bound_line(kind, root, members, sids, why, owner):
+        """Judge a tree the rules above keep as live; True when the age bound has said what to print. The
+        tree is kept in every case but a `would` in apply, which becomes a verdict to stop."""
+        nonlocal kept
+        if mode == "off":
+            return False
+        result = judge_bound(kind, root, members, sids, rows)
+        if result is None:
+            return False
+        state, cls, age, limit, signal_text, extra = result
+        bound["oldest"] = max(bound["oldest"], age)
+        detail = f"age={hours(age)}h bound={hours(limit)}h signal={signal_text}{extra}"
+        if state == "keep":
+            keep_line(why, root, owner, f" age-bound: class={cls} {detail}")
+            return True
+        bound["would"] += 1
+        if apply and mode == "apply":
+            sids_now = list(sids)
+            bounded[root] = lambda fresh, members_now: (
+                None if (judge_bound(kind, root, members_now, sids_now, fresh, fresh=True) or ("",))[0] == "would"
+                else "a signal appeared")
+            verdicts.append((root, owner, f"age-bound {cls} {detail}; {len(members)} processes"))
+            return True
+        kept += 1
+        print(f"WOULD-REAP({cls} {detail}) {label(root, rows[root], owner)}")
+        return True
+
     # 1. Trees reparented to launchd whose owner is gone.
+    shaped = set()
     for root in sorted(rows):
         ppid, _, _, lstart, command = rows[root]
         if ppid != 1:
@@ -352,6 +643,7 @@ def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=12
         members = dsr.tree(rows, root)
         if not (tool_of(command) in dsr.SERVER_ROOTS or LOOKS.search(command)):
             continue   # a shared daemon carrying one session's helper is not that session's tree
+        shaped.add(root)
         # A root with an id of its own is judged by every id in its tree; one without takes its owner
         # from its own scratchpad path, working directory or marker, never from a child.
         tree_ids = sorted({owners[p] for p in members if p in owners})
@@ -361,10 +653,15 @@ def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=12
         if protected:
             keep_line(f"protected: {protected}", root, sid)
             continue
+        named = protected_owner(tree_ids)
+        if named:
+            list_protected(root, named, sid)
+            continue
         # A child's id never proves the owner dead, but a live one anywhere in the tree is evidence against it.
         live_member = next((i for i in tree_ids if i in live_ids), None)
         if live_member:
-            keep_line("owner-live", root, live_member)
+            if not age_bound_line("owner-live", root, members, [live_member], "owner-live", live_member):
+                keep_line("owner-live", root, live_member)
             continue
         where = None
         if not ids:
@@ -378,8 +675,13 @@ def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=12
             keep_line("unknown-owner", root)
             continue
         sid = ids[0]
+        named = protected_owner(ids)
+        if named:
+            list_protected(root, named, sid)
+            continue
         if any(i in live_ids for i in ids):
-            keep_line("owner-live", root, sid)
+            if not age_bound_line("owner-live", root, members, [i for i in ids if i in live_ids], "owner-live", sid):
+                keep_line("owner-live", root, sid)
             continue
         ages = [transcript_age(i, home, now) for i in ids]
         if any(a is None for a in ages):
@@ -405,7 +707,8 @@ def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=12
             continue
         busy = serving(members)
         if busy:
-            keep_line(busy, root, sid)
+            if busy != "serving" or not age_bound_line("serving", root, members, ids, busy, sid):
+                keep_line(busy, root, sid)
             continue
         verdicts.append((root, sid, f"its session ended; {len(members)} processes"))
 
@@ -428,6 +731,10 @@ def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=12
         if protected:
             keep_line(f"protected: {protected}", pid, live_pids[ppid])
             continue
+        named = protected_owner([live_pids[ppid]])
+        if named:
+            list_protected(pid, named, live_pids[ppid])
+            continue
         if long_lived_child(rows, members, pid, now):
             keep_line("long-child", pid, live_pids[ppid])
             continue
@@ -440,6 +747,23 @@ def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=12
             continue
         shape = "a loop that runs nothing" if spin else "a wait loop"
         verdicts.append((pid, live_pids[ppid], f"{shape} of a live session for {age / 3600:.1f}h; {len(members)} processes"))
+
+    # 3. A ppid-1 tree of this user that no class above covers, past the bound: listed and counted, never stopped.
+    if mode != "off":
+        if facts is None:
+            print("LIST(age-bound: probe-failed: the process listing of uid and CPU time could not be read; unclassified trees not listed)")
+        for root in sorted(rows):
+            ppid, _, _, lstart, command = rows[root]
+            begun = dsr.started(lstart)
+            if (ppid != 1 or root in shaped or facts is None or root not in facts or facts[root][0] != os.getuid()
+                    or begun is None or now - begun < BOUND_IDLE or command.startswith(SYSTEM_PATH)):
+                continue
+            members = dsr.tree(rows, root)
+            if why_protected(rows, members, own, live_pids, labels, keep):
+                continue
+            bound["unclassified"] += 1
+            bound["oldest"] = max(bound["oldest"], now - begun)
+            print(f"LIST(unclassified-old age={hours(now - begun)}h cmd={describe(command)!r}) pid={root}")
 
     stopped = 0
     chosen = {}
@@ -455,6 +779,10 @@ def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=12
             protected = why_protected(fresh, members, own, live_pids, labels, keep)
             if protected:
                 print(f"KEEP(protected: {protected} at the recheck) {text}")
+                continue
+            again = bounded[root](fresh, members) if root in bounded else None
+            if again:
+                print(f"KEEP(age-bound: {again} at the recheck) {text}")
                 continue
             chosen[root] = (text, why, members, {p: fresh[p][3] for p in members})
     else:
@@ -478,12 +806,18 @@ def reap(apply=False, loop_hours=24, spin_minutes=10, grace=10, claim_timeout=12
         for root, (text, why, members, _) in chosen.items():
             if any(p in sent for p in members):
                 stopped += 1
+                bound["stopped"] += root in bounded
                 print(f"STOPPED {text} ({why})")
             else:
                 print(f"KEEP(changed) {text}")
         for pid in left:
             print(f"SURVIVOR pid={pid} cmd={describe(after[pid][4])!r} (still running {grace}s after SIGTERM; not killed)")
     print(f"orphan processes: stopped={stopped}/{len(verdicts)} kept={kept}" + ("" if apply else " (report only)"))
+    if mode != "off":
+        live_keys = {f"{pid}-{int(dsr.started(row[3]) or 0)}" for pid, row in rows.items()}
+        save_cpu(cpu_path, {k: v for k, v in samples.items() if k in live_keys})
+        print(f"age-bound: would={bound['would']} stopped={bound['stopped']} unclassified={bound['unclassified']} "
+              f"oldest={hours(bound['oldest'])}h")
     return stopped, len(verdicts)
 
 
@@ -493,11 +827,13 @@ def main():
     parser.add_argument("--loop-hours", type=float, default=24)
     parser.add_argument("--spin-minutes", type=float, default=10)
     parser.add_argument("--grace-seconds", type=int, default=10)
+    parser.add_argument("--age-bound", choices=AGE_MODES, default=None,
+                        help="off, shadow or apply (default: CC_DJ_PROC_AGE_BOUND, else shadow)")
     args = parser.parse_args()
     if args.loop_hours <= 0 or args.spin_minutes <= 0:
         raise ValueError("the age bounds must be positive")
     reap(apply=args.mode == "apply", loop_hours=args.loop_hours, spin_minutes=args.spin_minutes,
-         grace=args.grace_seconds)
+         grace=args.grace_seconds, age_bound=args.age_bound)
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ cat > "$SANDBOX/bin/ps" <<'FAKE'
 F="$OPR_SANDBOX/fake"
 case " $* " in
   *" eww "*) cat "$F/ps.env" ;;
+  *"pid=,uid=,time="*) [ -f "$F/ps.facts" ] && cat "$F/ps.facts" || exit 1 ;;
   *) cat "$F/ps.table" ;;
 esac
 FAKE
@@ -29,7 +30,10 @@ cat > "$SANDBOX/bin/lsof" <<'FAKE'
 F="$OPR_SANDBOX/fake"
 case " $* " in
   *" -sTCP:LISTEN "*) cat "$F/lsof.listen" ;;
-  *" -sTCP:ESTABLISHED "*) cat "$F/lsof.established" ;;
+  *" -sTCP:ESTABLISHED "*)
+    # -Fpn is the per-process listing of the age-bound check; no lsof.conns file is a probe that fails.
+    if [[ " $* " == *" -Fpn "* ]]; then [ -f "$F/lsof.conns" ] && cat "$F/lsof.conns" || exit 1
+    else cat "$F/lsof.established"; fi ;;
   *" -d cwd "*)
     pid=""; prev=""
     for a in "$@"; do [ "$prev" = "-p" ] && pid="$a"; prev="$a"; done
@@ -40,14 +44,24 @@ case " $* " in
   *) exit 1 ;;
 esac
 FAKE
+cat > "$SANDBOX/bin/gh" <<'FAKE'
+#!/usr/bin/env bash
+# `gh run view <id> --json status [-R repo]`: the status the case wrote to fake/gh.<id>; none is a failing call.
+F="$OPR_SANDBOX/fake"
+echo "$*" >> "$F/gh.calls"
+[ -f "$F/gh.$3" ] || exit 1
+printf '{"status":"%s"}\n' "$(cat "$F/gh.$3")"
+FAKE
 cat > "$SANDBOX/bin/launchctl" <<'FAKE'
 #!/usr/bin/env bash
 cat "$OPR_SANDBOX/fake/launchctl.out"
 FAKE
-chmod +x "$SANDBOX/bin/ps" "$SANDBOX/bin/lsof" "$SANDBOX/bin/launchctl"
+chmod +x "$SANDBOX/bin/ps" "$SANDBOX/bin/lsof" "$SANDBOX/bin/launchctl" "$SANDBOX/bin/gh"
 export PATH="$SANDBOX/bin:$PATH"
 export HOME="$SANDBOX/home"
 export CC_NEVER_KILL_PIDS=""
+# The cases of 1 to 10 are about the verdicts that existed before the age bound; section 11 sets the mode itself.
+export CC_DJ_PROC_AGE_BOUND=off
 
 python3 -I - <<'PY'
 import contextlib
@@ -123,7 +137,9 @@ class World:
         for d in ("sessions", "daemon", "projects", "jobs"):
             subprocess.run(["rm", "-rf", str(HOME / ".claude" / d)], check=True)
             (HOME / ".claude" / d).mkdir(parents=True)
-        subprocess.run(["rm", "-rf", str(HOME / ".cache")], check=True)
+        subprocess.run(["rm", "-rf", str(HOME / ".cache"), str(HOME / ".cc-reaper")], check=True)
+        self.cpu = {}
+        self.uid = {}
         (HOME / ".cache/stima-api/resource-locks/leases").mkdir(parents=True)
         (FAKE / "launchctl.out").write_text("PID\tStatus\tLabel\n")
         (FAKE / "lsof.listen").write_text("p7999000\nn*:22\n")                 # a host always has listeners
@@ -139,10 +155,29 @@ class World:
         self.env[pid] = env
         self.alive.add(pid)
 
-    def session(self, pid, sid, kind="interactive"):
+    def session(self, pid, sid, kind="interactive", name=None):
         """A live claude process registered the way Claude Code registers it."""
         self.proc(pid, 1, 3 * 86400, "/Users/x/.local/share/claude/versions/2.1.323 --resume", sid)
-        (HOME / ".claude/sessions" / f"{pid}.json").write_text(json.dumps({"pid": pid, "sessionId": sid, "kind": kind}))
+        record = {"pid": pid, "sessionId": sid, "kind": kind}
+        if name:
+            record["name"] = name
+        (HOME / ".claude/sessions" / f"{pid}.json").write_text(json.dumps(record))
+
+    def job(self, sid, name):
+        """The record a background or ended session leaves: ~/.claude/jobs/<first 8>/state.json."""
+        path = HOME / ".claude/jobs" / sid[:8] / "state.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"sessionId": sid, "name": name, "state": "done"}))
+        os.utime(path, (NOW - 5 * 86400, NOW - 5 * 86400))
+
+    def established(self, *conns):
+        """ESTABLISHED TCP connections as (pid, local endpoint, remote endpoint): the two listings lsof answers."""
+        (FAKE / "lsof.established").write_text("".join(f"n{local}->{remote}\n" for _, local, remote in conns))
+        lines = []
+        for pid in sorted({c[0] for c in conns}):
+            lines.append(f"p{pid}")
+            lines += [f"n{local}->{remote}" for p, local, remote in conns if p == pid]
+        (FAKE / "lsof.conns").write_text("\n".join(lines) + "\n")
 
     def transcript(self, sid, age):
         path = HOME / ".claude/projects/-x" / f"{sid}.jsonl"
@@ -156,12 +191,14 @@ class World:
             lines.append(f"{pid} {ppid} {pid} 1024 {lstart(age)} {command}")
         (FAKE / "ps.table").write_text("\n".join(lines) + "\n")
         (FAKE / "ps.env").write_text("\n".join(f"{pid} {self.rows[pid][2]} {env}" for pid, env in sorted(self.env.items())) + "\n")
+        (FAKE / "ps.facts").write_text("".join(f"{pid} {self.uid.get(pid, os.getuid())} {self.cpu.get(pid, '0:00.00')}\n" for pid in sorted(self.rows)))
         if self.roster:
             (HOME / ".claude/daemon/roster.json").write_text(json.dumps({"supervisorPid": 7000900, "workers": self.roster}))
 
     def run(self, apply=True, **kw):
         self.write()
         self.sent = []
+        at = kw.pop("now", NOW)
 
         def send(pid, sig):
             self.sent.append((pid, sig))
@@ -170,7 +207,7 @@ class World:
         kw.setdefault("self_pid", 7999999)
         kw.setdefault("janitor", str(SANDBOX / "janitor-free.sh"))
         with contextlib.redirect_stdout(buf):
-            result = opr.reap(apply=apply, now=NOW, send=send, sleep=lambda s: None, home=HOME,
+            result = opr.reap(apply=apply, now=at, send=send, sleep=lambda s: None, home=HOME,
                               alive=lambda pid: pid in self.alive, **kw)
         self.out = buf.getvalue()
         return result
@@ -562,6 +599,261 @@ with contextlib.redirect_stdout(io.StringIO()):
              alive=lambda pid: pid in w.alive, self_pid=7999999, janitor=str(SANDBOX / "janitor-free.sh"))
 opr.processes = real_processes
 check(7000011 not in [p for p, _ in w.sent], "a pid whose start time changed since the scan is not signalled")
+
+# 11. The age bound (stima-api#12429): what a tree must do past its class's bound, in shadow and in apply.
+import re
+
+STEP = ("/bin/bash -c set -euo pipefail\\012desc=\"main run ${GITHUB_RUN_ID}\"\\012echo ::error title=x::y\\012"
+        "instabox snapshot ls --json")
+RUN_ENV = "GITHUB_RUN_ID=9001 GITHUB_REPOSITORY=theQuert/stima-api"
+SUMMARY = re.compile(r"^age-bound: would=(\d+) stopped=(\d+) unclassified=(\d+) oldest=(\d+)h$", re.M)
+
+
+def summary(w):
+    found = SUMMARY.findall(w.out)
+    check(len(found) == 1 and w.out.rstrip("\n").splitlines()[-1].startswith("age-bound:"),
+          f"the pass ends with exactly one age-bound line (got {found})")
+    return tuple(int(x) for x in found[0]) if found else None
+
+
+def gh_status(run, status):
+    (FAKE / f"gh.{run}").write_text(status)
+
+
+def no_bound_text(out):
+    return out.replace("age-bound: would=", "")
+
+
+def step_world(age=7 * HOUR, run_env=RUN_ENV, sid=LIVE, command=STEP):
+    w = World(); w.session(7000100, sid, name="ci"); w.transcript(sid, 5 * MIN)
+    w.proc(7000300, 1, age, command, sid, extra_env=run_env)
+    w.proc(7000301, 7000300, age, "sleep 0.2")
+    return w
+
+
+# 11a. A workflow step (a1): 360 minutes, kept while its run is in progress.
+w = step_world(); gh_status(9001, "completed")
+w.run(apply=False, age_bound="shadow")
+check(w.sent == [] and "WOULD-REAP(workflow-step age=7h bound=6h signal=none run=9001 status=completed) pid=7000300" in w.out,
+      "a step past 6 h whose run is completed: WOULD-REAP naming class, age, bound, signal and run")
+check("KEEP(owner-live)" not in w.out and "stopped=0/0 kept=" in w.out, "in shadow it is kept, and the pass says 0 stopped")
+check(summary(w) == (1, 0, 0, 7), "the summary counts it: would=1 stopped=0 unclassified=0 oldest=7h")
+check("theQuert/stima-api" in (FAKE / "gh.calls").read_text() and "-R" in (FAKE / "gh.calls").read_text(), "the run is read with gh run view in its own repository")
+w.run(apply=True, age_bound="shadow")
+check(w.sent == [] and "WOULD-REAP(workflow-step" in w.out, "age-bound shadow in an apply pass of the older verdicts still stops nothing")
+w.run(apply=True, age_bound="apply")
+check(w.stopped() == [7000301, 7000300] and all(sig == signal.SIGTERM for _, sig in w.sent), f"apply: the step's tree is stopped children first, SIGTERM only (got {w.sent})")
+check("STOPPED pid=7000300" in w.out and "age-bound workflow-step age=7h bound=6h" in w.out, "the stop is logged with its class, age and bound")
+check(summary(w) == (1, 1, 0, 7), "the summary counts the stop")
+w.run(apply=False, age_bound="apply")
+check(w.sent == [] and "WOULD-REAP(workflow-step" in w.out, "a report pass (CC_DJ_ORPHAN_PROC_REAP=report) stops nothing whatever the age-bound mode")
+w = step_world(); gh_status(9001, "in_progress")
+w.run(apply=True, age_bound="apply")
+check(w.sent == [] and "WOULD-REAP" not in w.out and "KEEP(owner-live)" in w.out and "signal=run-in_progress run=9001" in w.out,
+      "a step whose run is in_progress is kept, the line naming the live signal")
+check(summary(w) == (0, 0, 0, 7), "kept past its bound still counts as the oldest")
+w = step_world(); w.run(apply=True, age_bound="apply")   # no fake/gh.9001: gh run view fails
+check(w.sent == [] and "signal=probe-failed:gh-run-view" in w.out and "WOULD-REAP" not in w.out, "gh run view failing keeps the step as probe-failed, never idle")
+w = step_world(age=5 * HOUR); gh_status(9001, "completed")
+w.run(apply=True, age_bound="apply")
+check(w.sent == [] and "KEEP(owner-live) pid=7000300" in w.out and "age-bound" not in no_bound_text(w.out),
+      "a step inside its 6 h bound is kept exactly as before")
+w = step_world(run_env=""); w.run(apply=True, age_bound="apply")
+check(w.stopped() == [7000301, 7000300] and "run=none" in w.out, "a step marked by its script text, env readable and no run id: no run can be live, so it is stopped")
+w = step_world(run_env=""); w.env[7000300] = ""; w.env[7000301] += f" CLAUDE_CODE_SESSION_ID={LIVE}"; w.run(apply=True, age_bound="apply")
+check(w.sent == [] and "signal=probe-failed:environment" in w.out and "WOULD-REAP" not in w.out, "a step whose environment cannot be read is kept as probe-failed")
+w = World(); w.session(7000100, LIVE, name="ci"); w.transcript(LIVE, 5 * MIN)
+w.proc(7000300, 1, 7 * HOUR, "/bin/bash -c ./run-tests.sh", LIVE); (FAKE / "cwd.7000300").write_text("/Users/x/ci-runner-macos/slot1/_work/stima-api/stima-api")
+w.run(apply=True, age_bound="apply")
+check(w.stopped() == [7000300] and "workflow-step" in w.out and "run=none" in w.out, "a runner _work working directory marks a step too")
+w = World(); w.session(7000100, LIVE, name="ci"); w.transcript(LIVE, 5 * MIN)
+w.proc(7000300, 1, 7 * HOUR, "/bin/bash -c ./run-tests.sh", LIVE)
+w.run(apply=True, age_bound="apply")
+check(w.sent == [] and "WOULD-REAP(workflow-step" not in w.out, "an ordinary live tree of 7 h is no workflow step and inside the 72 h bound")
+
+
+# 11b. Any other owner-live tree (a3): 72 h, kept by a transcript within 24 h or by CPU time grown 10 s in 24 h.
+def live_tree(transcript_age=5 * 86400, age=80 * HOUR, name="ci"):
+    w = World(); w.session(7000100, LIVE, name=name); w.transcript(LIVE, transcript_age)
+    tree(w, LIVE, age=age)
+    return w
+
+
+w = live_tree()
+w.run(apply=True, age_bound="apply")
+check(w.sent == [] and "signal=cpu-baseline-pending" in w.out and "WOULD-REAP" not in w.out,
+      "no CPU sample from 24 h ago yet: kept as cpu-baseline-pending, never read as idle")
+w = live_tree(); w.cpu = {7000010: "1:00.00", 7000012: "2:00.00"}
+w.run(apply=False, age_bound="shadow", now=NOW - 24 * HOUR)
+w.cpu = {7000010: "1:03.00", 7000012: "2:04.00"}
+w.run(apply=False, age_bound="shadow")
+check(w.sent == [] and "WOULD-REAP(owner-live-idle age=80h bound=72h signal=none" in w.out and "cpu=+7s" in w.out,
+      "a 5-day-quiet transcript and 7 s of CPU in 24 h: WOULD-REAP owner-live-idle in shadow")
+check(summary(w) == (1, 0, 0, 80), "the summary: would=1 oldest=80h")
+w.run(apply=True, age_bound="apply")
+check(w.stopped() == [7000012, 7000011, 7000010] and "age-bound owner-live-idle" in w.out, "apply: the tree is stopped children first")
+w = live_tree(); w.cpu = {7000010: "1:00.00"}
+w.run(apply=False, age_bound="shadow", now=NOW - 24 * HOUR)
+w.cpu = {7000010: "1:30.00"}
+w.run(apply=True, age_bound="apply")
+check(w.sent == [] and "signal=cpu+30s" in w.out, "CPU time grown by 30 s since the pass 24 h earlier keeps the tree, the line naming it")
+w = live_tree(transcript_age=2 * HOUR)
+w.run(apply=True, age_bound="apply")
+check(w.sent == [] and "signal=owner-transcript-2h" in w.out, "an owner transcript written within 24 h keeps the tree")
+w = live_tree(age=60 * HOUR)
+w.run(apply=True, age_bound="apply")
+check(w.sent == [] and "age-bound" not in no_bound_text(w.out), "a live tree inside 72 h is kept as before")
+w = live_tree(); w.cpu = {7000010: "1:00.00"}
+w.run(apply=False, age_bound="shadow", now=NOW - 24 * HOUR)
+w.write(); (FAKE / "ps.facts").unlink()
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    opr.reap(apply=True, age_bound="apply", now=NOW, send=lambda p, s: w.sent.append((p, s)), sleep=lambda s: None, home=HOME,
+             alive=lambda pid: pid in w.alive, self_pid=7999999, janitor=str(SANDBOX / "janitor-free.sh"))
+check(w.sent == [] and "signal=probe-failed:cpu" in buf.getvalue(), "the CPU listing failing keeps the tree as probe-failed")
+
+
+# 11c. A dev server kept as serving (a2): 72 h; only an outside connection, a transcript or worktree within 24 h keeps it.
+def server_tree(age=80 * HOUR, transcript_age=3 * 86400):
+    w = World(); w.transcript(DEAD, transcript_age); tree(w, DEAD, age=age)
+    (FAKE / "lsof.listen").write_text("p7000012\nn*:4165\n")
+    w.established((7000011, "127.0.0.1:55555", "127.0.0.1:4165"), (7000012, "127.0.0.1:4165", "127.0.0.1:55555"))
+    return w
+
+
+w = server_tree()
+w.run(apply=False, age_bound="off")
+check(w.sent == [] and "KEEP(serving)" in w.out, "the fixture is a tree the existing rule keeps as serving (loopback inside the tree)")
+w.run(apply=False, age_bound="shadow")
+check(w.sent == [] and "WOULD-REAP(dev-server-idle age=80h bound=72h signal=none) pid=7000010" in w.out and "KEEP(serving)" not in w.out,
+      "loopback between the tree's own processes does not keep it: WOULD-REAP dev-server-idle in shadow")
+check(summary(w) == (1, 0, 0, 80), "summary for the dev server")
+w.run(apply=True, age_bound="apply")
+check(w.stopped() == [7000012, 7000011, 7000010] and "age-bound dev-server-idle age=80h bound=72h" in w.out, "apply: the dev server's tree is stopped")
+w = server_tree()
+w.established((7000011, "127.0.0.1:55555", "127.0.0.1:4165"), (7000012, "127.0.0.1:4165", "127.0.0.1:55555"),
+              (7000500, "127.0.0.1:55556", "127.0.0.1:4165"), (7000012, "127.0.0.1:4165", "127.0.0.1:55556"))
+w.run(apply=True, age_bound="apply")
+check(w.sent == [] and "KEEP(serving)" in w.out and "signal=outside-connection" in w.out and "WOULD-REAP" not in w.out,
+      "an ESTABLISHED connection from a process outside the tree keeps it, the line naming the signal")
+w = server_tree()
+w.established((7000011, "127.0.0.1:55555", "127.0.0.1:4165"), (7000012, "127.0.0.1:4165", "127.0.0.1:55555"),
+              (7000012, "127.0.0.1:4165", "100.80.0.9:51000"))
+w.run(apply=True, age_bound="apply")
+check(w.sent == [] and "signal=outside-connection" in w.out, "a peer on another host (only the server's end is listed) is an outside connection")
+w = server_tree()
+os.unlink(FAKE / "lsof.conns")
+w.run(apply=True, age_bound="apply")
+check(w.sent == [] and "KEEP(serving)" in w.out and "signal=probe-failed:connections" in w.out, "connections that cannot be listed per process keep it as probe-failed")
+w = server_tree(transcript_age=10 * HOUR)
+w.run(apply=True, age_bound="apply")
+check(w.sent == [] and "signal=owner-transcript-10h" in w.out, "the owner's transcript written within 24 h keeps it")
+w = server_tree()
+(FAKE / "cwd.7000010").write_text(str(wt))
+w.run(apply=True, age_bound="apply")
+check(w.sent == [] and "signal=worktree-modified" in w.out, "its worktree modified within 24 h keeps it")
+w = server_tree(age=60 * HOUR)
+w.run(apply=True, age_bound="apply")
+check(w.sent == [] and "KEEP(serving) pid=7000010" in w.out and "WOULD-REAP" not in w.out, "a serving tree inside 72 h is kept as before")
+w = World(); w.session(7000100, LIVE, name="ci"); w.transcript(LIVE, 5 * 86400); tree(w, LIVE, age=80 * HOUR)
+(FAKE / "lsof.listen").write_text("p7000012\nn*:4165\n")
+w.established((7000011, "127.0.0.1:55555", "127.0.0.1:4165"), (7000012, "127.0.0.1:4165", "127.0.0.1:55555"))
+w.cpu = {7000010: "1:00.00"}
+w.run(apply=False, age_bound="shadow", now=NOW - 24 * HOUR)
+w.run(apply=True, age_bound="apply")
+check("owner-live-idle" in w.out and "dev-server-idle" not in w.out, "a live owner's tree is judged by the owner-live rule, not the dev-server one")
+
+# 11d. An unclassified old tree (a4) is listed and counted, never stopped.
+w = World()
+for i in range(3):
+    w.proc(7000600 + i, 1, 100 * HOUR, f"cat /Users/x/hbterm-{i}/state/org/el_8959_watch.json")
+w.proc(7000610, 1, 10 * HOUR, "cat /x/young.json")
+w.proc(7000611, 1, 200 * HOUR, "/usr/libexec/something --daemon")
+w.proc(7000612, 1, 200 * HOUR, "/Applications/Some.app/Contents/MacOS/Some"); w.proc(7000613, 1, 200 * HOUR, "tmux: server")
+w.proc(7000614, 1, 200 * HOUR, "cat /x/launchd-job.json"); (FAKE / "launchctl.out").write_text("PID\tStatus\tLabel\n7000614\t0\tcom.x.job\n")
+w.proc(7000615, 1, 200 * HOUR, "cat /x/another-user.json"); w.uid[7000615] = os.getuid() + 1
+w.run(apply=True, age_bound="apply")
+listed = [line for line in w.out.splitlines() if line.startswith("LIST(unclassified-old")]
+check(w.sent == [] and len(listed) == 3 and all("age=100h cmd='cat')" in line for line in listed) and "pid=7000600" in listed[0],
+      f"three old cat readers are listed as unclassified-old and nothing is stopped (got {listed})")
+check(summary(w) == (0, 0, 3, 100), "the summary counts them: unclassified=3 oldest=100h")
+check("7000610" not in w.out and "7000611" not in w.out and "7000612" not in w.out and "7000614" not in w.out and "7000615" not in w.out,
+      "a young one, a system path, an app, a launchd job and another user's process are not listed")
+w = World(); w.proc(7000600, 1, 100 * HOUR, "cat /x/a.json")
+w.run(apply=True, age_bound="off")
+check("unclassified-old" not in w.out and "age-bound:" not in w.out, "mode off lists nothing and prints no age-bound line")
+
+# 11e. Leo's prohibition (#12289): sessions named AnyFast, anyfast-pricing or relay-sop-N are listed only, in every mode.
+for name in ("AnyFast", "anyfast-pricing", "relay-sop-11230", "ANYFAST", "Relay-SOP-7"):
+    for mode in ("off", "shadow", "apply"):
+        w = live_tree(name=name); w.cpu = {7000010: "1:00.00"}
+        w.run(apply=True, age_bound=mode)
+        check(w.sent == [] and f"LIST(protected: #12289 session={name} age=80h) pid=7000010" in w.out and "WOULD-REAP" not in w.out and "STOPPED" not in w.out,
+              f"a live tree of session {name} is listed only (mode {mode})")
+for mode in ("off", "shadow", "apply"):
+    w = World(); w.transcript(DEAD, 5 * 86400); w.job(DEAD, "AnyFast"); tree(w, DEAD)
+    w.run(apply=True, age_bound=mode)
+    check(w.sent == [] and "LIST(protected: #12289 session=AnyFast" in w.out, f"a dead-owner tree of an AnyFast session (name from its job record) is not stopped (mode {mode})")
+w = World(); w.transcript(DEAD, 5 * 86400); w.job(DEAD, "api-fix"); tree(w, DEAD)
+w.run(apply=True, age_bound="shadow")
+check(w.stopped() == [7000012, 7000011, 7000010] and "LIST(protected" not in w.out, "the same tree of an ordinary session is still stopped")
+for name in ("relay-sop-x", "anyfast2", "my-anyfast", "ci"):
+    w = live_tree(name=name)
+    w.run(apply=True, age_bound="shadow")
+    check("LIST(protected" not in w.out, f"the name {name} is not one of the protected names")
+w = World(); w.session(7000100, LIVE, name="AnyFast")
+shell(w, 7000040, 25 * HOUR, loop)
+w.run(age_bound="apply")
+check(w.sent == [] and "LIST(protected: #12289 session=AnyFast" in w.out, "a stale wait-loop shell of an AnyFast session is listed, not stopped")
+w = World(); w.session(7000100, LIVE, name="ci")
+shell(w, 7000040, 25 * HOUR, loop)
+w.run(age_bound="apply")
+check(w.stopped() == [7000040], "the same shell of another session is stopped")
+
+# 11f. The knob, and the older verdicts unchanged inside their bounds.
+check(opr.age_bound_mode(None) == "off" and opr.age_bound_mode("shadow") == "shadow", "the mode is the argument, else CC_DJ_PROC_AGE_BOUND")
+saved = os.environ.pop("CC_DJ_PROC_AGE_BOUND")
+check(opr.age_bound_mode(None) == "shadow", "unset, the mode is shadow")
+os.environ["CC_DJ_PROC_AGE_BOUND"] = "bogus"
+try:
+    opr.age_bound_mode(None); bad("an unknown mode must raise")
+except ValueError:
+    ok("an unknown mode is refused")
+os.environ["CC_DJ_PROC_AGE_BOUND"] = saved
+w = World(); w.transcript(DEAD, 2 * 86400); tree(w, DEAD, age=2 * 86400)
+w.session(7000100, LIVE, name="ci"); w.transcript(LIVE, 5 * 86400); tree(w, LIVE, root=7000020, age=2 * 86400)
+w.run(apply=False, age_bound="off"); before = w.out
+w.run(apply=False, age_bound="shadow"); after = w.out
+check(after.startswith(before) and SUMMARY.fullmatch(after[len(before):].strip()) and "STOPPED" not in before,
+      "inside their bounds, every older line is the same with the age bound in shadow, plus the one summary line")
+w.write()
+cli = subprocess.run([sys.executable, "-I", SOURCE, "report"], capture_output=True, text=True, timeout=120,
+                     env={k: v for k, v in os.environ.items() if k != "CC_DJ_PROC_AGE_BOUND"} | {"HOME": str(HOME)})
+check(cli.returncode == 0 and cli.stdout.splitlines()[-1].startswith("age-bound: would="), f"on the command line the age bound defaults to shadow (rc={cli.returncode})")
+cli = subprocess.run([sys.executable, "-I", SOURCE, "report", "--age-bound", "off"], capture_output=True, text=True, timeout=120,
+                     env={**os.environ, "HOME": str(HOME)})
+check(cli.returncode == 0 and "age-bound:" not in cli.stdout, "--age-bound off prints no age-bound line")
+cli = subprocess.run([sys.executable, "-I", SOURCE, "report", "--age-bound", "nonsense"], capture_output=True, text=True, timeout=120,
+                     env={**os.environ, "HOME": str(HOME)})
+check(cli.returncode != 0, "an unknown --age-bound value is refused")
+
+# 11g. A signal that appears between the scan and the signal keeps the tree: the verdict is read again right before it.
+w = server_tree()
+real_connections = opr.dsr.connections
+calls = {"n": 0}
+
+
+def appearing():
+    calls["n"] += 1
+    found = real_connections() or []
+    return found + [(7000500, "127.0.0.1:55556", "127.0.0.1:4165")] if calls["n"] > 1 else found
+
+
+opr.dsr.connections = appearing
+w.run(apply=True, age_bound="apply")
+opr.dsr.connections = real_connections
+check(w.sent == [] and "KEEP(age-bound: a signal appeared at the recheck) pid=7000010" in w.out and calls["n"] >= 2,
+      "a connection that appears after the scan keeps the dev server: nothing is signalled")
 
 print(f"{failures} failure(s)")
 sys.exit(1 if failures else 0)

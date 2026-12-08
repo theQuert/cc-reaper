@@ -434,6 +434,51 @@ def connected():
     return found or None
 
 
+def connections():
+    """[(pid, local endpoint, remote endpoint)] of every ESTABLISHED TCP connection, one row per
+    socket a process holds; None when lsof cannot answer or lists none (this host always has
+    some, so none is a failed probe). connected() keeps only the ports; the age bound of
+    orphan-process-reaper.py needs to know whose socket each end is."""
+    try:
+        probe = subprocess.run(["lsof", "-nP", "-iTCP", "-sTCP:ESTABLISHED", "-Fpn"],
+                               capture_output=True, text=True, timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if probe.returncode not in (0, 1):
+        return None
+    found, pid = [], None
+    for field in probe.stdout.split():
+        if field.startswith("p") and field[1:].isdigit():
+            pid = int(field[1:])
+        elif field.startswith("n") and pid is not None and "->" in field:
+            local, _, remote = field[1:].partition("->")
+            found.append((pid, local, remote))
+    return found or None
+
+
+def endpoint_port(endpoint):
+    tail = endpoint.rsplit(":", 1)[-1]
+    return int(tail) if tail.isdigit() else None
+
+
+def outside_client(conns, members, listens):
+    """The first (pid, local, remote) of an ESTABLISHED connection to a port the tree listens on
+    whose other end is not a process of the tree; None when every such connection stays inside it.
+    The tree's own side of a connection counts as outside unless a member holds the reverse
+    endpoint, so a peer on another host (only the server's end is listed here) is outside, and
+    loopback between a node and its own workerd is not. A process outside the tree that holds
+    only the client end counts too."""
+    members = set(members)
+    held = {(local, remote) for pid, local, remote in conns if pid in members}
+    for pid, local, remote in conns:
+        if pid in members:
+            if endpoint_port(local) in listens and (remote, local) not in held:
+                return pid, local, remote
+        elif endpoint_port(remote) in listens:
+            return pid, local, remote
+    return None
+
+
 def served_ports():
     """Local ports a `tailscale serve` handler forwards to; empty without tailscale, None
     when tailscale is there and cannot answer."""

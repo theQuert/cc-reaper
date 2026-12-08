@@ -1516,6 +1516,48 @@ class ConnectedTest(unittest.TestCase):
             self.assertIsNone(reaper.connected())
 
 
+class ConnectionsTest(unittest.TestCase):
+    """The per-process view the age bound of the orphan reaper judges a dev server's use by."""
+
+    LISTING = ("p10\nn127.0.0.1:50000->127.0.0.1:8788\nn[::1]:50001->[::1]:8788\n"
+               "p11\nn127.0.0.1:8788->127.0.0.1:50000\np12\nn100.80.0.9:8788->100.64.0.2:51000\n")
+
+    def test_every_connection_is_listed_with_its_process_and_both_ends(self):
+        with mock.patch.object(reaper.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=self.LISTING)) as run:
+            found = reaper.connections()
+        self.assertEqual(found, [(10, "127.0.0.1:50000", "127.0.0.1:8788"), (10, "[::1]:50001", "[::1]:8788"),
+                                 (11, "127.0.0.1:8788", "127.0.0.1:50000"), (12, "100.80.0.9:8788", "100.64.0.2:51000")])
+        self.assertIn("-Fpn", run.call_args.args[0])
+        self.assertIn("-sTCP:ESTABLISHED", run.call_args.args[0])
+
+    def test_a_failed_or_empty_probe_is_none_never_no_connections(self):
+        for result in (mock.Mock(returncode=1, stdout=""), mock.Mock(returncode=0, stdout=""), mock.Mock(returncode=2, stdout="p1\n")):
+            with mock.patch.object(reaper.subprocess, "run", return_value=result):
+                self.assertIsNone(reaper.connections())
+        with mock.patch.object(reaper.subprocess, "run", side_effect=OSError):
+            self.assertIsNone(reaper.connections())
+
+    def test_loopback_between_the_trees_own_processes_is_not_outside(self):
+        conns = [(10, "127.0.0.1:50000", "127.0.0.1:8788"), (11, "127.0.0.1:8788", "127.0.0.1:50000")]
+        self.assertIsNone(reaper.outside_client(conns, [10, 11], {8788}))
+
+    def test_a_process_outside_the_tree_connected_to_a_listened_port_is_outside(self):
+        conns = [(99, "127.0.0.1:50000", "127.0.0.1:8788")]
+        self.assertEqual(reaper.outside_client(conns, [10, 11], {8788}), (99, "127.0.0.1:50000", "127.0.0.1:8788"))
+        self.assertIsNone(reaper.outside_client(conns, [10, 11], {9999}))
+
+    def test_a_peer_on_another_host_shows_only_the_servers_end_and_is_outside(self):
+        conns = [(11, "100.80.0.9:8788", "100.64.0.2:51000")]
+        self.assertEqual(reaper.outside_client(conns, [10, 11], {8788}), conns[0])
+
+    def test_the_trees_own_client_of_another_listener_in_the_tree_is_internal(self):
+        conns = [(10, "127.0.0.1:50000", "127.0.0.1:63069"), (11, "127.0.0.1:63069", "127.0.0.1:50000")]
+        self.assertIsNone(reaper.outside_client(conns, [10, 11], {63069}))
+
+    def test_a_connection_of_the_tree_to_a_port_it_does_not_listen_on_is_not_use(self):
+        self.assertIsNone(reaper.outside_client([(10, "127.0.0.1:50000", "127.0.0.1:443")], [10], {8788}))
+
+
 class ListeningTest(unittest.TestCase):
     def test_an_empty_listing_is_a_failed_probe(self):
         result = mock.Mock(returncode=1, stdout="")
