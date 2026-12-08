@@ -68,7 +68,7 @@ its meaning for every verdict above; a `report` pass never stops anything, whate
   `cpu-baseline-pending` state until a sample from 23 to 48 hours earlier exists; the samples are kept in
   `~/.cc-reaper/state/age-bound-cpu.json` (`CC_DJ_PROC_AGE_BOUND_STATE_DIR` moves the directory), for owner-live trees older than 48 h.
 - Leo's standing prohibition (stima-api#12289): a tree, or a stale wait-loop shell, whose owner session is named
-  `AnyFast`, `anyfast-pricing` or `relay-sop-N` (case-insensitive, the whole name) is written
+  `AnyFast`, `anyfast-pricing`, `infra` or `relay-sop-N` (case-insensitive, the whole name) is written
   `LIST(protected: #12289 session=NAME age=Nh) pid=...` and never stopped, in every mode including `off`, and this
   covers the older verdicts too. The name is read from the session registry `~/.claude/sessions/*.json` (`name`
   beside `sessionId`), or the job record `~/.claude/jobs/<first 8>/state.json` of a background or ended session.

@@ -660,6 +660,9 @@ check(w.sent == [] and "KEEP(owner-live) pid=7000300" in w.out and "age-bound" n
       "a step inside its 6 h bound is kept exactly as before")
 w = step_world(run_env=""); w.run(apply=True, age_bound="apply")
 check(w.stopped() == [7000301, 7000300] and "run=none" in w.out, "a step marked by its script text, env readable and no run id: no run can be live, so it is stopped")
+w = step_world(run_env=""); w.run(apply=False, age_bound="shadow")
+check(w.sent == [] and "WOULD-REAP(workflow-step age=7h bound=6h signal=none run=none) pid=7000300" in w.out,
+      "shadow, env readable, no run id, marked by script text only: WOULD-REAP(workflow-step ... signal=none run=none)")
 w = step_world(run_env=""); w.env[7000300] = ""; w.env[7000301] += f" CLAUDE_CODE_SESSION_ID={LIVE}"; w.run(apply=True, age_bound="apply")
 check(w.sent == [] and "signal=probe-failed:environment" in w.out and "WOULD-REAP" not in w.out, "a step whose environment cannot be read is kept as probe-failed")
 w = World(); w.session(7000100, LIVE, name="ci"); w.transcript(LIVE, 5 * MIN)
@@ -783,8 +786,8 @@ w = World(); w.proc(7000600, 1, 100 * HOUR, "cat /x/a.json")
 w.run(apply=True, age_bound="off")
 check("unclassified-old" not in w.out and "age-bound:" not in w.out, "mode off lists nothing and prints no age-bound line")
 
-# 11e. Leo's prohibition (#12289): sessions named AnyFast, anyfast-pricing or relay-sop-N are listed only, in every mode.
-for name in ("AnyFast", "anyfast-pricing", "relay-sop-11230", "ANYFAST", "Relay-SOP-7"):
+# 11e. Leo's prohibition (#12289): sessions named AnyFast, anyfast-pricing, infra or relay-sop-N are listed only, in every mode.
+for name in ("AnyFast", "anyfast-pricing", "infra", "INFRA", "relay-sop-11230", "ANYFAST", "Relay-SOP-7"):
     for mode in ("off", "shadow", "apply"):
         w = live_tree(name=name); w.cpu = {7000010: "1:00.00"}
         w.run(apply=True, age_bound=mode)
@@ -797,7 +800,7 @@ for mode in ("off", "shadow", "apply"):
 w = World(); w.transcript(DEAD, 5 * 86400); w.job(DEAD, "api-fix"); tree(w, DEAD)
 w.run(apply=True, age_bound="shadow")
 check(w.stopped() == [7000012, 7000011, 7000010] and "LIST(protected" not in w.out, "the same tree of an ordinary session is still stopped")
-for name in ("relay-sop-x", "anyfast2", "my-anyfast", "ci"):
+for name in ("relay-sop-x", "anyfast2", "my-anyfast", "infra-tools", "my-infra", "ci"):
     w = live_tree(name=name)
     w.run(apply=True, age_bound="shadow")
     check("LIST(protected" not in w.out, f"the name {name} is not one of the protected names")

@@ -45,7 +45,7 @@ run is in progress), dev-server-idle (a tree kept as serving, 72 h; kept by a co
 to a port it listens on, or an owner transcript or worktree touched within 24 h), owner-live-idle (any
 other live-owner tree, 72 h; kept by an owner transcript within 24 h or 10 s of CPU in 24 h), and
 unclassified-old (a ppid-1 tree no class covers, 72 h: listed and counted, never stopped). A tree of a
-session named AnyFast, anyfast-pricing or relay-sop-N is only ever listed (stima-api#12289), in every mode.
+session named AnyFast, anyfast-pricing, infra or relay-sop-N is only ever listed (stima-api#12289), in every mode.
 Each pass ends with `age-bound: would=N stopped=N unclassified=N oldest=Nh`.
 
 Never touched, owner or no owner: the tmux server, any process `launchctl list` names (whatever the label:
@@ -111,7 +111,7 @@ CPU_BASELINE_UNTIL = 48 * 3600
 CPU_STATE = "age-bound-cpu.json"
 LIVE_RUN = {"in_progress", "queued", "waiting", "requested", "pending"}
 # Whose tree is only ever listed (Leo, stima-api#12289): the session's name, not its id.
-PROTECTED_SESSION = re.compile(r"(?i)anyfast|anyfast-pricing|relay-sop-\d+")
+PROTECTED_SESSION = re.compile(r"(?i)anyfast|anyfast-pricing|infra|relay-sop-\d+")
 RUN_KEY = re.compile(r"(?:^|\s)GITHUB_RUN_ID=(\d+)(?=\s|$)")
 REPO_KEY = re.compile(r"(?:^|\s)GITHUB_REPOSITORY=([\w.-]+/[\w.-]+)(?=\s|$)")
 # What a workflow step's script says of itself when its environment cannot be read.
