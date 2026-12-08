@@ -52,29 +52,57 @@ its meaning for every verdict above; a `report` pass never stops anything, whate
 
 | Class | Applies to | Bound | Kept while | Past it |
 |---|---|---|---|---|
-| `workflow-step` | a ppid-1 tree kept as `owner-live` whose root or a member has `GITHUB_RUN_ID` in its environment, whose script names `$GITHUB_*` or prints `::error`, or whose working directory is under a runner `_work` | 360 minutes (above the largest `timeout-minutes`, 300) | `gh run view <id> --json status -R <repo>` says the run is `in_progress` (or queued, waiting, requested, pending) | `WOULD-REAP(workflow-step ...)`; a step with no run id, its environment readable, has no run that can be live |
-| `dev-server-idle` | a tree kept as `serving` | 72 h | an ESTABLISHED connection to a port the tree listens on from outside the tree (loopback between its own processes does not count, nor does a node talking to its own workerd), or the owner's transcript or the worktree it runs in touched within 24 h | `WOULD-REAP(dev-server-idle ...)` |
-| `owner-live-idle` | any other tree kept as `owner-live` | 72 h | the owner's transcript written within 24 h, or the tree's CPU time up by 10 s or more since the pass about 24 h earlier | `WOULD-REAP(owner-live-idle ...)` |
+| `workflow-step` | a ppid-1 tree kept as `owner-live` with positive Actions evidence: `GITHUB_RUN_ID` or `GITHUB_ACTIONS` in the readable environment of its root or a member, or a working directory under a runner's work directory (`ci-runner-macos.../_work/`). Script text (`$GITHUB_*`, `::error`) or a path that merely contains `/_work/` is no evidence: such a tree is `owner-live-idle` | 360 minutes (above the largest `timeout-minutes`, 300) | a live lease; `gh run view <id> --json status -R <repo>` says the run is `in_progress` (or queued, waiting, requested, pending) | `WOULD-REAP(workflow-step ...)`; a step with no run id, its environment readable, has no run that can be live |
+| `dev-server-idle` | a tree kept as `serving` | 72 h | a live lease; an ESTABLISHED connection to a port the tree listens on from outside the tree (loopback between its own processes does not count, nor does a node talking to its own workerd), or the owner's transcript or the worktree it runs in touched within 24 h | `WOULD-REAP(dev-server-idle ...)` |
+| `owner-live-idle` | any other tree kept as `owner-live` | 72 h | a live lease (`with_local_resource.py`, or any unowned `--detach --ttl` lease); the owner's transcript written within 24 h; for a tree that listens, a client outside the tree connected now (as for `dev-server-idle`); or the tree's CPU time up by 10 s or more since the pass about 24 h earlier | `WOULD-REAP(owner-live-idle ...)` |
 | `unclassified-old` | a ppid-1 process of this user that none of the above covers (not a launchd job, not a system path, not a protected family) | 72 h | none | `LIST(unclassified-old age=Nh cmd='...') pid=N`, counted, never stopped by this rule |
 
 - Shadow: a would-reap tree is kept, and its line reads `WOULD-REAP(<class> age=Nh bound=Nh signal=none ...)
   pid=... owner=... cmd='...'`. A tree past its bound that something keeps is `KEEP(owner-live) pid=... age-bound: class=...
   age=Nh bound=Nh signal=<what keeps it>`; a tree inside its bound prints exactly what it printed before.
 - Apply: the same trees are stopped like the rest (SIGTERM to the tree, children first, never SIGKILL) after the same
-  recheck, and the verdict is read once more right before the signal; a signal that appeared keeps the tree. The
-  log line is `STOPPED ... (age-bound <class> age=Nh bound=Nh signal=none ...)`.
+  recheck, and the verdict is read once more right before the signal, leases, listeners and connections read again;
+  a signal that appeared keeps the tree (`KEEP(age-bound: a signal appeared: <signal> at the recheck)`), and so does a
+  probe that fails there (`KEEP(age-bound: probe-failed:listening at the recheck)`). The log line is
+  `STOPPED ... (age-bound <class> age=Nh bound=Nh signal=none ...)`.
 - A signal that cannot be read keeps the tree and says so: `signal=probe-failed:<which>` (the run status, the
-  environment of the step, the connection listing, the transcript, the CPU listing, the working directory, the worktree). It never reads as idle. The CPU rule has a
+  environment of the step, the listener and connection listings, the transcript, the CPU listing, the working directory, the worktree). It never reads as idle. The CPU rule has a
   `cpu-baseline-pending` state until a sample from 23 to 48 hours earlier exists; the samples are kept in
-  `~/.cc-reaper/state/age-bound-cpu.json` (`CC_DJ_PROC_AGE_BOUND_STATE_DIR` moves the directory), for owner-live trees older than 48 h.
+  `~/.cc-reaper/state/age-bound-cpu.json` (`CC_DJ_PROC_AGE_BOUND_STATE_DIR` moves the directory), for owner-live trees older than 48 h,
+  written through a temp file named for the pid. A tree's CPU time is the sum over the members present in both
+  process listings (a child that exited in between does not void the sample; a root that is gone does). A sample that is
+  not two finite numbers, or is dated after now, is no sample.
 - Leo's standing prohibition (stima-api#12289): a tree, or a stale wait-loop shell, whose owner session is named
-  `AnyFast`, `anyfast-pricing`, `infra` or `relay-sop-N` (case-insensitive, the whole name) is written
+  `AnyFast`, `anyfast-pricing`, `infra` or `relay-sop-N` (case-insensitive, stripped, the whole name) is written
   `LIST(protected: #12289 session=NAME age=Nh) pid=...` and never stopped, in every mode including `off`, and this
-  covers the older verdicts too. The name is read from the session registry `~/.claude/sessions/*.json` (`name`
-  beside `sessionId`), or the job record `~/.claude/jobs/<first 8>/state.json` of a background or ended session.
-- Each pass ends with one line, `age-bound: would=N stopped=N unclassified=N oldest=Nh`: `would` counts the
-  trees the rules selected (stopped or not), `oldest` is the age of the oldest tree past its bound whatever kept
-  it, and nothing is printed in `off`.
+  covers the older verdicts too. Both names of a session count: its Claude Code name and its tmux session name (the
+  registry's `tmux` field, `AnyFast:@23.%23`, up to the colon). They are read, in this order, from the live registry
+  `~/.claude/sessions/*.json`, the job record `~/.claude/jobs/<first 8>/state.json`, and the name map
+  `session-names.json` in the state directory; only for an id none of those names, the last `custom-title` record
+  (what `/rename` writes) within the final 2 MB of its transcript `~/.claude/projects/*/<id>.jsonl`.
+- The name map: every pass, in every mode including `off`, writes `{session id: {name, tmux, last_seen}}` from the
+  registry and the job records, merged with what the file holds, so an id keeps its names after it leaves the
+  registry: after a `/clear` (the registry record of the same pid moves to a new id, the tree still carries the old
+  one) and after the session ended. An entry not seen for 90 days is dropped. It is written through a temp file named
+  for the pid and a rename; a file that cannot be read, or is not the map's own shape, is read as empty and rewritten.
+  The map only knows what a pass saw: a name given and cleared between two passes, with no title in the transcript,
+  is not known.
+- An owner no source can name: a tree the age bound would select (`workflow-step`, `dev-server-idle`,
+  `owner-live-idle`) is written `LIST(owner-name-unknown: class=... sessions=<first 8>) pid=...` and never stopped,
+  in every mode, since a protected session cannot be ruled out. The verdicts that existed before the age bound (a
+  dead owner, a stale wait loop) keep their behaviour for such an id: they stop it as before. That is a limit of
+  the prohibition for an id whose name nothing on the host records.
+- `shell/dev-server-reaper.py` applies the same check through the same helper (`SessionNames`, defined there and
+  imported here): a tree it would stop whose owner (a session id in a member's environment, or the scratchpad of its
+  root) is a protected session is written `LIST(protected: #12289 session=NAME age=Nh)`, in report and apply.
+- Each pass ends with one line, `age-bound: would=N stopped=N unclassified=N kept-past-bound=N oldest=Nh`: `would`
+  counts the trees the rules selected (stopped or not), `kept-past-bound` the trees past their bound that a live
+  signal keeps (a run in progress, a lease, an outside connection, a transcript, a worktree, CPU growth; not a failed
+  probe, a pending CPU baseline, a protected name or an unknown one), `oldest` is the age of the oldest tree past its
+  bound whatever kept it, and nothing is printed in `off`.
+- The knob is compared after strip and lower-case, and any value other than `off` or `apply` is `shadow`, in
+  `disk-janitor.sh` and in the reaper alike: a misspelt value never skips the older verdicts. One line names a value
+  not written as one of the three (`age-bound mode: CC_DJ_PROC_AGE_BOUND='Shadow' read as shadow`).
 - The listing it adds to the pass is `ps -axo pid=,uid=,time=` and `lsof -nP -iTCP -sTCP:ESTABLISHED -Fpn`
   (`dev-server-reaper.py` `connections()` and `outside_client()`), and the status of a workflow run, one `gh run view`
   per run, only for a step past its bound.
@@ -115,7 +143,9 @@ SURVIVOR  pid=... (still running 10s after SIGTERM; not killed)
 orphan processes: stopped=0/25 kept=18 (report only)                               # one summary per run
 WOULD-REAP(dev-server-idle age=369h bound=72h signal=none) pid=... owner=... cmd='npm'   # age bound, shadow
 LIST(unclassified-old age=103h cmd='cat') pid=...                                  # age bound, listed only
-age-bound: would=1 stopped=0 unclassified=12 oldest=369h                           # one per run, not in off
+LIST(protected: #12289 session=AnyFast age=80h) pid=...                          # every mode, never stopped
+LIST(owner-name-unknown: class=owner-live-idle ... sessions=1a2b3c4d) pid=...      # age bound, nothing names the owner
+age-bound: would=1 stopped=0 unclassified=12 kept-past-bound=3 oldest=369h         # one per run, not in off
 ```
 
 A process is logged as the basename of argv[0] only; a tool shell also gets its first 80 characters after

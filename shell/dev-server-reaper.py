@@ -82,6 +82,12 @@ no socket but its dead stdio pair, the minimum age, no agent or launcher left in
 group, cwd in a linked worktree with no live claim. Twelve sat 5-7 days on 2026-10-06 while
 swap was 13.6 of 14.3 GB, each holding memory for a dev server that no longer existed.
 
+A tree a session named AnyFast, anyfast-pricing, infra or relay-sop-N owns (the session id in a
+member's environment, or the scratchpad of its root; the name from SessionNames: the registry, the job
+record, the name map, the transcript's title, the Claude Code name or the tmux session name) is never
+stopped, in report and apply alike: it is printed `LIST(protected: #12289 session=NAME age=Nh)`
+(stima-api#12289, #12429). An environment listing that fails keeps every tree that would have gone.
+
 After the verdicts, `STALE-SERVE backend port N` names each `tailscale serve` handler whose
 backend nothing listens on any more. It is a list for a person: nothing here edits the serve
 configuration.
@@ -94,6 +100,7 @@ matches the scan, so a reused pid is never hit.
 import argparse
 import calendar
 import json
+import math
 import os
 import shutil
 from pathlib import Path
@@ -124,6 +131,14 @@ MAX_SAMPLE_GAP = 2 * 3600
 PRESSURE_LOG = os.environ.get("CC_DEV_SERVER_PRESSURE_LOG", "")
 PRESSURE_LOOKBACK = 3600
 STATE_DIR = Path.home() / ".cc-reaper" / "state" / "dev-server-idle"
+# Whose processes are only ever listed (Leo, stima-api#12289): a session's Claude Code name or its tmux session name.
+PROTECTED_SESSION = re.compile(r"(?i)anyfast|anyfast-pricing|infra|relay-sop-\d+")
+UUID = r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}"
+ENV_KEY = re.compile(r"(?:^|\s)CLAUDE_CODE_SESSION_ID=(" + UUID + r")(?=\s|$)")
+NAME_MAP = "session-names.json"
+NAME_MAP_VERSION = 1
+NAME_KEEP_SECONDS = 90 * 86400
+TITLE_TAIL_BYTES = 2 * 1024 * 1024
 # A Claude session's scratchpad and task directories: /tmp/claude-<uid>/<project>/<session id>/...
 SCRATCH = re.compile(r"/claude-\d+/[^/\s]+/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})(?:/|\s|$)")
 SERVER_ROOTS = {"node", "bun", "deno", "npm", "npx", "python", "python3", "zsh", "bash", "sh"}
@@ -367,6 +382,188 @@ def transcripts_ended(sids, now):
         return set()
     held = {line[1:] for line in probe.stdout.splitlines() if line.startswith("n")}
     return {sid for sid, path in files.items() if str(path) not in held}
+
+
+def env_sessions():
+    """{pid: session id} from `CLAUDE_CODE_SESSION_ID` in one `ps eww` over the host; None when ps
+    fails. Only that key is kept; no other environment value leaves this function."""
+    try:
+        out = subprocess.run(["ps", "eww", "-axo", "pid=,command="],
+                             capture_output=True, text=True, timeout=60, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    owners = {}
+    for line in out.splitlines():
+        head = re.match(r"\s*(\d+)\s", line)
+        found = ENV_KEY.findall(line) if head else []
+        if found:
+            owners[int(head.group(1))] = found[-1].lower()   # the environment follows the command
+    return owners
+
+
+def name_state_dir(home=None):
+    """Where the session-name map lives: the age bound's state directory (stima-api#12429)."""
+    home = Path.home() if home is None else Path(home)
+    return Path(os.environ.get("CC_DJ_PROC_AGE_BOUND_STATE_DIR") or home / ".cc-reaper" / "state")
+
+
+def tmux_session(value):
+    """The tmux session name of a registry `tmux` field (`AnyFast:@23.%23`)."""
+    return value.split(":", 1)[0].strip() if isinstance(value, str) else ""
+
+
+def _text(value):
+    return value.strip() if isinstance(value, str) else ""
+
+
+def registry_names(home):
+    """{session id: {"name", "tmux"}} from the live registry `~/.claude/sessions/*.json`."""
+    found = {}
+    for record in sorted((Path(home) / ".claude" / "sessions").glob("*.json")):
+        try:
+            data = json.loads(record.read_text())
+            sid = str(data.get("sessionId") or "").lower()
+        except (OSError, ValueError, AttributeError):
+            continue
+        entry = {"name": _text(data.get("name")), "tmux": tmux_session(data.get("tmux"))}
+        if sid and (entry["name"] or entry["tmux"]):
+            found[sid] = entry
+    return found
+
+
+def job_names(home):
+    """{session id: {"name", "tmux"}} from the job records `~/.claude/jobs/<first 8>/state.json`."""
+    found = {}
+    for record in sorted((Path(home) / ".claude" / "jobs").glob("*/state.json")):
+        try:
+            data = json.loads(record.read_text())
+            sid = str(data.get("sessionId") or "").lower()
+        except (OSError, ValueError, AttributeError):
+            continue
+        entry = {"name": _text(data.get("name")), "tmux": tmux_session(data.get("tmux"))}
+        if sid and sid.startswith(record.parent.name.lower()) and (entry["name"] or entry["tmux"]):
+            found[sid] = entry
+    return found
+
+
+def load_name_map(path, now):
+    """{session id: {"name", "tmux", "last_seen"}} from the map; an unreadable or foreign file is empty,
+    and an entry that is not of the map's own shape is left out."""
+    try:
+        data = json.loads(Path(path).read_text())
+        sessions = data["sessions"] if data.get("version") == NAME_MAP_VERSION else None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+    if not isinstance(sessions, dict):
+        return {}
+    found = {}
+    for sid, entry in sessions.items():
+        try:
+            seen = float(entry["last_seen"])
+            name, tmux = _text(entry.get("name")), _text(entry.get("tmux"))
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+        if isinstance(sid, str) and sid and math.isfinite(seen) and (name or tmux):
+            found[sid.lower()] = {"name": name, "tmux": tmux, "last_seen": min(seen, now)}
+    return found
+
+
+def save_name_map(path, sessions):
+    """Write the map through a temp file of this pid and a rename; a write that fails leaves the old map."""
+    path = Path(path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps({"version": NAME_MAP_VERSION, "sessions": sessions}, sort_keys=True))
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def transcript_title(home, sid):
+    """The last `custom-title` record (what /rename writes) within the final TITLE_TAIL_BYTES of the
+    session's newest transcript; None when there is none or it cannot be read."""
+    paths = []
+    for path in (Path(home) / ".claude" / "projects").glob(f"*/{sid}.jsonl"):
+        try:
+            paths.append((path.stat().st_mtime, path))
+        except OSError:
+            continue
+    if not paths:
+        return None
+    path = max(paths)[1]
+    try:
+        with open(path, "rb") as handle:
+            size = handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, size - TITLE_TAIL_BYTES))
+            tail = handle.read(TITLE_TAIL_BYTES)
+    except OSError:
+        return None
+    lines = tail.split(b"\n")
+    if size > TITLE_TAIL_BYTES:
+        lines = lines[1:]   # the first line is cut
+    for line in reversed(lines):
+        if b'"custom-title"' not in line:
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if (isinstance(record, dict) and record.get("type") == "custom-title"
+                and str(record.get("sessionId") or sid).lower() == sid and _text(record.get("customTitle"))):
+            return _text(record.get("customTitle"))
+    return None
+
+
+class SessionNames:
+    """The names of a session (Leo's prohibition, stima-api#12289, #12429): its Claude Code name and its tmux
+    session name, read in this order: the live registry, the job record, the map this keeps in the state
+    directory (so an id keeps its names after a `/clear` or after its session ended), and only for an id none of
+    those names, the last `custom-title` record of its transcript."""
+
+    def __init__(self, home=None, state_dir=None, now=None, write=False):
+        self.home = Path.home() if home is None else Path(home)
+        now = time.time() if now is None else now
+        self.registry = registry_names(self.home)
+        self.jobs = job_names(self.home)
+        self.path = Path(state_dir or name_state_dir(self.home)) / NAME_MAP
+        merged = {sid: entry for sid, entry in load_name_map(self.path, now).items()
+                  if now - entry["last_seen"] <= NAME_KEEP_SECONDS}
+        for source in (self.jobs, self.registry):
+            for sid, entry in source.items():
+                kept = dict(merged.get(sid) or {"name": "", "tmux": ""})
+                kept.update({k: v for k, v in entry.items() if v})
+                kept["last_seen"] = now
+                merged[sid] = kept
+        self.map = merged
+        self.titles = {}
+        if write:
+            save_name_map(self.path, merged)
+
+    def names(self, sid):
+        sid = str(sid or "").lower()
+        sources = [s.get(sid) or {} for s in (self.registry, self.jobs, self.map)]
+        name = next((s["name"] for s in sources if s.get("name")), "")
+        tmux = next((s["tmux"] for s in sources if s.get("tmux")), "")
+        if not name and not tmux and sid:
+            if sid not in self.titles:
+                self.titles[sid] = transcript_title(self.home, sid) or ""
+            name = self.titles[sid]
+        return [n for n in (name, tmux) if n]
+
+    def protected(self, sids):
+        """The first name of any of sids that the prohibition covers; None when none is."""
+        for sid in sids:
+            for name in self.names(sid):
+                if PROTECTED_SESSION.fullmatch(name.strip()):
+                    return name.strip()
+        return None
+
+    def unnamed(self, sids):
+        return [sid for sid in sids if not self.names(sid)]
 
 
 def processes():
@@ -917,9 +1114,10 @@ def stop(members, snapshot, grace, send=os.kill, sleep=time.sleep):
 
 def reap(apply=False, min_age=6 * 3600, grace=10, now=None, janitor=None, send=os.kill,
          sleep=time.sleep, claim_timeout=900, state_dir=STATE_DIR, idle_hours=IDLE_HOURS,
-         pressure_hours=PRESSURE_IDLE_HOURS):
+         pressure_hours=PRESSURE_IDLE_HOURS, home=None):
     """Print one line per launcher root and a summary; return (reaped, candidates)."""
     now = time.time() if now is None else now
+    home = Path.home() if home is None else Path(home)
     short, short_why = pressure()
     window = min(pressure_hours, idle_hours) if short else idle_hours
     janitor = janitor or Path.home() / ".cc-reaper" / "worktree-janitor.sh"
@@ -934,6 +1132,27 @@ def reap(apply=False, min_age=6 * 3600, grace=10, now=None, janitor=None, send=o
     claims = {}
     prune_idle(state_dir, rows)
     orphans = []
+    seen = {}
+
+    def protected_tree(root, members, label):
+        """True when the tree is a protected session's (stima-api#12289): listed, in report and apply alike,
+        never stopped. The owners are every session id in the tree's environment and a scratchpad of the root;
+        an environment that cannot be read keeps the tree."""
+        if "names" not in seen:
+            seen["names"], seen["env"] = SessionNames(home, now=now), env_sessions()
+        if seen["env"] is None:
+            print(f"KEEP {label} (the session ids could not be read, so a protected session cannot be ruled out)")
+            return True
+        sids = sorted({seen["env"][p] for p in members if p in seen["env"]}
+                      | set(scratch_sessions(cwd(root), script_paths(rows[root][4]))))
+        name = seen["names"].protected(sids)
+        if name:
+            begun = started(rows[root][3])
+            age = int((now - begun) // 3600) if begun is not None else 0
+            print(f"LIST(protected: #12289 session={name} age={age}h) {label}")
+            return True
+        return False
+
     for root in sorted(rows):
         ppid, _, _, _, command = rows[root]
         if ppid == 1 and esbuild_service(command):
@@ -941,6 +1160,8 @@ def reap(apply=False, min_age=6 * 3600, grace=10, now=None, janitor=None, send=o
             label = f"pid={root} worktree={worktree or '-'} cmd={command[:80]!r}"
             if why:
                 print(f"KEEP {label} (esbuild service: {why})")
+                continue
+            if protected_tree(root, [root], label):
                 continue
             candidates += 1
             if apply:
@@ -955,6 +1176,8 @@ def reap(apply=False, min_age=6 * 3600, grace=10, now=None, janitor=None, send=o
         label = f"pid={root} worktree={worktree or '-'} cmd={command[:80]!r}"
         if verdict != "reap":
             print(f"{verdict.upper()} {label} ({reason})")
+            continue
+        if protected_tree(root, members, label):
             continue
         candidates += 1
         size = sum(rows[p][2] for p in members)

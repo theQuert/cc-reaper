@@ -2,6 +2,7 @@
 """Isolated safety tests for the dev-server reaper: every keep rule, and what it stops."""
 
 import calendar
+import contextlib
 import importlib.util
 import io
 import json
@@ -45,6 +46,19 @@ class Fixture(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.state = Path(temp.name)
+        # The session-name sources (registry, job records, name map, transcripts) live under a HOME of the
+        # test's own, and the environment's session ids are a fixture: {pid: session id}, None for a failed ps.
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = Path(home.name)
+        (self.home / ".claude" / "sessions").mkdir(parents=True)
+        self.env = {}
+        for patcher in (mock.patch.dict(os.environ, {"HOME": str(self.home)}),
+                        mock.patch.dict(os.environ, {"CC_DJ_PROC_AGE_BOUND_STATE_DIR": ""}),
+                        mock.patch.object(reaper, "env_sessions", create=True,
+                                          side_effect=lambda: None if self.env is None else dict(self.env))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.sent = []
         self.claim_calls = []
         self.socket_pids = set()
@@ -1007,6 +1021,75 @@ class EndedOwnerTest(Fixture):
         self.assertEqual(self.sent, [])
         self.assertEqual(out.getvalue().count("CANDIDATE"), 3)
         self.assertIn("its session ended", out.getvalue())
+
+
+class ProtectedSessionTest(Fixture):
+    """Leo's prohibition (stima-api#12289, #12429): a tree of a session named AnyFast, anyfast-pricing, infra or
+    relay-sop-N is listed, never stopped, in report and apply alike, through the helper the orphan reaper uses."""
+
+    SID = "99999999-9999-4999-8999-999999999999"
+
+    def register(self, name=None, tmux=None, sid=None):
+        record = {"pid": 4242, "sessionId": sid or self.SID, "kind": "interactive"}
+        record.update({k: v for k, v in (("name", name), ("tmux", tmux)) if v})
+        (self.home / ".claude" / "sessions" / "4242.json").write_text(json.dumps(record))
+
+    def reap_quietly(self, apply=True):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = self.run_reap(apply=apply)
+        return result, out.getvalue()
+
+    def test_a_tree_of_a_protected_session_is_listed_and_never_stopped(self):
+        for apply in (True, False):
+            self.sent = []
+            self.server(100)
+            self.env = {101: self.SID}
+            self.register(name="AnyFast")
+            result, out = self.reap_quietly(apply)
+            self.assertEqual(self.sent, [])
+            self.assertEqual(result, (0, 0))
+            self.assertIn("LIST(protected: #12289 session=AnyFast age=", out)
+            self.assertNotIn("CANDIDATE", out)
+
+    def test_the_tmux_session_name_alone_protects(self):
+        self.server(100)
+        self.env = {100: self.SID}
+        self.register(name="docs-work", tmux="Relay-SOP-12:@3.%3")
+        _, out = self.reap_quietly()
+        self.assertEqual(self.sent, [])
+        self.assertIn("LIST(protected: #12289 session=Relay-SOP-12", out)
+
+    def test_the_name_map_protects_a_session_that_left_the_registry(self):
+        self.server(100)
+        self.env = {100: self.SID}
+        state = self.home / ".cc-reaper" / "state"
+        state.mkdir(parents=True)
+        (state / "session-names.json").write_text(json.dumps(
+            {"version": 1, "sessions": {self.SID: {"name": "", "tmux": "infra", "last_seen": NOW - DAY}}}))
+        _, out = self.reap_quietly()
+        self.assertEqual(self.sent, [])
+        self.assertIn("LIST(protected: #12289 session=infra", out)
+
+    def test_another_name_is_still_stopped(self):
+        self.server(100)
+        self.env = {100: self.SID}
+        self.register(name="infra-tools", tmux="my-anyfast:@1.%1")
+        self.assertEqual(self.reap_quietly()[0], (1, 1))
+        self.assertEqual(self.terms(), [100, 101, 102])
+
+    def test_session_ids_that_cannot_be_read_keep_the_tree(self):
+        self.server(100)
+        self.env = None
+        result, out = self.reap_quietly()
+        self.assertEqual(self.sent, [])
+        self.assertEqual(result, (0, 0))
+        self.assertIn("the session ids could not be read", out)
+
+    def test_the_orphan_reaper_uses_this_implementation(self):
+        source = (SOURCE.parent / "orphan-process-reaper.py").read_text()
+        self.assertIn("dsr.SessionNames(", source)
+        self.assertIn("PROTECTED_SESSION = dsr.PROTECTED_SESSION", source)
 
 
 class StaleServeTest(Fixture):
