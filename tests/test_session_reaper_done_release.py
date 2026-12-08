@@ -61,12 +61,17 @@ def owed(num):
     return f"delivery #{num}: open -> agent  [d]\n  claimant: Claude Code session {SID}; the step is that session's"
 
 
+# a person's reported stop: the oracle's `-> stop` header, its `(reported)` line and a `wake:` line
+STOP = ("delivery #12000: open -> stop leo-review  [d]\n  stop: leo-review (reported)\n"
+        "  wake: Leo replies on the issue")
 BRIEF_LOOSE = (f"delivery #11371: serving-verified -> wait check-by  [d]\n"
                f"  check-by scheduled for {DUE}; the stranded-step dispatcher wakes the session then.")
 CLAIM = {"createdAt": "2027-01-14T00:00:00Z", "body": f"Claimed by claude session {SID[:8]} (kaka-10669)"}
 CHECK = {"createdAt": "2027-01-14T01:00:00Z", "body": f"check-by {DUE}: the window pass-when: green on-fail: repair"}
 ORIGIN = ("git", "-C", "/w/stima-api", "remote", "get-url", "origin")
 PR_LIST = ("gh", "pr", "list")
+PR_HEAD = ("gh", "pr", "list", "-R", REPO, "--head")
+PR_SEARCH = ("gh", "pr", "list", "-R", REPO, "--state", "open", "--search")
 
 
 def session(**kw):
@@ -90,8 +95,9 @@ class World:
     transcript. By default #11371 is a held card whose check-by is this session's own wait, proven as #12383 asks."""
 
     def __init__(self, search=(0, "false 1\n11371"), held=JSON_HELD, card="CLOSED", worktree=(), transcript=True,
-                 jsons=None, briefs=None, comments=None, gh=None, cwd=None):
+                 jsons=None, briefs=None, comments=None, gh=None, cwd=None, issues=None):
         self.search, self.card, self.worktree, self.transcript = search, card, list(worktree), transcript
+        self.issues = dict(issues or {})  # issue states this run already read (_issue_cache), by number
         self.jsons = {"11371": held, **(jsons or {})}
         self.briefs = {"11371": own_wait(), **(briefs or {})}
         self.comments = {"11371": [CLAIM, CHECK], **(comments or {})}
@@ -125,7 +131,8 @@ class World:
             mock.patch.object(reaper, "oracle_json", side_effect=self.oracle_json),
             mock.patch.object(reaper, "oracle_brief", side_effect=lambda r, n, c, at: self.briefs.get(str(n))),
             mock.patch.object(reaper, "checkby_state", return_value="CLEAR"),
-            mock.patch.object(reaper, "issue_state", return_value=self.card),
+            mock.patch.object(reaper, "issue_state", side_effect=lambda r, n: self.issues.get(str(n), self.card)),
+            mock.patch.dict(reaper._issue_cache, {(REPO, n): st for n, st in self.issues.items()}, clear=True),
             mock.patch.object(reaper, "issue_comments", side_effect=lambda r, n, c=None: self.comments.get(str(n), [])),
             mock.patch.object(reaper, "worktree_state", side_effect=self.worktree_state),
             mock.patch.object(reaper, "transcript_path", return_value=Path("/x/t.jsonl") if self.transcript else None),
@@ -174,7 +181,8 @@ class Candidates(unittest.TestCase):
 
     def test_shadow_and_apply_reach_the_same_verdict(self):
         for world in ({}, {"held": JSON_HELD_DUE}, {"briefs": {"11371": owed("11371")}}, {"search": (1, "")},
-                      {"cwd": ["uncommitted:x"]}):
+                      {"cwd": ["uncommitted:x"]},
+                      {"search": (0, "false 1\n12000"), "jsons": {"12000": JSON_HELD_CLEAR}, "briefs": {"12000": STOP}}):
             with self.subTest(world=world):
                 a, b = session(), session()
                 decide(a, **world)
@@ -197,14 +205,20 @@ class Candidates(unittest.TestCase):
         self.assertEqual(decide(s, APPLY, card="OPEN", comments={"7981": released}), [])
         self.assertIn("done_release_close", s)
 
-    def test_a_waiting_keyword_reply_with_no_open_pull_request_is_a_candidate(self):
-        # the reply states open work (`待 merge`) beside the keyword, names no issue, and no PR is open on its branch
-        text = "The fix is 待 merge by the release owner; the approval is theirs.\n\nSESSION-DONE: handed over"
-        s = session(claims=[(REPO, "7981")], owned=[wt("claude-7981-x", "claude/7981-x")], last_text=text)
+    def test_a_waiting_keyword_reply_naming_only_closed_or_merged_numbers_with_no_open_pull_request_is_a_candidate(self):
+        # the reply states open work (`待 merge`) beside the keyword; the numbers it names read closed or merged in this
+        # run's issue reads, and no pull request is open on its branch or among the ones the named numbers find
+        text = "#7981 and PR #12990 are 待 merge by the release owner; the approval is theirs.\n\nSESSION-DONE: handed over"
         gh = {ORIGIN: (0, "git@github.com:theQuert/stima-api.git\n"), PR_LIST: (0, "")}
-        keep = decide(s, search=(0, "false 0"), gh=gh)
-        self.assertEqual(keep, ["waiting-keyword"])
-        self.assertEqual(s["done_release_shadow"], {"overrode": ["waiting-keyword"], "cards": {}})
+        for mode in ("shadow", "apply"):
+            s = session(claims=[(REPO, "7981")], owned=[wt("claude-7981-x", "claude/7981-x")], last_text=text)
+            with World(search=(0, "false 0"), gh=gh, issues={"7981": "CLOSED", "12990": "MERGED"}) as w:
+                keep = reaper.decide(s, dict(LIVE, DONE_RELEASE=mode), NOW)
+            self.assertEqual(keep, ["waiting-keyword"] if mode == "shadow" else [], mode)
+            self.assertEqual(s.get("done_release_shadow") or s.get("done_release_close"),
+                             {"overrode": ["waiting-keyword"], "cards": {}}, mode)
+            self.assertEqual(sorted(c[c.index("--search") + 1] for c in w.calls if "--search" in c),
+                             ["12990 in:title,body", "7981 in:title,body"])
 
     def test_the_default_mode_is_shadow_and_the_grace_is_thirty_minutes(self):
         self.assertEqual(reaper.DEFAULTS["DONE_RELEASE"], "shadow")
@@ -287,10 +301,10 @@ class Unknowns(unittest.TestCase):
         self.assertEqual(sorted(s["held_cards"]), ["11371", "11372"])
 
     def test_check_by_unknown_is_never_soft(self):
-        self.assertFalse(reaper._done_release_soft("check-by-unknown", session(), LIVE))
+        self.assertFalse("check-by-unknown".startswith(reaper.DONE_RELEASE_SOFT))
         for k in ("card-unknown:#1", "held-unknown:#1", "open-pr-unknown:x", "issue-unknown:#1", "claim-unknown",
-                  "unchecked:x", "open-pr:r#1", "owed-step:#1"):
-            self.assertFalse(reaper._done_release_soft(k, session(), LIVE), k)
+                  "unchecked:x", "open-pr:r#1", "owed-step:#1", "waiting", "named-none", "named-unread:#1"):
+            self.assertFalse(k.startswith(reaper.DONE_RELEASE_SOFT), k)
 
 
 class OpenHeldCards(unittest.TestCase):
@@ -383,26 +397,59 @@ class Kept(unittest.TestCase):
                 self.assertKept(session(tmux="sub-cost-1129", name="sub-cost-1129", last_text=text + "\n\n" + DONE),
                                 "waiting")
 
-    def test_the_waiting_rule_reads_the_done_line_and_the_question_marks(self):
-        s = session()
-        self.assertTrue(reaper._waiting_soft(dict(s, last_text="All shipped.\n\nSESSION-DONE: the approval is Leo's"), LIVE))
-        self.assertFalse(reaper._waiting_soft(dict(s, last_text="Awaiting approval.\n\n" + DONE), LIVE))
-        self.assertFalse(reaper._waiting_soft(dict(s, last_text="Merge it now?\n\nSESSION-DONE: approval asked"), LIVE))
-        self.assertFalse(reaper._waiting_soft(dict(s, last_text="要合併嗎？\n\nSESSION-DONE: 授權 asked"), LIVE))
-        self.assertFalse(reaper._waiting_soft(dict(s, last_text="請確認\nSESSION-DONE: x"), dict(LIVE)))
-        self.assertTrue(reaper._done_release_soft("waiting", dict(s, last_text="x\n\nSESSION-DONE: 等你 later"), LIVE))
-        self.assertFalse(reaper._done_release_soft("waiting", dict(s, asking=True, last_text="x\n\nSESSION-DONE: ok"), LIVE))
+    def test_a_waiting_keep_always_keeps(self):
+        # N1: decide() gives `waiting` only for a pane question or a keyword outside the SESSION-DONE lines, so it is
+        # never soft; a keyword inside the SESSION-DONE line gives no `waiting` keep at all
+        self.assertFalse("waiting".startswith(reaper.DONE_RELEASE_SOFT))
+        for text in ("Awaiting approval.\n\n" + DONE, "Please approve the deploy?\n\n" + DONE, "請確認\nSESSION-DONE: x"):
+            with self.subTest(text=text):
+                self.assertKept(session(last_text=text), "waiting")
+                self.assertKept(session(last_text=text, idle_min=45.0, text_at=NOW - 45 * 60), "waiting")
+        for text in ("All shipped.\n\nSESSION-DONE: the approval is Leo's", "x\n\nSESSION-DONE: 等你 later"):
+            with self.subTest(text=text):
+                s = session(last_text=text)
+                self.assertEqual(decide(s, APPLY), [])
+                self.assertEqual(s["done_release_close"]["overrode"], ["check-by-open"])
 
     def test_a_waiting_keyword_reply_that_names_an_open_or_unknown_pull_request(self):
-        text = "PR #12999 is open and needs your approval to merge.\n\nSESSION-DONE: handed over"
+        text = "The follow-up for #7981 is 待 merge and needs your approval.\n\nSESSION-DONE: handed over"
         s = session(claims=[(REPO, "7981")], owned=[wt("claude-7981-x", "claude/7981-x")], last_text=text)
+        world = {"search": (0, "false 0"), "issues": {"7981": "CLOSED"}}
         origin = {ORIGIN: (0, "git@github.com:theQuert/stima-api.git\n")}
-        self.assertKept(s, "open-pr:theQuert/stima-api#12999", search=(0, "false 0"), gh={**origin, PR_LIST: (0, "12999\n")})
-        self.assertKept(s, "open-pr-unknown:", search=(0, "false 0"), gh={**origin, PR_LIST: (1, "")})
-        # no PR on its branch, but the reply names #12999: the named read cannot place it, so it keeps
-        self.assertKept(s, "open-pr-unknown:no-worktree", search=(0, "false 0"), gh={**origin, PR_LIST: (0, "")})
+        # on its own branch, open or unknown
+        self.assertKept(s, "open-pr:theQuert/stima-api#12999", gh={**origin, PR_HEAD: (0, "12999\n")}, **world)
+        self.assertKept(s, "open-pr-unknown:claude/7981-x", gh={**origin, PR_HEAD: (1, "")}, **world)
+        # on another branch, found by the search on the named number, or that search failed
+        self.assertKept(s, "open-pr:theQuert/stima-api#12999",
+                        gh={**origin, PR_HEAD: (0, ""), PR_SEARCH: (0, "12999\n")}, **world)
+        self.assertKept(s, "open-pr-unknown:#7981", gh={**origin, PR_HEAD: (0, ""), PR_SEARCH: (1, "")}, **world)
         s = session(claims=[(REPO, "7981")], owned=[], last_text=text)
-        self.assertKept(s, "open-pr", search=(0, "false 0"), gh={PR_LIST: (0, "12999\n")})
+        self.assertKept(s, "open-pr:theQuert/stima-api#12999", gh={PR_SEARCH: (0, "12999\n")}, **world)
+
+    def test_a_waiting_keyword_reply_naming_no_number_or_one_not_closed(self):
+        # N3: `待 merge` naming no number may mean a pull request on a branch it no longer owns (#12999 here), which no
+        # read of its own branches can see: it keeps, and nothing searches for it
+        gh = {ORIGIN: (0, "git@github.com:theQuert/stima-api.git\n"), PR_HEAD: (0, ""), PR_SEARCH: (0, "12999\n")}
+        own = {"claims": [(REPO, "7981")], "owned": [wt("claude-7981-x", "claude/7981-x")]}
+        no_number = "Leo's approval is recorded; the follow-up fix is 待 merge.\n\nSESSION-DONE: handed over"
+        for idle in (45.0, 836.0):
+            with self.subTest(idle=idle):
+                self.assertKept(session(last_text=no_number, idle_min=idle, text_at=NOW - idle * 60, **own), "named-none",
+                                search=(0, "false 0"), gh=gh, issues={"7981": "CLOSED"})
+        named = "The follow-up #12990 is 待 merge and needs your approval.\n\nSESSION-DONE: handed over"
+        for issues, why in (({}, "named-unread:#12990"), ({"12990": "OPEN"}, "named-open:#12990"),
+                            ({"12990": "UNKNOWN"}, "named-unknown:#12990")):
+            with self.subTest(issues=issues):
+                self.assertKept(session(last_text=named, **own), why, search=(0, "false 0"), gh=gh, card="CLOSED",
+                                issues=issues)
+        # a number this run did not read is never read now: the release makes no issue read of its own
+        s = session(last_text=named, **own)
+        with World(search=(0, "false 0"), gh=gh) as w, \
+             mock.patch.object(reaper, "issue_state", side_effect=AssertionError("an issue read")), \
+             mock.patch.object(reaper, "claim_card_state", return_value="closed"):
+            reaper.decide(s, APPLY, NOW)
+        self.assertEqual(s["done_release_held"], ["named-unread:#12990"])
+        self.assertFalse([c for c in w.calls if c[:3] == ["gh", "pr", "list"]])
 
     def test_a_running_shell_a_loop_a_scheduled_task_a_subagent_or_an_unread_transcript(self):
         for kw, why in (({"bg_shells": [901]}, "shell-child"), ({"loop": True}, "loop-pending"),
@@ -426,6 +473,31 @@ class Kept(unittest.TestCase):
 
     def test_a_held_card_whose_step_is_owed_or_unknown(self):
         self.assertKept(session(), "held-unknown:#11371", held=JSON_HELD_CLEAR)
+
+    def test_a_clear_held_card_keeps_the_judgement_decide_gives_it_at_every_idle_time(self):
+        # R1: a person's reported stop on a CLEAR held card is `held-unknown:#12000` to decide() past IDLE_MINUTES
+        # under ORACLE_NOT_MINE=shadow; the release keeps it at 45 minutes too, in both modes
+        world = {"search": (0, "false 1\n12000"), "jsons": {"12000": JSON_HELD_CLEAR}, "briefs": {"12000": STOP}}
+        for idle in (45.0, 836.0):
+            with self.subTest(idle=idle):
+                self.assertKept(session(idle_min=idle, text_at=NOW - idle * 60), "held-unknown:#12000", **world)
+        s = session(idle_min=45.0, text_at=NOW - 45 * 60)
+        decide(s, APPLY, **world)
+        self.assertEqual(s["done_release_held"], ["held-unknown:#12000"])
+        # under a conf whose ORACLE_NOT_MINE is apply, decide() ends the stop past IDLE_MINUTES and so does the release
+        cfg = dict(APPLY, ORACLE_NOT_MINE="apply")
+        s = session(idle_min=45.0, text_at=NOW - 45 * 60)
+        self.assertEqual(decide(s, cfg, **world), [])
+        self.assertIn("done_release_close", s)
+        s = session()
+        self.assertEqual(decide(s, cfg, **world), [])
+        self.assertIn("12000", s["held_cards"])
+        # and the release still ends one OPEN card proven its own wait on a check-by still ahead
+        for idle in (45.0, 836.0):
+            s = session(idle_min=idle, text_at=NOW - idle * 60)
+            self.assertEqual(decide(s, APPLY), [], idle)
+            self.assertNotIn("done_release_held", s)
+            self.assertEqual(list(s["held_cards"]), ["11371"])
 
     def test_a_held_keep_found_only_by_the_release_itself(self):
         # under the idle threshold decide() reads no held card; the release reads them, and their keeps stand
@@ -502,10 +574,27 @@ class Pinned(unittest.TestCase):
                 decide(t, cfg, search=(0, "false 0"))
                 self.assertTrue(candidate(t))  # the same session under an empty NEVER_CLOSE: only the name keeps it
 
-    def test_an_unknown_or_unread_held_read_keeps_even_when_held_gate_returns_no_keep(self):
-        # F1, F2: the release checks the read itself, not only held_gate()'s summary of it
-        for held, why in (((["OPEN", "UNKNOWN"], {"11371": "OPEN"}, [None], []), "check-by-unknown"),
-                          ((["OPEN"], {"11371": "OPEN"}, [None], ["12000"]), "held-unread:#12000"),
+    def test_an_unread_held_read_keeps_through_a_real_read(self):
+        # N2: #11371 is an own wait whose oracle also has a due check, so the first read ends there without a resume;
+        # held_gate() ends #11371 and asks nothing of #12000, an owed step: only the unread guard keeps it
+        world = {"search": (0, "false 2\n11371\n12000"),
+                 "jsons": {"11371": dict(JSON_HELD, due_check="2027-01-10T00:00:00Z"), "12000": JSON_HELD_CLEAR},
+                 "briefs": {"12000": owed("12000")}}
+        for idle in (45.0, 836.0):
+            for mode in ("shadow", "apply"):
+                with self.subTest(idle=idle, mode=mode):
+                    s = session(idle_min=idle, text_at=NOW - idle * 60)
+                    with World(**world) as w:
+                        keep = reaper.decide(s, dict(LIVE, DONE_RELEASE=mode), NOW)
+                    self.assertTrue(keep)
+                    self.assertFalse(candidate(s))
+                    self.assertEqual(s["done_release_held"], ["held-unread:#12000"])
+                    self.assertNotIn("12000", w.oracle_reads)
+
+    def test_an_unread_held_read_keeps_even_when_held_gate_returns_no_keep(self):
+        # F2: the release checks the read itself, not only held_gate()'s summary of it (an UNKNOWN in the read is
+        # always a held_gate() keep, check-by-open or check-by-unknown, so there is no separate check for it)
+        for held, why in (((["OPEN"], {"11371": "OPEN"}, [None], ["12000"]), "held-unread:#12000"),
                           ((["OPEN"], {"11371": "OPEN"}, [(["11371", "12000"], 1, [SID])], []), "held-unread:resume")):
             with self.subTest(why=why):
                 s = session(idle_min=45.0, text_at=NOW - 45 * 60, _held=held)

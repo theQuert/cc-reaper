@@ -36,14 +36,18 @@ an interactive session that meets every one of these (done_release_keeps(), done
   1. idle at least DONE_RELEASE_MINUTES, its newest reply written after its last prompt and ending on a `SESSION-DONE:`
      line (`SESSION-STATE: IDLE_NO_WORK` is not one), with no `BLOCKED:#N` in it, and its transcript on disk;
   2. not a name the floor, NEVER_CLOSE or PROTECT holds;
-  3. kept only by `idle:`, `check-by-open`, `waiting-keyword`, or a `waiting` that is no pane question and whose
-     WAITING_RE hits all lie in the SESSION-DONE line, with no other line of the reply ending on `?` or `？`;
+  3. kept only by `idle:`, `check-by-open` or `waiting-keyword` (a `waiting` keep, a question on the pane or a
+     keyword outside the SESSION-DONE line, always keeps it);
   4. every branch claim's card reads closed, released or none (open or unknown keeps it);
   5. its cwd, when not a worktree it owns, has no uncommitted, unpushed or unchecked work;
-  6. for `waiting-keyword`, no open or unknown pull request on its branches or on the issues the reply names;
+  6. for `waiting-keyword`, the reply names at least one `#N`, each reads closed or merged in this run's issue reads
+     (a number not read this run keeps it: no new read), and no pull request is open or unknown on its branches or
+     among the open ones the named numbers find;
   7. every card it holds by comment read to the end with no UNKNOWN (a failed or incomplete search, an unreadable
-     oracle, the HELD_LOOKUPS cap), no owed or unknown step, and each open one proven this session's own wait on a
-     check-by still ahead (ORACLE_NOT_MINE's judgement, stima-api#12383, applied in every DONE_RELEASE mode).
+     oracle, the HELD_LOOKUPS cap), no owed or unknown step, each OPEN one proven this session's own wait on a
+     check-by still ahead (ORACLE_NOT_MINE's judgement, stima-api#12383, applied to the OPEN cards in every
+     DONE_RELEASE mode), and each CLEAR one ended by the judgement the conf's ORACLE_NOT_MINE gives it, as decide()
+     itself judges it past IDLE_MINUTES.
 Shadow evaluates exactly what apply runs and records it; apply closes, and the held cards get a not-mine comment, never
 a release, so the dispatcher resumes the session at its check-by. Its clean rounds are counted and reported, and only a
 pull request promotes it (PR_ONLY_SOURCES). The names `anyfast*`, `infra` and `relay-sop-*` are never closed by any path
@@ -111,11 +115,11 @@ DEFAULTS = {
     "DONE_GRACE": "off",
     "DONE_GRACE_MINUTES": "5",
     # stima-api#12453: a session whose newest reply ends on `SESSION-DONE:` and that has been idle DONE_RELEASE_MINUTES
-    # closes although `check-by-open` (each open held card proven its own wait) or a `waiting-keyword` with no open pull
-    # request keeps it, once nothing of its own is open or unknown (the module docstring lists every condition). The
-    # card it holds by comment is commented not-mine and never released, so the dispatcher resumes the session at its
-    # check-by. `shadow` reports `would-close: done release (shadow)`; `apply` closes; `off` neither. Promoted to
-    # `apply` by a pull request only.
+    # closes although `check-by-open` (each open held card proven its own wait) or a `waiting-keyword` whose named
+    # issues read closed or merged with no open pull request keeps it, once nothing of its own is open or unknown (the
+    # module docstring lists every condition; a `waiting` keep always keeps). The card it holds by comment is
+    # commented not-mine and never released, so the dispatcher resumes the session at its check-by. `shadow` reports
+    # `would-close: done release (shadow)`; `apply` closes; `off` neither. Promoted to `apply` by a pull request only.
     "DONE_RELEASE": "shadow",
     "DONE_RELEASE_MINUTES": "30",
     # Space- or comma-separated pids: a session whose process tree holds one is kept (`never-kill:<pid>`) and its
@@ -1629,32 +1633,37 @@ def held_copy(held):
     return list(states), dict(found), [resume[0]], list(left)
 
 
-def held_gate(s, cfg, at, mine):
+def held_gate(s, cfg, at, mine, open_apply=False):
     """Keep reasons from the open CHECKBY_REPO cards the oracle names this session claimant of, whatever its branches
     say (stima-api#12205: autoscale-7981 was closed on its branch claim #7981, another session's step, while its
     comment-only claim #12165 had a check-by pending). One held_checkbys() search per session (kept on s["_held"], so the
     shadow trials and confirm_close() do not search again). A pending or due check-by is `check-by-open`, a search or
     oracle that cannot say is `check-by-unknown`; a CLEAR card not already a branch claim keeps the session unless
     claim_class() reads its step ended (`owed-step:#N`, else `held-unknown:#N`). The ended ones go to s["held_cards"]:
-    a close comments on them and never releases them, so the stranded-step dispatcher can resume this session."""
+    a close comments on them and never releases them, so the stranded-step dispatcher can resume this session.
+    `open_apply` (done_release_held(), stima-api#12453): the OPEN cards are judged as under ORACLE_NOT_MINE=apply
+    whatever the conf says; a CLEAR card keeps the judgement the conf gives it, so a person's reported stop the conf
+    does not end stays `held-unknown:#N` at every idle time."""
     states, found, resume, left = held_search(s, cfg, at)
     repo, keep, cards, verdict = cfg["CHECKBY_REPO"], [], {}, {}
+    open_cfg = dict(cfg, ORACLE_NOT_MINE="apply") if open_apply else cfg
 
-    def cls_of(n):
-        if n not in verdict:
-            verdict[n] = claim_class(oracle_brief(repo, n, cfg, at), repo, n, s, at, mine, cfg)[0]
-        return verdict[n]
+    def cls_of(n, c=cfg):
+        key = (n, c.get("ORACLE_NOT_MINE"))
+        if key not in verdict:
+            verdict[key] = claim_class(oracle_brief(repo, n, cfg, at), repo, n, s, at, mine, c)[0]
+        return verdict[key]
 
     def waits_own(n):
         # stima-api#12383: an OPEN card ends only through claim_class()'s not-mine wait (wait_bound() proved the
         # check-by this session's own, still ahead), never on classify_claim()'s owner line, which reads no check-by
-        return cls_of(n) == "ended" and n in (s.get("oracle_not_mine") or {})
+        return cls_of(n, open_cfg) == "ended" and n in (s.get("oracle_not_mine") or {})
 
     # stima-api#12377: a card whose check-by is pending is asked claim_class() too, but only under apply (the shadow
     # trial calls it so, and no read is spent otherwise): ended when the oracle's step is a wait on a check-by this
     # session posted itself, still ahead. Any other OPEN card keeps the session, as does every one in a mode that
     # does not ask; an OPEN card whose check-by is ahead ended the reads early, so they go on past it while it is ended.
-    asked = cfg.get("ORACLE_NOT_MINE") == "apply"
+    asked = open_cfg.get("ORACLE_NOT_MINE") == "apply"
     if asked and resume[0] and all(waits_own(n) for n, st in found.items() if st == "OPEN"):
         nums, start, owners = resume[0]
         resume[0] = None
@@ -1841,28 +1850,40 @@ def state_keeps(s, cfg, keep, now=None):
 
 
 # stima-api#12453: the keeps a done session may be released through, and the only ones: `idle:` (the grace replaces the
-# idle wait) and `check-by-open` (only once every held card is proven this session's own wait, done_release_held()).
-# `waiting` and `waiting-keyword` are judged by _done_release_soft(). Every other keep stands, every unknown included
-# (`check-by-unknown`, `card-unknown:`, `held-unknown:`, `open-pr-unknown:`, `unchecked:`), as do uncommitted:,
-# unpushed:, shell-child, loop-pending, scheduled-task, subagent-active, status:, transcript-unread, owed-step:,
-# card-open:, open-pr:, protected, never-kill:, routed: and handoff-...
-DONE_RELEASE_SOFT = ("idle:", "check-by-open")
+# idle wait), `check-by-open` (only once every held card is proven this session's own wait, done_release_held()) and
+# `waiting-keyword` (only once waiting_keyword_keeps() finds nothing). A `waiting` keep always keeps: _decide() gives it
+# for a question on the pane or a WAITING_RE hit outside the SESSION-DONE lines, both a person's turn. Every other keep
+# stands, every unknown included (`check-by-unknown`, `card-unknown:`, `held-unknown:`, `open-pr-unknown:`,
+# `unchecked:`), as do uncommitted:, unpushed:, shell-child, loop-pending, scheduled-task, subagent-active, status:,
+# transcript-unread, owed-step:, card-open:, open-pr:, protected, never-kill:, routed: and handoff-...
+DONE_RELEASE_SOFT = ("idle:", "check-by-open", "waiting-keyword")
 DONE_RELEASE_NOTE = "done release: SESSION-DONE with nothing of its own open; its check-by wakes a session"
-QUESTION_ENDS = ("?", "？")
 
 
-def _waiting_soft(s, cfg):
-    """A `waiting` keep from the keyword is soft only when every WAITING_RE hit of the reply lies in its closing
-    `SESSION-DONE:` line and no other line of the reply ends on `?` or `？` (a question to a person keeps it)."""
-    lines = [ln for ln in (s.get("last_text") or "").splitlines() if ln.strip()]
-    rx, rest = waiting_re(cfg), lines[:-1]
-    return bool(lines) and not any(rx.search(ln) or ln.rstrip().endswith(QUESTION_ENDS) for ln in rest)
-
-
-def _done_release_soft(k, s, cfg):
-    if k == "waiting":
-        return not s["asking"] and _waiting_soft(s, cfg)
-    return k == "waiting-keyword" or k.startswith(DONE_RELEASE_SOFT)
+def waiting_keyword_keeps(s, cfg):
+    """Why a `waiting-keyword` reply (it states open work beside the keyword) keeps a done session, else []
+    (stima-api#12453). The reply names at least one `#N` (`named-none`); each named number reads CLOSED or MERGED from
+    the issue states this run already read (`named-open:#N`, `named-unknown:#N`; one no read of this run covered is
+    `named-unread:#N`, never a new read: the sweep reads every claimed card, so the session's own cards are there); no
+    pull request is open or unknown on its branches (open_prs()); and the open pull request search on the named numbers
+    (named_pr_search(), the first NAMED_PR_LOOKUPS of them) finds none, with every search answered (`open-pr-unknown:#N`
+    for a failed one or one past the cap)."""
+    repo = cfg.get("CHECKBY_REPO") or ""
+    named = list(dict.fromkeys(NAMED_RE.findall(s.get("last_text") or "")))
+    if not named or not repo:
+        return ["named-none"]
+    keep = []
+    for n in named:
+        state = issue_state(repo, n) if (repo, n) in _issue_cache else None
+        if state not in ("CLOSED", "MERGED"):
+            keep.append(f"named-{'unread' if state is None else 'open' if state == 'OPEN' else 'unknown'}:#{n}")
+    if keep:
+        return keep
+    keep = [k for k in open_prs(s) if k.startswith(("open-pr:", "open-pr-unknown:"))]
+    if keep:
+        return keep
+    hits, failed = named_pr_search(repo, named[:NAMED_PR_LOOKUPS])
+    return hits + [f"open-pr-unknown:#{n}" for n in (*failed, *named[NAMED_PR_LOOKUPS:])]
 
 
 def done_release_held(s, cfg, keep, at):
@@ -1870,12 +1891,13 @@ def done_release_held(s, cfg, keep, at):
     done_release_keeps() passed; `why` empty means it may be released. In this order, stopping at the first that keeps:
     every branch claim's card reads closed, released or none (`card-open:#N`, `card-unknown:#N`); the cwd, when it is
     not a worktree the session owns, has no uncommitted, unpushed or unchecked work (worktree_state(), as
-    waiting_keeps() and shadow_verdict() read it); a `waiting-keyword` keep (the reply states open work) has no open or
-    unknown pull request on the session's branches (open_prs()) or on the issues it names (named_open_prs(), run for a
-    session without a worktree or a reply naming `#N`); and the held cards, judged by held_gate() on a copy under
-    ORACLE_NOT_MINE=apply whatever the conf says (stima-api#12383: an open card ends only on proof that the wait is this
-    session's own), leave no keep, no UNKNOWN and no card unread (`held-unread:`). The held search is the sweep's own
-    (held_search(): none when held_gate() already ran on the session, else one)."""
+    waiting_keeps() and shadow_verdict() read it); a `waiting-keyword` keep (the reply states open work) passes
+    waiting_keyword_keeps(); and the held cards, judged by held_gate() on a copy with its OPEN cards under the
+    ORACLE_NOT_MINE=apply judgement whatever the conf says (stima-api#12383: an open card ends only on proof that the
+    wait is this session's own) and its CLEAR cards under the conf's (`open_apply`), leave no keep and no card unread
+    (`held-unread:`: an OPEN card with a due check ended the first read, so the cards after it were never asked). An
+    UNKNOWN in the read is always a held_gate() keep (`check-by-open` or `check-by-unknown`). The held search is the
+    sweep's own (held_search(): none when held_gate() already ran on the session, else one)."""
     for r, n in s["claims"]:
         card = claim_card_state(r, n, s["sid"], cfg)
         if card not in ("closed", "released", "none"):
@@ -1887,21 +1909,16 @@ def done_release_held(s, cfg, keep, at):
         if dirty:
             return dirty, {}
     if "waiting-keyword" in keep:
-        prs = open_prs(s) if s["owned"] else []
-        if not s["owned"] or NAMED_RE.search(s.get("last_text") or ""):
-            prs += named_open_prs(s, cfg)
-        prs = [k for k in prs if k.startswith(("open-pr:", "open-pr-unknown:"))]
-        if prs:
-            return prs, {}
+        named = waiting_keyword_keeps(s, cfg)
+        if named:
+            return named, {}
     trial = dict(s, oracle_not_mine={}, _held=held_copy(held_search(s, cfg, at)))
     trial.pop("held_states", None)
     trial.pop("held_cards", None)
-    extra = held_gate(trial, dict(cfg, ORACLE_NOT_MINE="apply"), at, [w["marker"] for w in s["owned"] if w.get("marker")])
+    extra = held_gate(trial, cfg, at, [w["marker"] for w in s["owned"] if w.get("marker")], open_apply=True)
     states, found, resume, left = trial["_held"]
     if extra:
         return extra, {}
-    if "UNKNOWN" in states:
-        return ["check-by-unknown"], {}
     if resume[0] or left:
         return ["held-unread:" + (",".join(f"#{n}" for n in left) or "resume")], {}
     cards = {n: DONE_RELEASE_NOTE for n in found}
@@ -1917,11 +1934,12 @@ def done_release_keeps(s, cfg, keep, now=None):
       IDLE_NO_WORK` is not one);
     - not a name the floor, NEVER_CLOSE or PROTECT holds, no `BLOCKED:#N` in the reply, its transcript on disk (the
       dispatcher resumes it from there);
-    - every keep is `idle:`, `check-by-open`, `waiting-keyword`, or a `waiting` that is no pane question
-      (s["asking"]), whose WAITING_RE hits all lie in the SESSION-DONE line, and beside which no line ends on `?`;
+    - every keep is `idle:`, `check-by-open` or `waiting-keyword` (DONE_RELEASE_SOFT; a `waiting` keep always keeps);
     - done_release_held() leaves nothing: branch cards closed, released or none; a clean cwd; for `waiting-keyword`
-      no open or unknown pull request; the held cards all read to the end, none UNKNOWN, and each open one proven
-      this session's own wait (ORACLE_NOT_MINE's judgement, applied here in every mode).
+      at least one named `#N`, every named one closed or merged in this run's reads, and no open or unknown pull
+      request; the held cards all read to the end, none UNKNOWN, each OPEN one proven this session's own wait
+      (ORACLE_NOT_MINE's judgement, applied to the OPEN cards in every mode) and each CLEAR one ended under the conf's
+      own ORACLE_NOT_MINE, as decide() judges it past IDLE_MINUTES.
     The same function decides in both modes: `apply` clears the keeps and puts the held cards in s["held_cards"], so
     the close comments on them not-mine and never releases them; `shadow` records the same verdict in
     s["done_release_shadow"]. A session it keeps has the reason in s["done_release_held"]. Any error keeps the session
@@ -1935,7 +1953,7 @@ def done_release_keeps(s, cfg, keep, now=None):
         names = [n for n in (s.get("tmux"), s.get("name")) if n]
         if (s.get("kind") == "bg" or s["status"] != "idle" or s["idle_min"] < minutes or not _ends_on(s, DONE_RE)
                 or never_close(s, cfg) or protected(cfg, *names) or BLOCKED_RE.search(s["last_text"])
-                or not transcript_path(s["sid"]) or not all(_done_release_soft(k, s, cfg) for k in keep)):
+                or not transcript_path(s["sid"]) or not all(k.startswith(DONE_RELEASE_SOFT) for k in keep)):
             return keep
         why, cards = done_release_held(s, cfg, keep, at)
         if why:
@@ -2336,8 +2354,17 @@ def named_open_prs(s, cfg, limit=NAMED_PR_LOOKUPS):
             named.append(n)
     if not named or not repo:
         return ["open-pr-unknown:no-worktree"]
-    hits, failed = [], False
-    for n in named[:limit]:
+    hits, failed = named_pr_search(repo, named[:limit])
+    # ponytail: no hit keeps the unknown label, so this change never opens a new close path; a PR on an issue the
+    # session does not name stays invisible here
+    return hits + (["open-pr-unknown:no-worktree"] if failed or not hits else [])
+
+
+def named_pr_search(repo, named):
+    """(`open-pr:<repo>#N` per open pull request whose title or body names one of `named`, the numbers whose search
+    failed): one `gh pr list --search` per number and run, cached."""
+    hits, failed = [], []
+    for n in named:
         key = ("named", repo, n)
         if key not in _pr_cache:
             rc, txt = run(["gh", "pr", "list", "-R", repo, "--state", "open", "--search", f"{n} in:title,body",
@@ -2345,12 +2372,10 @@ def named_open_prs(s, cfg, limit=NAMED_PR_LOOKUPS):
             _pr_cache[key] = txt.split() if rc == 0 else None
         nums = _pr_cache[key]
         if nums is None:
-            failed = True
+            failed.append(n)
         else:
             hits += [f"open-pr:{repo}#{num}" for num in nums if f"open-pr:{repo}#{num}" not in hits]
-    # ponytail: no hit keeps the unknown label, so this change never opens a new close path; a PR on an issue the
-    # session does not name stays invisible here
-    return hits + (["open-pr-unknown:no-worktree"] if failed or not hits else [])
+    return hits, failed
 
 
 def idle_threshold(s, cfg):
