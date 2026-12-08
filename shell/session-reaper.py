@@ -30,6 +30,13 @@ stima-api#11279: /rename and /remote-control no longer move the idle clock or vo
 bare shell of an `exiting` record whose comment never confirms is closed; a slow oracle stops at
 ORACLE_DEADLINE_SECONDS; background `loop #N` sessions have their own path (BG_STOP); every round reports each close
 path's mode and candidates, and alerts when finished sessions stay alive or a shadow path keeps finding candidates.
+
+stima-api#12453: DONE_RELEASE (off | shadow | apply, default shadow; DONE_RELEASE_MINUTES, default 30) closes a session
+whose newest reply ends on `SESSION-DONE:` although a `waiting` keyword on that reply, a check-by or an unreadable
+check-by keeps it, once every branch claim's card is closed or released and no unsaved or running work, pane question or
+handoff remains (done_release_keeps()); a card it holds by comment gets a not-mine comment, never a release. The names
+`anyfast*`, `infra` and `relay-sop-*` are never closed by any path (NAME_FLOOR, stima-api#12289). sessions.json carries a
+`done_held` list of the sessions alive past their SESSION-DONE (done_held_rows()).
 """
 
 import argparse
@@ -91,6 +98,13 @@ DEFAULTS = {
     # `shadow` reports `would-close: done grace (shadow)` and closes nothing; `apply` uses it; `off` neither.
     "DONE_GRACE": "off",
     "DONE_GRACE_MINUTES": "5",
+    # stima-api#12453: a session whose newest reply ends on `SESSION-DONE:` and that has been idle DONE_RELEASE_MINUTES
+    # closes although a `waiting` keyword on that reply, a check-by or an unreadable check-by keeps it, once nothing of
+    # its own is open: no unsaved or running work, no pane question, every branch claim's card closed or released. The
+    # card it holds by comment is commented not-mine and never released, so the dispatcher resumes the session at its
+    # check-by. `shadow` reports `would-close: done release (shadow)`; `apply` closes; `off` neither.
+    "DONE_RELEASE": "shadow",
+    "DONE_RELEASE_MINUTES": "30",
     # Space- or comma-separated pids: a session whose process tree holds one is kept (`never-kill:<pid>`) and its
     # pane is never killed. The environment variable of the same name wins over this value.
     "CC_NEVER_KILL_PIDS": "70987 4565",
@@ -864,7 +878,7 @@ def claim_class(brief, repo, num, s, at, mine, cfg):
     if cls == "unknown" and cfg.get("ORACLE_NOT_MINE") == "apply":
         names = [n for n in (s["tmux"], s.get("name")) if n]
         nm = oracle_not_mine(brief)
-        if not nm or any(fnmatch.fnmatch(n.lower(), p.lower()) for p in cfg["NEVER_CLOSE"].split() for n in names):
+        if not nm or name_hit(never_patterns(cfg), names):
             return cls, overdue
         kind, why, due = nm
         if kind == "stop" and checkby_state(repo, num, cfg) != "CLEAR":
@@ -1490,8 +1504,22 @@ def write_done_markers(cfg, sessions, now, skipped=None):
     return written
 
 
+# stima-api#12289 (Leo): AnyFast, infra, anyfast-pricing and relay-sop-N are never closed by any path. These patterns are
+# added to PROTECT and NEVER_CLOSE wherever either is read, so no conf value (the live `NEVER_CLOSE=` is empty) removes
+# them. `infra` is an exact name: `infra-tools` is not covered by it.
+NAME_FLOOR = ("anyfast*", "infra", "relay-sop-*")
+
+
+def name_hit(patterns, names):
+    return any(fnmatch.fnmatch(n.lower(), p.lower()) for p in patterns for n in names if n)
+
+
+def never_patterns(cfg):
+    return [*cfg["NEVER_CLOSE"].split(), *NAME_FLOOR]
+
+
 def protected(cfg, *names):
-    return any(fnmatch.fnmatch(n.lower(), p.lower()) for p in cfg["PROTECT"].split() for n in names if n)
+    return name_hit([*cfg["PROTECT"].split(), *NAME_FLOOR], names)
 
 
 HELD_LOOKUPS = 20  # oracle reads one claim-less session may cost before the reaper stops asking and keeps it
@@ -1688,7 +1716,7 @@ def decide(s, cfg, now=None):
                 s["oracle_not_mine_shadow"] = dict(trial["oracle_not_mine"])
         except Exception as e:  # a report-only trial must not turn a kept session into an error
             s["oracle_not_mine_error"] = f"{type(e).__name__}: {e}"
-    return state_keeps(s, cfg, keep, now)
+    return done_release_keeps(s, cfg, state_keeps(s, cfg, keep, now), now)
 
 
 # Keep reasons the session's state (session_state.py, stima-api #7061) may answer. A DONE state releases a session
@@ -1701,7 +1729,7 @@ STATE_SOFT = ("claim-unknown", "issue-unknown:", "issue-open:", "check-by-", "op
 # Each shadow source has its own clean-round counter and flips only its own flag (stima-api #7061 review, finding 9).
 # stima-api#11279: DONE_GRACE, BARE_TMUX and BG_STOP had no counter, so nothing could ever promote them. The first three
 # are kept sessions (keyed by session id); BARE_TMUX (tmux session id) and BG_STOP (daemon short id) are passed in.
-SHADOW_SOURCES = ("STATE_DONE", "ORACLE_NOT_MINE", "DONE_GRACE", "BARE_TMUX", "BG_STOP")
+SHADOW_SOURCES = ("STATE_DONE", "ORACLE_NOT_MINE", "DONE_GRACE", "DONE_RELEASE", "BARE_TMUX", "BG_STOP")
 # stima-api#12383: a not-mine candidate stays idle until its check-by by design, so a clean streak verifies nothing
 PR_ONLY_SOURCES = ("ORACLE_NOT_MINE",)
 EXTERNAL_SOURCES = ("BARE_TMUX", "BG_STOP")
@@ -1717,7 +1745,7 @@ def state_column(s):
 
 def never_close(s, cfg):
     names = [n for n in (s.get("tmux"), s.get("name")) if n]
-    return any(fnmatch.fnmatch(n.lower(), p.lower()) for p in cfg["NEVER_CLOSE"].split() for n in names)
+    return name_hit(never_patterns(cfg), names)
 
 
 def state_gates(s, cfg, keep, now):
@@ -1778,6 +1806,62 @@ def state_keeps(s, cfg, keep, now=None):
         return keep
 
 
+# stima-api#12453: keeps a done session may be released through. `waiting` only from the keyword on its own reply (a
+# pane question, s["asking"], is a person waiting), the claim and check-by keeps (STATE_SOFT), and `idle:` (the grace
+# replaces the idle wait). Every other keep (uncommitted:, unpushed:, shell-child, loop-pending, scheduled-task,
+# subagent-active, status:, transcript-unread, owed-step:, card-open:, held-unknown:, protected, never-kill:, routed:,
+# handoff-...) stands.
+DONE_RELEASE_SOFT = ("idle:", "waiting-keyword", "claim-unknown", *STATE_SOFT)
+DONE_RELEASE_NOTE = "done release: SESSION-DONE with nothing of its own open; its check-by wakes a session"
+
+
+def _done_release_soft(k, s):
+    return not s["asking"] if k == "waiting" else k.startswith(DONE_RELEASE_SOFT)
+
+
+def done_release_keeps(s, cfg, keep, now=None):
+    """`keep` after DONE_RELEASE (stima-api#12453). A session whose newest reply, written after its last prompt, ends on
+    `SESSION-DONE:`, idle at least DONE_RELEASE_MINUTES, transcript on disk (the dispatcher resumes it from there), not a
+    name the floor or NEVER_CLOSE holds, kept only by DONE_RELEASE_SOFT reasons, and with every branch claim's card
+    closed or released (read here, whatever the idle threshold), is released. Under `apply` the keeps are cleared and
+    the cards it holds by comment (held_gate()) join s["held_cards"], so the close comments on them not-mine and never
+    releases them; under `shadow` s["done_release_shadow"] says what it would do. Any error keeps the session
+    (s["done_release_error"])."""
+    mode = cfg.get("DONE_RELEASE", DEFAULTS["DONE_RELEASE"])
+    if mode not in ("shadow", "apply") or not keep:
+        return keep
+    try:
+        at = now if now is not None else time.time()
+        minutes = float(cfg.get("DONE_RELEASE_MINUTES") or DEFAULTS["DONE_RELEASE_MINUTES"])
+        if (s.get("kind") == "bg" or s["status"] != "idle" or s["idle_min"] < minutes or not said_done(s)
+                or never_close(s, cfg) or BLOCKED_RE.search(s["last_text"]) or not transcript_path(s["sid"])
+                or not all(_done_release_soft(k, s) for k in keep)):
+            return keep
+        if any(claim_card_state(r, n, s["sid"], cfg) not in ("closed", "released", "none") for r, n in s["claims"]):
+            return keep
+        extra, held = [], s
+        if "held_states" not in s:  # held_gate() did not run (a `waiting` or idle keep): its keeps and cards count too
+            held = dict(s)  # on a copy: the other close paths read s["held_states"] as they always did
+            extra = held_gate(held, cfg, at, [w["marker"] for w in s["owned"] if w.get("marker")])
+            s["_held"] = held["_held"]
+            if not all(_done_release_soft(k, s) for k in extra):
+                return keep
+        cards = {n: DONE_RELEASE_NOTE for n in s["_held"][1]}
+        cards.update(held.get("held_cards") or {})
+        info = {"overrode": [*keep, *extra], "cards": cards}
+        if mode == "shadow":
+            s["done_release_shadow"] = info
+            return keep
+        s["held_cards"] = cards
+        s["done_release_close"] = info
+        return []
+    except Exception as e:  # the release can only close a session; failing to judge it keeps it
+        s.pop("done_release_shadow", None)
+        s.pop("done_release_close", None)
+        s["done_release_error"] = f"{type(e).__name__}: {e}"[:200]
+        return keep
+
+
 def state_dir(cfg):
     return Path(os.path.expanduser(cfg["STATE_DIR"])) if cfg.get("STATE_DIR") else HOME / ".cc-reaper" / "state"
 
@@ -1828,12 +1912,14 @@ def load_session_state():
 
 
 STATE_ROWS = []  # the records of the last produce_state(), for the report
+STATE_WRITTEN = []  # the sessions.json the last produce_state() wrote (stima-api#12453: done_held is added to it)
 
 
 def produce_state(cfg, gathered, now, sdir, live=False):
     """Judge every gathered session (bg ones a pane does not attach to included) with session_state.py, attach each
     record as s["state"] for decide(), and write sessions.json where state_file() says. Returns report notes."""
     STATE_ROWS.clear()
+    STATE_WRITTEN.clear()
     ss, why = load_session_state()
     if not ss:
         return [f"session_state unavailable ({why}): every session decided without a state"]
@@ -1853,6 +1939,7 @@ def produce_state(cfg, gathered, now, sdir, live=False):
     if out is None:
         return ["sessions.json not written: not the live config with its own threshold, and no STATE_DIR of its own"]
     ss.write(ss.document(records, now, unjudged), out)
+    STATE_WRITTEN.append(out)
     return [] if live else [f"sessions.json written to {out} (not the live file: not the live config, or a threshold "
                             "override)"]
 
@@ -1887,6 +1974,8 @@ def _source_hit(s, src):
         return s.get("state_shadow") == "STATE_DONE"
     if src == "DONE_GRACE":
         return bool(s.get("done_grace_shadow"))
+    if src == "DONE_RELEASE":
+        return bool(s.get("done_release_shadow"))
     return bool(s.get("oracle_not_mine_shadow"))
 
 
@@ -1896,17 +1985,14 @@ def _active_mark(s):
     return s.get("active_at", s.get("status_at"))
 
 
-INTERNAL_SOURCES = tuple(c for c in SHADOW_SOURCES if c not in EXTERNAL_SOURCES)
+# The sources the session state's own judgement feeds; DONE_RELEASE is read from the same sweep, so shadow_gaps() adds it.
+INTERNAL_SOURCES = tuple(c for c in SHADOW_SOURCES if c not in EXTERNAL_SOURCES and c != "DONE_RELEASE")
 SOURCE_ERROR = {"STATE_DONE": "state_error", "DONE_GRACE": "done_grace_error", "ORACLE_NOT_MINE": "oracle_not_mine_error"}
 STATE_UNJUDGED = ("round-deadline", "judge-timeout", "brief-unread-in-this-run")
 
 
-def evaluation_gaps(swept, state_on, seen):
-    """{source: why} for the sweep's own shadow sources (STATE_DONE, ORACLE_NOT_MINE, DONE_GRACE) this round did not
-    evaluate: the sweep aborted or had no state, a session was left unjudged (run budget, gather budget, an oracle
-    read not started, a transcript not read to its end), a decide() failed, or the path itself reported an error
-    (stima-api#11279). A source in it counts no round and loses no streak. BARE_TMUX and BG_STOP read their own
-    candidates after the sweep and answer for themselves (shadow_rounds() skips one it could not read)."""
+def _sweep_why(swept, state_on, seen):
+    """Why this round's sweep did not evaluate every session, or ""."""
     why = ""
     if not swept:
         why = "the sweep aborted"
@@ -1926,6 +2012,16 @@ def evaluation_gaps(swept, state_on, seen):
                 why = f"the transcript of {s.get('tmux')} was not read to its end"
             if why:
                 break
+    return why
+
+
+def evaluation_gaps(swept, state_on, seen):
+    """{source: why} for the sweep's own shadow sources (STATE_DONE, ORACLE_NOT_MINE, DONE_GRACE) this round did not
+    evaluate: the sweep aborted or had no state, a session was left unjudged (run budget, gather budget, an oracle
+    read not started, a transcript not read to its end), a decide() failed, or the path itself reported an error
+    (stima-api#11279). A source in it counts no round and loses no streak. BARE_TMUX and BG_STOP read their own
+    candidates after the sweep and answer for themselves (shadow_rounds() skips one it could not read)."""
+    why = _sweep_why(swept, state_on, seen)
     out = {c: why for c in INTERNAL_SOURCES} if why else {}
     for col, key in SOURCE_ERROR.items():
         if col not in out and any(s.get(key) for s, _, _ in seen):
@@ -1935,6 +2031,18 @@ def evaluation_gaps(swept, state_on, seen):
             x in STATE_UNJUDGED or str(x).startswith("error:") for x in r.get("reasons") or ())]
         if bad:
             out["STATE_DONE"] = f"{len(bad)} session state(s) could not be judged"
+    return out
+
+
+def shadow_gaps(swept, state_on, seen):
+    """evaluation_gaps() plus DONE_RELEASE (stima-api#12453), which reads the same sweep: a round that did not judge
+    every session, or whose trial failed on one, counts nothing for it and loses no streak."""
+    out = evaluation_gaps(swept, state_on, seen)
+    why = _sweep_why(swept, state_on, seen)
+    if why:
+        out["DONE_RELEASE"] = why
+    elif any(s.get("done_release_error") for s, _, _ in seen):
+        out["DONE_RELEASE"] = "done release error on a session"
     return out
 
 
@@ -2101,7 +2209,7 @@ def waiting_keeps(s, cfg, now):
     if s.get("descendants") != 0:
         keep.append("child-process")
     names = [n for n in (s["tmux"], s.get("name")) if n]
-    if any(fnmatch.fnmatch(n.lower(), p.lower()) for p in cfg["NEVER_CLOSE"].split() for n in names):
+    if name_hit(never_patterns(cfg), names):
         keep.append("never-close")
     cwd = s.get("cwd")
     if cwd and not any(str(w["path"]) == cwd for w in s["owned"]):
@@ -2354,7 +2462,8 @@ def claim_briefs(refs, cfg, now):
 # Per-session results of decide() that a re-decide on a changed brief must recompute, never carry over.
 DECIDE_RESULTS = ("oracle_not_mine", "state_close", "state_shadow", "state_held", "state_error", "claim_marks",
                   "done_grace_shadow", "done_grace_error", "oracle_not_mine_shadow", "oracle_not_mine_error",
-                  "false_waiting", "held_states", "held_cards")
+                  "false_waiting", "held_states", "held_cards", "done_release_shadow", "done_release_close",
+                  "done_release_error")
 
 
 def confirm_close(s, cfg, keep):
@@ -2502,7 +2611,7 @@ def shadow_verdict(s, cfg, keep, now):
     never = [n for n in (s["tmux"], s.get("name")) if n]
     if (not keep or not idle or blocked or s["asking"] or s["bg_shells"] or s.get("sub_active")
             or any(not k.startswith(SOFT_KEEP) for k in keep)
-            or any(fnmatch.fnmatch(n.lower(), p.lower()) for p in cfg["NEVER_CLOSE"].split() for n in never)
+            or name_hit(never_patterns(cfg), never)
             or protected(cfg, *never)):
         return out
     cwd_wt = [] if any(str(w["path"]) == s.get("cwd") for w in s["owned"]) or not s.get("cwd") \
@@ -2587,7 +2696,10 @@ def close_info(s, cfg, now):
     minutes, the threshold that applied (IDLE_MINUTES, or DONE_GRACE_MINUTES), whether the transcript ends on a done
     line, and the rule that released it."""
     thr = idle_threshold(s, cfg)
-    reason = ("state-done" if s.get("state_close") else "not-mine" if s.get("oracle_not_mine")
+    if s.get("done_release_close"):
+        thr = min(thr, float(cfg.get("DONE_RELEASE_MINUTES") or DEFAULTS["DONE_RELEASE_MINUTES"]))
+    reason = ("state-done" if s.get("state_close") else "done-release" if s.get("done_release_close")
+              else "not-mine" if s.get("oracle_not_mine")
               else "done-grace" if thr < float(cfg["IDLE_MINUTES"]) else "idle")
     return {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "idle_min": round(float(s.get("idle_min") or 0)),
             "threshold": round(thr), "said_done": bool(said_done(s)), "reason": reason}
@@ -3796,6 +3908,8 @@ def path_rows(cfg, apply, seen, bare, bare_closed, bg, bg_stopped, exiting_close
         "STATE_DONE": (mode("STATE_DONE"), sum(bool(s.get("state_shadow")) for s, _, _ in seen),
                        sum(bool(s.get("state_close")) and o.startswith("reaped") for s, _, o in seen)),
         "ORACLE_NOT_MINE": (mode("ORACLE_NOT_MINE"), sum(bool(s.get("oracle_not_mine_shadow")) for s, _, _ in seen), 0),
+        "DONE_RELEASE": (mode("DONE_RELEASE"), sum(bool(s.get("done_release_shadow")) for s, _, _ in seen),
+                         sum(bool(s.get("done_release_close")) and o.startswith("reaped") for s, _, o in seen)),
         "SHADOW_VERDICT": ("report-only", sum(bool(s.get("would_close")) for s, _, _ in seen), 0),
         "BARE_TMUX": (mode("BARE_TMUX"), len(bare or ()), bare_closed),
         "BG_STOP": (mode("BG_STOP"), len(bg or ()), bg_stopped),
@@ -3830,6 +3944,41 @@ def done_alive(seen, cfg, now, unknown=None):
                 if c == "unknown":
                     unknown[f"{s['sid']} {r}#{n}"] = f"{label} card {r}#{n}"
     return out
+
+
+# Keeps that are unsaved or running work, which excuse a session alive past its SESSION-DONE (done_held_rows()).
+EXCUSED_KEEPS = ("uncommitted:", "unpushed:", "shell-child", "subagent-active", "loop-pending", "scheduled-task", "status:")
+
+
+def done_held_rows(seen, cfg, now):
+    """The `done_held` list of sessions.json (stima-api#12453): one row per interactive session alive more than
+    DONE_ALERT_HOURS after its own SESSION-DONE with every claimed card closed, released or none (done_alive()'s set,
+    but a protected, floor or NEVER_CLOSE name is listed too): {tmux, sid (8), hours, keeps, excused}. `excused` is true
+    when a keep is unsaved or running work, or the name is one no path closes. A reader counts the unexcused rows."""
+    hours = float(cfg.get("DONE_ALERT_HOURS") or DEFAULTS["DONE_ALERT_HOURS"])
+    out = []
+    for s, keep, outcome in seen:
+        if outcome.startswith("reaped") or s.get("kind") == "bg" or not said_done(s) \
+                or now - (s.get("text_at") or now) < hours * 3600:
+            continue
+        if not all(claim_card_state(r, n, s["sid"], cfg) in ("closed", "released", "none") for r, n in s.get("claims") or ()):
+            continue
+        names = protected(cfg, s["tmux"], s.get("name")) or never_close(s, cfg)
+        out.append({"tmux": s["tmux"], "sid": s["sid"][:8], "hours": round((now - s["text_at"]) / 3600, 1),
+                    "keeps": list(keep), "excused": bool(names or any(k.startswith(EXCUSED_KEEPS) for k in keep))})
+    return out
+
+
+def write_done_held(rows):
+    """Add the `done_held` list to the sessions.json produce_state() wrote this run (nothing written: nothing added, and
+    a reader then finds no list, never an empty one)."""
+    path = STATE_WRITTEN[0] if STATE_WRITTEN else None
+    if path is None:
+        return
+    ss, _ = load_session_state()
+    doc = json.loads(Path(path).read_text())
+    doc["done_held"] = rows
+    ss.write(doc, path)
 
 
 def round_alerts(cfg, rows, alive_done, sdir, now, persist, unknown=None):
@@ -3906,6 +4055,13 @@ def report_line(s, keep, outcome):
     why += ["FALSE_WAITING: " + ",".join(s["false_waiting"])] if s.get("false_waiting") else []
     why += [f"would-close: state DONE ({s['state_shadow']} shadow)"] if s.get("state_shadow") else []
     why += [f"state DONE ({s['state_close']} apply)"] if s.get("state_close") else []
+    why += [f"would-close: done release (shadow): overrode {_cell(', '.join(s['done_release_shadow']['overrode']), 160)}"
+            + (f"; cards {', '.join('#' + n for n in s['done_release_shadow']['cards'])}"
+               if s["done_release_shadow"]["cards"] else "")] if s.get("done_release_shadow") else []
+    why += [f"done release (apply): overrode {_cell(', '.join(s['done_release_close']['overrode']), 160)}"
+            + (f"; cards {', '.join('#' + n for n in s['done_release_close']['cards'])}"
+               if s["done_release_close"]["cards"] else "")] if s.get("done_release_close") else []
+    why += [f"done release error: {_cell(s['done_release_error'], 120)}"] if s.get("done_release_error") else []
     why += [f"state DONE held: {_cell(s['state_held'], 120)}"] if s.get("state_held") else []
     why += [f"state error: {_cell(s['state_error'], 120)}"] if s.get("state_error") else []
     why += ["fresh brief changed: " + ",".join(f"#{n}" for n in s["brief_changed"])] if s.get("brief_changed") else []
@@ -4016,13 +4172,16 @@ def main(argv=None):
                     notes.append(f"{s['tmux']} ({s['sid']}): DONE_GRACE shadow: {s['done_grace_error']}")
                 if s.get("oracle_not_mine_error"):
                     notes.append(f"{s['tmux']} ({s['sid']}): ORACLE_NOT_MINE shadow: {s['oracle_not_mine_error']}")
+                if s.get("done_release_error"):
+                    notes.append(f"{s['tmux']} ({s['sid']}): DONE_RELEASE: {s['done_release_error']}")
                 outcome = "keep" if keep else ("reap" if apply else "would-reap")
                 if keep:  # shadow only: the outcome label changes, nothing below acts on it
                     try:
                         sv = shadow_verdict(s, cfg, keep, now)
                         s["blocked"], s["would_close"] = sv["blocked"], sv["would_close"]
                         outcome = ("would-close" if sv["would_close"] or s.get("done_grace_shadow")
-                                   or s.get("oracle_not_mine_shadow") or s.get("state_shadow") else outcome)
+                                   or s.get("oracle_not_mine_shadow") or s.get("state_shadow")
+                                   or s.get("done_release_shadow") else outcome)
                     except Exception as e:  # a report-only verdict must not fail the sweep
                         notes.append(f"{s['tmux']} ({s['sid']}): shadow verdict: {type(e).__name__}: {e}")
                 if not keep and apply:
@@ -4069,7 +4228,7 @@ def main(argv=None):
                         "BG_STOP": (None if bg is None else {short: name for short, name, _ in bg},
                                     None if bg_alive is None else set(bg_alive))}
             rounds = shadow_rounds(cfg, args.config, seen, sdir, now, args.idle_minutes is not None, external,
-                                   evaluation_gaps(swept, state_on, seen))
+                                   shadow_gaps(swept, state_on, seen))
     except Exception as e:  # the counter must not stop the report
         failures.append(f"shadow rounds: {type(e).__name__}: {e}")
     try:
@@ -4123,6 +4282,11 @@ def main(argv=None):
             alerts, due = round_alerts(cfg, paths, done_alive(seen, cfg, now, unknown), sdir, now, live_run, unknown)
     except Exception as e:  # an alert that could not be judged is reported, never a reason to drop the report
         failures.append(f"alerts: {type(e).__name__}: {e}")
+    try:
+        if not args.only and swept and STATE_WRITTEN:  # a sweep that aborted listed only some sessions: no list at all
+            write_done_held(done_held_rows(seen, cfg, now))
+    except Exception as e:  # a list that could not be written is absent, which readers read as unknown
+        failures.append(f"done_held: {type(e).__name__}: {e}")
     signal.alarm(0)
     faulthandler.cancel_dump_traceback_later()
     mode = "apply" if apply else "report-only"
