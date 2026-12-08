@@ -1985,14 +1985,18 @@ def _active_mark(s):
     return s.get("active_at", s.get("status_at"))
 
 
-# The sources the session state's own judgement feeds; DONE_RELEASE is read from the same sweep, so shadow_gaps() adds it.
-INTERNAL_SOURCES = tuple(c for c in SHADOW_SOURCES if c not in EXTERNAL_SOURCES and c != "DONE_RELEASE")
-SOURCE_ERROR = {"STATE_DONE": "state_error", "DONE_GRACE": "done_grace_error", "ORACLE_NOT_MINE": "oracle_not_mine_error"}
+INTERNAL_SOURCES = tuple(c for c in SHADOW_SOURCES if c not in EXTERNAL_SOURCES)
+SOURCE_ERROR = {"STATE_DONE": "state_error", "DONE_GRACE": "done_grace_error", "ORACLE_NOT_MINE": "oracle_not_mine_error",
+                "DONE_RELEASE": "done_release_error"}
 STATE_UNJUDGED = ("round-deadline", "judge-timeout", "brief-unread-in-this-run")
 
 
-def _sweep_why(swept, state_on, seen):
-    """Why this round's sweep did not evaluate every session, or ""."""
+def evaluation_gaps(swept, state_on, seen):
+    """{source: why} for the sweep's own shadow sources (STATE_DONE, ORACLE_NOT_MINE, DONE_GRACE, DONE_RELEASE) this round
+    did not evaluate: the sweep aborted or had no state, a session was left unjudged (run budget, gather budget, an oracle
+    read not started, a transcript not read to its end), a decide() failed, or the path itself reported an error
+    (stima-api#11279). A source in it counts no round and loses no streak. BARE_TMUX and BG_STOP read their own
+    candidates after the sweep and answer for themselves (shadow_rounds() skips one it could not read)."""
     why = ""
     if not swept:
         why = "the sweep aborted"
@@ -2012,16 +2016,6 @@ def _sweep_why(swept, state_on, seen):
                 why = f"the transcript of {s.get('tmux')} was not read to its end"
             if why:
                 break
-    return why
-
-
-def evaluation_gaps(swept, state_on, seen):
-    """{source: why} for the sweep's own shadow sources (STATE_DONE, ORACLE_NOT_MINE, DONE_GRACE) this round did not
-    evaluate: the sweep aborted or had no state, a session was left unjudged (run budget, gather budget, an oracle
-    read not started, a transcript not read to its end), a decide() failed, or the path itself reported an error
-    (stima-api#11279). A source in it counts no round and loses no streak. BARE_TMUX and BG_STOP read their own
-    candidates after the sweep and answer for themselves (shadow_rounds() skips one it could not read)."""
-    why = _sweep_why(swept, state_on, seen)
     out = {c: why for c in INTERNAL_SOURCES} if why else {}
     for col, key in SOURCE_ERROR.items():
         if col not in out and any(s.get(key) for s, _, _ in seen):
@@ -2031,18 +2025,6 @@ def evaluation_gaps(swept, state_on, seen):
             x in STATE_UNJUDGED or str(x).startswith("error:") for x in r.get("reasons") or ())]
         if bad:
             out["STATE_DONE"] = f"{len(bad)} session state(s) could not be judged"
-    return out
-
-
-def shadow_gaps(swept, state_on, seen):
-    """evaluation_gaps() plus DONE_RELEASE (stima-api#12453), which reads the same sweep: a round that did not judge
-    every session, or whose trial failed on one, counts nothing for it and loses no streak."""
-    out = evaluation_gaps(swept, state_on, seen)
-    why = _sweep_why(swept, state_on, seen)
-    if why:
-        out["DONE_RELEASE"] = why
-    elif any(s.get("done_release_error") for s, _, _ in seen):
-        out["DONE_RELEASE"] = "done release error on a session"
     return out
 
 
@@ -4228,7 +4210,7 @@ def main(argv=None):
                         "BG_STOP": (None if bg is None else {short: name for short, name, _ in bg},
                                     None if bg_alive is None else set(bg_alive))}
             rounds = shadow_rounds(cfg, args.config, seen, sdir, now, args.idle_minutes is not None, external,
-                                   shadow_gaps(swept, state_on, seen))
+                                   evaluation_gaps(swept, state_on, seen))
     except Exception as e:  # the counter must not stop the report
         failures.append(f"shadow rounds: {type(e).__name__}: {e}")
     try:

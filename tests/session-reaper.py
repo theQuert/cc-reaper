@@ -1830,7 +1830,7 @@ class NoClaimDone(unittest.TestCase):
         self.assertFalse(hasattr(reaper, "noclaim_done"))
         self.assertNotIn("NOCLAIM_DONE", reaper.DEFAULTS)
         self.assertNotIn("NOCLAIM_DONE", reaper.SHADOW_SOURCES)
-        self.assertEqual(reaper.SHADOW_SOURCES, ("STATE_DONE", "ORACLE_NOT_MINE", "DONE_GRACE", "BARE_TMUX", "BG_STOP"))
+        self.assertEqual(reaper.SHADOW_SOURCES, ("STATE_DONE", "ORACLE_NOT_MINE", "DONE_GRACE", "DONE_RELEASE", "BARE_TMUX", "BG_STOP"))
 
     def test_a_done_inbox_header_does_not_close_a_claim_less_session_and_nothing_reads_it(self):
         real_open = open

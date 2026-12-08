@@ -510,15 +510,15 @@ class Counter(unittest.TestCase):
         s = session(done_release_error="RuntimeError: boom")
         with mock.patch.object(reaper, "SKIPPED", []), mock.patch.object(reaper, "STATE_ROWS", []), \
                 mock.patch.object(reaper, "ORACLE_SKIPPED", [0]):
-            self.assertEqual(reaper.shadow_gaps(True, True, [(session(), [], "keep")]), {})
-            gaps = reaper.shadow_gaps(True, True, [(s, ["x"], "keep")])
+            self.assertEqual(reaper.evaluation_gaps(True, True, [(session(), [], "keep")]), {})
+            gaps = reaper.evaluation_gaps(True, True, [(s, ["x"], "keep")])
             self.assertEqual(list(gaps), ["DONE_RELEASE"])  # an error names only its own path
             # a sweep that aborted, had no state or left a session unjudged is a gap for it as for the others
-            self.assertEqual(set(reaper.shadow_gaps(False, True, [])),
+            self.assertEqual(set(reaper.evaluation_gaps(False, True, [])),
                              {"STATE_DONE", "ORACLE_NOT_MINE", "DONE_GRACE", "DONE_RELEASE"})
-            self.assertIn("DONE_RELEASE", reaper.shadow_gaps(True, False, []))
-            self.assertIn("DONE_RELEASE", reaper.shadow_gaps(True, True, [(session(), ["unjudged:run-budget"], "keep")]))
-            self.assertIn("DONE_RELEASE", reaper.shadow_gaps(True, True, [(session(scan_unread=True), ["x"], "keep")]))
+            self.assertIn("DONE_RELEASE", reaper.evaluation_gaps(True, False, []))
+            self.assertIn("DONE_RELEASE", reaper.evaluation_gaps(True, True, [(session(), ["unjudged:run-budget"], "keep")]))
+            self.assertIn("DONE_RELEASE", reaper.evaluation_gaps(True, True, [(session(scan_unread=True), ["x"], "keep")]))
 
 
 class Main(unittest.TestCase):
