@@ -195,7 +195,8 @@ class Gate(unittest.TestCase):
 
     def test_protected_never_never_close_and_background_keep(self):
         self.assertIn("protected", self.decide({"2": STOP}, tmux="keep-me")[0])
-        self.assertEqual(self.decide({"2": STOP}, tmux="uiux-x", name="uiux-x")[0], ["issue-unknown:#2"])
+        self.assertEqual(self.decide({"2": STOP}, tmux="uiux-x", name="uiux-x")[0],
+                         ["never-close:uiux-x", "issue-unknown:#2"])  # stima-api#12453 Q3
         self.assertIn("shell-child", self.decide({"2": STOP}, bg_shells=[1])[0])
         self.assertIn("loop-pending", self.decide({"2": STOP}, loop=True)[0])
 

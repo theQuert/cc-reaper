@@ -411,9 +411,9 @@ class HeldWait(unittest.TestCase):
         for mode in ("shadow", "apply"):
             with self.subTest(mode):
                 keep, s = self.decide(mode=mode, NEVER_CLOSE="kaka*")
-                self.assertEqual(keep, ["check-by-open"])
+                self.assertEqual(keep, ["never-close:kaka-10669"])  # stima-api#12453 Q3: the name keeps it first
                 self.assertFalse(s.get("oracle_not_mine_shadow"))
-                self.assertFalse(s["held_cards"])
+                self.assertFalse(s.get("held_cards"))
 
     def test_an_unpushed_worktree_keeps_it_as_before(self):
         wt = {"path": Path("/w/claude-11093-x"), "repo": "/w/stima-api", "branch": "claude/11093-x"}

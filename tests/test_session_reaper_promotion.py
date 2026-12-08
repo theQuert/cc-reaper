@@ -173,7 +173,7 @@ class Gaps(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
         self.ok = [(session(), [], "keep")]
-        self.internal = {"STATE_DONE", "DONE_GRACE", "ORACLE_NOT_MINE"}
+        self.internal = {"STATE_DONE", "DONE_GRACE", "ORACLE_NOT_MINE", "DONE_RELEASE"}
 
     def gaps(self, swept=True, state_on=True, seen=None):
         return reaper.evaluation_gaps(swept, state_on, self.ok if seen is None else seen)
