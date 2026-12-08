@@ -1085,6 +1085,29 @@ expect_yes "orphan processes: an unknown mode is logged and not run" \
 CC_DJ_ORPHAN_PROC_LOOP_HOURS=six _run_dj --check 80 0
 expect_yes "orphan processes: a bound that is not a number is logged and not run" \
   sh -c "grep -q 'CC_DJ_ORPHAN_PROC_LOOP_HOURS=six is not a number' '$SANDBOX/dj.log' && ! grep -q 'opr args' '$SANDBOX/dj.log'"
+# The age bound (stima-api#12429): shadow unless told otherwise, and the value reaches the reaper.
+: > "$SANDBOX/dj.log"
+_run_dj --check 80 0
+expect_yes "age bound: --check passes --age-bound shadow by default" \
+  grep -q "opr args: report --loop-hours 24 --spin-minutes 10 --age-bound shadow" "$SANDBOX/dj.log"
+: > "$SANDBOX/dj.log"
+CC_DJ_PROC_AGE_BOUND=apply _run_dj --check 80 0
+expect_yes "age bound: apply is passed on" \
+  grep -q "opr args: report --loop-hours 24 --spin-minutes 10 --age-bound apply" "$SANDBOX/dj.log"
+: > "$SANDBOX/dj.log"
+CC_DJ_PROC_AGE_BOUND=off _run_dj --check 80 0
+expect_yes "age bound: off is passed on" grep -q "age-bound off" "$SANDBOX/dj.log"
+: > "$SANDBOX/dj.log"
+CC_DJ_PROC_AGE_BOUND=bogus _run_dj --check 80 0
+expect_yes "age bound: a misspelt value is named in one line and read as shadow; the reaper still runs" \
+  sh -c "grep -q 'CC_DJ_PROC_AGE_BOUND=bogus is not off, shadow or apply as written; read as shadow' '$SANDBOX/dj.log' && grep -q 'opr args: report --loop-hours 24 --spin-minutes 10 --age-bound shadow' '$SANDBOX/dj.log'"
+: > "$SANDBOX/dj.log"
+CC_DJ_PROC_AGE_BOUND=' Apply ' _run_dj --check 80 0
+expect_yes "age bound: compared after strip and lower-case" \
+  sh -c "grep -q 'read as apply' '$SANDBOX/dj.log' && grep -q 'opr args: report --loop-hours 24 --spin-minutes 10 --age-bound apply' '$SANDBOX/dj.log'"
+: > "$SANDBOX/dj.log"
+CC_DJ_PROC_AGE_BOUND=shadow _run_dj --check 80 0
+expect_no "age bound: a value written as one of the three is not named" grep -q 'as written' "$SANDBOX/dj.log"
 : > "$SANDBOX/dj.log"
 FAKE_OPR_FAIL=1 _run_dj --check 80 0
 : > "$SANDBOX/dj.log"

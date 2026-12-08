@@ -48,6 +48,10 @@ Environment:
   CC_DJ_ORPHAN_PROC_REAP off, report or apply: processes of dead Claude sessions, and a live session's stale wait-loop shells (default: report)
   CC_DJ_ORPHAN_PROC_LOOP_HOURS  A live session's wait-loop shell older than this is stopped (default: 24)
   CC_DJ_ORPHAN_PROC_SPIN_MINUTES  So is one whose loop body runs nothing, after this (default: 10)
+  CC_DJ_PROC_AGE_BOUND  off, shadow or apply: the age bound of the orphan reaper (stima-api#12429): a workflow
+                        step past 6 h with no run in progress, a live-owner tree or a dev server past 72 h with no
+                        sign of use, named WOULD-REAP in shadow and stopped in apply; old trees no class covers are
+                        listed; any value but off or apply is shadow (default: shadow)
   CC_DJ_ACT_FREE_GB     --check acts below this many free GB, or `off` (default: 30)
   CC_DJ_ACT_COOLDOWN_SECS  Seconds between two low-disk actions (default: 10800)
   CC_DJ_ACT_LOW_FREE_GB    Under this many free GB the shorter cooldown below applies (default: 20,
@@ -132,6 +136,7 @@ CC_DJ_DEV_SERVER_MIN_HOURS="${CC_DJ_DEV_SERVER_MIN_HOURS:-6}"
 CC_DJ_ORPHAN_PROC_REAP="${CC_DJ_ORPHAN_PROC_REAP:-report}"
 CC_DJ_ORPHAN_PROC_LOOP_HOURS="${CC_DJ_ORPHAN_PROC_LOOP_HOURS:-24}"
 CC_DJ_ORPHAN_PROC_SPIN_MINUTES="${CC_DJ_ORPHAN_PROC_SPIN_MINUTES:-10}"
+CC_DJ_PROC_AGE_BOUND="${CC_DJ_PROC_AGE_BOUND:-shadow}"
 CC_DJ_CHROME_CLONE_MIN_AGE_DAYS="${CC_DJ_CHROME_CLONE_MIN_AGE_DAYS:-1}"
 CC_DJ_BUILDER_PRUNE_UNTIL="${CC_DJ_BUILDER_PRUNE_UNTIL:-24h}"
 CC_DJ_ACT_FREE_GB="${CC_DJ_ACT_FREE_GB:-30}"
@@ -1895,7 +1900,7 @@ $(printf '%s\n' "$out" | grep '^SERVING ' || echo '- none')"
 # (stima-api#9007). orphan-process-reaper.py stops only on positive evidence the owner is dead or
 # the loop is stale; report lists, apply stops. A failure here never fails the janitor.
 _cc_dj_orphan_proc_reap() {
-  local script="${CC_DJ_ORPHAN_PROC_SCRIPT:-$HOME/.cc-reaper/orphan-process-reaper.py}" out rc=0 line
+  local script="${CC_DJ_ORPHAN_PROC_SCRIPT:-$HOME/.cc-reaper/orphan-process-reaper.py}" out rc=0 line age_bound
   case "$CC_DJ_ORPHAN_PROC_REAP" in
     off) return 0 ;;
     report|apply) ;;
@@ -1903,6 +1908,12 @@ _cc_dj_orphan_proc_reap() {
   esac
   case "$CC_DJ_ORPHAN_PROC_LOOP_HOURS" in ''|*[!0-9]*) _cc_dj_log "orphan processes: CC_DJ_ORPHAN_PROC_LOOP_HOURS=$CC_DJ_ORPHAN_PROC_LOOP_HOURS is not a number; not run"; return 0 ;; esac
   case "$CC_DJ_ORPHAN_PROC_SPIN_MINUTES" in ''|*[!0-9]*) _cc_dj_log "orphan processes: CC_DJ_ORPHAN_PROC_SPIN_MINUTES=$CC_DJ_ORPHAN_PROC_SPIN_MINUTES is not a number; not run"; return 0 ;; esac
+  # Compared after strip and lower-case; any value but off or apply is shadow, so a misspelt knob never
+  # skips the older verdicts (stima-api#12429). One line names a value that was not written as one of the three.
+  age_bound="$(printf '%s' "$CC_DJ_PROC_AGE_BOUND" | tr '[:upper:]' '[:lower:]' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+  case "$age_bound" in off|apply) ;; *) age_bound=shadow ;; esac
+  [ "$age_bound" = "$CC_DJ_PROC_AGE_BOUND" ] || \
+    _cc_dj_log "orphan processes: CC_DJ_PROC_AGE_BOUND=$CC_DJ_PROC_AGE_BOUND is not off, shadow or apply as written; read as $age_bound"
   if [ ! -r "$script" ] || ! command -v python3 >/dev/null 2>&1; then
     _cc_dj_skip "orphan processes (script or python3 not found)"
     return 0
@@ -1910,7 +1921,7 @@ _cc_dj_orphan_proc_reap() {
   # Bounded: a hung ps or lsof must not hold --check, which waits for this pass. Unbuffered, so the
   # lines printed before the bound fires are still logged.
   out="$(_cc_dj_run_bounded 600 python3 -u "$script" "$CC_DJ_ORPHAN_PROC_REAP" --loop-hours "$((10#$CC_DJ_ORPHAN_PROC_LOOP_HOURS))" \
-    --spin-minutes "$((10#$CC_DJ_ORPHAN_PROC_SPIN_MINUTES))" 2>&1)" || rc=$?
+    --spin-minutes "$((10#$CC_DJ_ORPHAN_PROC_SPIN_MINUTES))" --age-bound "$age_bound" 2>&1)" || rc=$?
   while IFS= read -r line; do [ -n "$line" ] && _cc_dj_log "orphan processes: $line"; done <<< "$out"
   [ "$rc" -eq 0 ] || _cc_dj_log "orphan processes: stopped early (rc=$rc)"
   return 0

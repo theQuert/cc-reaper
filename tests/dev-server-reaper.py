@@ -2,6 +2,7 @@
 """Isolated safety tests for the dev-server reaper: every keep rule, and what it stops."""
 
 import calendar
+import contextlib
 import importlib.util
 import io
 import json
@@ -45,6 +46,24 @@ class Fixture(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.state = Path(temp.name)
+        # The session-name sources (registry, job records, name map, transcripts) live under a HOME of the
+        # test's own, and the environment's session ids are a fixture: {pid: session id}, None for a failed ps.
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = Path(home.name)
+        (self.home / ".claude" / "sessions").mkdir(parents=True)
+        # env_scan's answer: self.env {pid: session id} (None: ps failed), self.panes {pid: TMUX_PANE}, every
+        # process readable unless named in self.unreadable (True: no process is).
+        self.env = {}
+        self.panes = {}
+        self.unreadable = set()
+        self.live_pids = {4242}
+        for patcher in (mock.patch.dict(os.environ, {"HOME": str(self.home)}),
+                        mock.patch.dict(os.environ, {"CC_DJ_PROC_AGE_BOUND_STATE_DIR": ""}),
+                        mock.patch.object(reaper, "env_scan", side_effect=self.fake_scan),
+                        mock.patch.object(reaper, "pid_alive", side_effect=lambda pid: pid in self.live_pids)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.sent = []
         self.claim_calls = []
         self.socket_pids = set()
@@ -68,6 +87,13 @@ class Fixture(unittest.TestCase):
             patcher = mock.patch.object(reaper, name, side_effect=fake)
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def fake_scan(self, rows=None):
+        if self.env is None:
+            return None
+        pids = rows or self.rows
+        return {"owners": dict(self.env), "panes": dict(self.panes), "runs": {}, "repos": {}, "actions": {},
+                "readable": {pid: self.unreadable is not True and pid not in self.unreadable for pid in pids}}
 
     def fake_linked(self, path):
         self.worktree_calls.append(path)
@@ -580,6 +606,11 @@ class EndedOwnerTest(Fixture):
         super().setUp()
         self.recent.clear()           # the owner has ended unless a test says otherwise
         self.forwarded = {4162}
+        # An ended session leaves its transcript; with no title record in it, its name is established as none.
+        for sid in (SID, LIVE_SID):
+            path = self.home / ".claude" / "projects" / "-p" / f"{sid}.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{}\n")
 
     def next_dev(self, root=100, port=4162, **kw):
         self.server(root, cmd=f"node ./node_modules/.bin/next dev --hostname 127.0.0.1 --port {port}", **kw)
@@ -1007,6 +1038,250 @@ class EndedOwnerTest(Fixture):
         self.assertEqual(self.sent, [])
         self.assertEqual(out.getvalue().count("CANDIDATE"), 3)
         self.assertIn("its session ended", out.getvalue())
+
+
+class ProtectedSessionTest(Fixture):
+    """Leo's prohibition (stima-api#12289, #12429): a tree of a session named AnyFast, anyfast-pricing, infra or
+    relay-sop-N is listed, never stopped, in report and apply alike, through the helper the orphan reaper uses."""
+
+    SID = "99999999-9999-4999-8999-999999999999"
+
+    def register(self, name=None, tmux=None, sid=None):
+        record = {"pid": 4242, "sessionId": sid or self.SID, "kind": "interactive"}
+        record.update({k: v for k, v in (("name", name), ("tmux", tmux)) if v})
+        (self.home / ".claude" / "sessions" / "4242.json").write_text(json.dumps(record))
+
+    def reap_quietly(self, apply=True):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = self.run_reap(apply=apply)
+        return result, out.getvalue()
+
+    def test_a_tree_of_a_protected_session_is_listed_and_never_stopped(self):
+        for apply in (True, False):
+            self.sent = []
+            self.server(100)
+            self.env = {101: self.SID}
+            self.register(name="AnyFast")
+            result, out = self.reap_quietly(apply)
+            self.assertEqual(self.sent, [])
+            self.assertEqual(result, (0, 0))
+            self.assertIn("LIST(protected: #12289 session=AnyFast age=", out)
+            self.assertNotIn("CANDIDATE", out)
+
+    def test_the_tmux_session_name_alone_protects(self):
+        self.server(100)
+        self.env = {100: self.SID}
+        self.register(name="docs-work", tmux="Relay-SOP-12:@3.%3")
+        _, out = self.reap_quietly()
+        self.assertEqual(self.sent, [])
+        self.assertIn("LIST(protected: #12289 session=Relay-SOP-12", out)
+
+    def test_the_name_map_protects_a_session_that_left_the_registry(self):
+        self.server(100)
+        self.env = {100: self.SID}
+        state = self.home / ".cc-reaper" / "state"
+        state.mkdir(parents=True)
+        (state / "session-names.json").write_text(json.dumps(
+            {"version": 1, "sessions": {self.SID: {"name": "", "tmux": "infra", "last_seen": NOW - DAY}}}))
+        _, out = self.reap_quietly()
+        self.assertEqual(self.sent, [])
+        self.assertIn("LIST(protected: #12289 session=infra", out)
+
+    def test_another_name_is_still_stopped(self):
+        self.server(100)
+        self.env = {100: self.SID}
+        self.register(name="infra-tools", tmux="my-anyfast:@1.%1")
+        self.assertEqual(self.reap_quietly()[0], (1, 1))
+        self.assertEqual(self.terms(), [100, 101, 102])
+
+    def test_session_ids_that_cannot_be_read_keep_the_tree(self):
+        self.server(100)
+        self.env = None
+        result, out = self.reap_quietly()
+        self.assertEqual(self.sent, [])
+        self.assertEqual(result, (0, 0))
+        self.assertIn("the session ids could not be read", out)
+
+    def transcript(self, sid, lines):
+        path = self.home / ".claude" / "projects" / "-x" / f"{sid}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(line + "\n" for line in lines))
+
+    def test_d1_an_environment_view_with_no_environment_keeps_every_tree(self):
+        self.server(100)
+        self.unreadable = True
+        result, out = self.reap_quietly()
+        self.assertEqual(self.sent, [])
+        self.assertEqual(result, (0, 0))
+        self.assertIn("the session ids could not be read", out)
+
+    def test_c1_an_id_no_source_establishes_is_listed_and_counted(self):
+        self.server(100)
+        self.env = {100: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}   # a cleared id: the registry names the new one
+        self.register(name="AnyFast")
+        result, out = self.reap_quietly()
+        self.assertEqual(self.sent, [])
+        self.assertEqual(result, (0, 0))
+        self.assertIn("LIST(owner-name-unknown: sessions=aaaaaaaa) pid=100", out)
+        self.assertIn("owner-name-unknown=1", out.splitlines()[-1])
+
+    def test_c1_a_transcript_read_to_its_end_establishes_the_id(self):
+        self.server(100)
+        sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        self.env = {100: sid}
+        self.transcript(sid, ["{}", json.dumps({"type": "custom-title", "customTitle": "docs"})])
+        self.assertEqual(self.reap_quietly()[0], (1, 1))
+        self.transcript(sid, [json.dumps({"type": "agent-name", "agentName": "anyfast-pricing"}),
+                              json.dumps({"type": "custom-title", "customTitle": "docs"})])
+        self.sent = []
+        self.server(100)
+        result, out = self.reap_quietly()
+        self.assertEqual((result, self.sent), ((0, 0), []))
+        self.assertIn("LIST(protected: #12289 session=anyfast-pricing", out)
+
+    def test_c2_a_read_the_cap_ends_establishes_nothing(self):
+        self.server(100)
+        sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        self.env = {100: sid}
+        self.transcript(sid, ["{}"] * 1000)
+        with mock.patch.object(reaper, "TRANSCRIPT_READ_SECONDS", -1):
+            result, out = self.reap_quietly()
+        self.assertEqual((result, self.sent), ((0, 0), []))
+        self.assertIn("LIST(owner-name-unknown: sessions=aaaaaaaa)", out)
+
+    def test_c1_a_tree_with_no_id_and_no_readable_environment_is_listed(self):
+        self.server(100)
+        self.unreadable = {100, 101, 102}
+        self.rows[999] = (1, 999, 10, OLD, "sleep 1")    # the listing itself worked for another process
+        result, out = self.reap_quietly()
+        self.assertEqual((result, self.sent), ((0, 0), []))
+        self.assertIn("LIST(owner-name-unknown: no session id and no member's environment readable) pid=100", out)
+
+    def test_c1_a_readable_tree_no_session_owns_is_judged_as_before(self):
+        self.server(100)
+        self.assertEqual(self.reap_quietly()[0], (1, 1))
+        self.assertEqual(self.terms(), [100, 101, 102])
+
+    def test_c3_a_member_in_a_live_protected_pane_protects_the_tree(self):
+        self.server(100)
+        self.env = {100: self.SID}
+        self.register(name="pricing-batch", tmux="AnyFast:@23.%23", sid="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+        self.transcript(self.SID, ["{}"])
+        self.panes = {102: "%23"}
+        result, out = self.reap_quietly()
+        self.assertEqual((result, self.sent), ((0, 0), []))
+        self.assertIn("LIST(protected: #12289 session=AnyFast", out)
+        self.sent = []
+        self.server(100)
+        self.live_pids = set()                          # the record's claude process is gone: it names no pane
+        self.assertEqual(self.reap_quietly()[0], (1, 1))
+
+    def test_nit_a_name_is_matched_and_printed_without_control_characters(self):
+        self.server(100)
+        self.env = {100: self.SID}
+        self.register(name="Any\x1bFast\x07", tmux="x\n:@1.%1")
+        result, out = self.reap_quietly()
+        self.assertEqual(self.sent, [])
+        self.assertIn("LIST(protected: #12289 session=AnyFast age=", out)
+        self.assertNotIn("\x1b", out)
+        self.assertNotIn("\x07", out)
+        self.assertEqual(reaper.clean(" in fra‮\r\n"), "infra")
+
+
+class NameMapTest(unittest.TestCase):
+    """The name map's own failure modes (stima-api#12429): malformed files and overlapping writers."""
+
+    SID1, SID2 = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        (self.home / ".claude" / "sessions").mkdir(parents=True)
+        self.state = self.home / "state"
+        self.path = self.state / "session-names.json"
+
+    def register(self, sid, name):
+        (self.home / ".claude" / "sessions" / "1.json").write_text(json.dumps({"pid": 1, "sessionId": sid, "name": name}))
+
+    def test_n4_a_number_no_float_holds_is_a_malformed_map_rewritten_on_save(self):
+        self.state.mkdir()
+        self.path.write_text('{"version": 1, "sessions": {"%s": {"name": "infra", "last_seen": 1%s}}}' % (self.SID1, "0" * 400))
+        self.assertEqual(reaper.load_name_map(self.path, NOW), {})
+        self.register(self.SID2, "docs")
+        reaper.SessionNames(self.home, self.state, NOW, write=True)
+        self.assertEqual(set(json.loads(self.path.read_text())["sessions"]), {self.SID2})
+
+    def test_n4_a_map_over_its_size_cap_is_malformed(self):
+        self.state.mkdir()
+        self.path.write_text(json.dumps({"version": 1, "sessions": {self.SID1: {"name": "infra", "tmux": "", "last_seen": NOW}}}))
+        self.assertIn(self.SID1, reaper.load_name_map(self.path, NOW))
+        with mock.patch.object(reaper, "NAME_MAP_MAX_BYTES", 32):
+            self.assertEqual(reaper.load_name_map(self.path, NOW), {})
+
+    def test_n5_a_writer_that_overlaps_another_keeps_the_others_ids(self):
+        self.register(self.SID1, "AnyFast")
+        real_load = reaper.load_name_map
+        calls = []
+
+        def another_pass_writes_after_this_one_reads(path, now):
+            found = real_load(path, now)
+            if not calls:
+                reaper.save_name_map(path, {self.SID2: {"name": "infra", "tmux": "", "last_seen": NOW}})
+            calls.append(path)
+            return found
+
+        with mock.patch.object(reaper, "load_name_map", side_effect=another_pass_writes_after_this_one_reads):
+            reaper.SessionNames(self.home, self.state, NOW, write=True)
+        self.assertEqual(set(json.loads(self.path.read_text())["sessions"]), {self.SID1, self.SID2})
+
+    def test_a_protected_name_is_never_replaced_by_one_that_is_not(self):
+        self.register(self.SID1, "AnyFast")
+        reaper.SessionNames(self.home, self.state, NOW, write=True)
+        self.register(self.SID1, "docs")
+        names = reaper.SessionNames(self.home, self.state, NOW + 60, write=True)
+        self.assertEqual(json.loads(self.path.read_text())["sessions"][self.SID1]["name"], "AnyFast")
+        self.assertEqual(names.protected([self.SID1]), "AnyFast")
+
+    def test_a_registry_record_with_no_name_establishes_the_id_without_a_map_row(self):
+        self.register(self.SID1, "")
+        names = reaper.SessionNames(self.home, self.state, NOW, write=True)
+        self.assertEqual(names.establish([self.SID1]), (None, []))
+        self.assertEqual(json.loads(self.path.read_text())["sessions"], {})
+
+    def test_c2_the_transcript_is_streamed_never_read_whole(self):
+        path = self.home / ".claude" / "projects" / "-x" / f"{self.SID1}.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text("{}\n" * 5000 + json.dumps({"type": "custom-title", "customTitle": "relay-sop-11230"}) + "\n")
+        sizes = []
+        real_open = open
+
+        class Spy:
+            def __init__(self, handle):
+                self.handle = handle
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.handle.close()
+
+            def read(self, size=-1):
+                sizes.append(size)
+                return self.handle.read(size)
+
+        with mock.patch("builtins.open", side_effect=lambda p, mode="r", *a, **k: Spy(real_open(p, mode, *a, **k))
+                        if str(p) == str(path) else real_open(p, mode, *a, **k)), \
+                mock.patch.object(reaper, "TRANSCRIPT_CHUNK", 1024):
+            found = reaper.transcript_names(self.home, self.SID1, time.monotonic() + 60)
+        self.assertEqual(found, ("protected", "relay-sop-11230"))
+        self.assertTrue(sizes and all(0 < s <= 1024 for s in sizes), sizes[:5])
+
+    def test_the_orphan_reaper_uses_this_implementation(self):
+        source = (SOURCE.parent / "orphan-process-reaper.py").read_text()
+        self.assertIn("dsr.SessionNames(", source)
+        self.assertIn("PROTECTED_SESSION = dsr.PROTECTED_SESSION", source)
 
 
 class StaleServeTest(Fixture):
@@ -1514,6 +1789,48 @@ class ConnectedTest(unittest.TestCase):
             self.assertEqual(reaper.connected(), {55001, 3633, 3579, 61000})
         with mock.patch.object(reaper.subprocess, "run", return_value=mock.Mock(returncode=1, stdout="")):
             self.assertIsNone(reaper.connected())
+
+
+class ConnectionsTest(unittest.TestCase):
+    """The per-process view the age bound of the orphan reaper judges a dev server's use by."""
+
+    LISTING = ("p10\nn127.0.0.1:50000->127.0.0.1:8788\nn[::1]:50001->[::1]:8788\n"
+               "p11\nn127.0.0.1:8788->127.0.0.1:50000\np12\nn100.80.0.9:8788->100.64.0.2:51000\n")
+
+    def test_every_connection_is_listed_with_its_process_and_both_ends(self):
+        with mock.patch.object(reaper.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=self.LISTING)) as run:
+            found = reaper.connections()
+        self.assertEqual(found, [(10, "127.0.0.1:50000", "127.0.0.1:8788"), (10, "[::1]:50001", "[::1]:8788"),
+                                 (11, "127.0.0.1:8788", "127.0.0.1:50000"), (12, "100.80.0.9:8788", "100.64.0.2:51000")])
+        self.assertIn("-Fpn", run.call_args.args[0])
+        self.assertIn("-sTCP:ESTABLISHED", run.call_args.args[0])
+
+    def test_a_failed_or_empty_probe_is_none_never_no_connections(self):
+        for result in (mock.Mock(returncode=1, stdout=""), mock.Mock(returncode=0, stdout=""), mock.Mock(returncode=2, stdout="p1\n")):
+            with mock.patch.object(reaper.subprocess, "run", return_value=result):
+                self.assertIsNone(reaper.connections())
+        with mock.patch.object(reaper.subprocess, "run", side_effect=OSError):
+            self.assertIsNone(reaper.connections())
+
+    def test_loopback_between_the_trees_own_processes_is_not_outside(self):
+        conns = [(10, "127.0.0.1:50000", "127.0.0.1:8788"), (11, "127.0.0.1:8788", "127.0.0.1:50000")]
+        self.assertIsNone(reaper.outside_client(conns, [10, 11], {8788}))
+
+    def test_a_process_outside_the_tree_connected_to_a_listened_port_is_outside(self):
+        conns = [(99, "127.0.0.1:50000", "127.0.0.1:8788")]
+        self.assertEqual(reaper.outside_client(conns, [10, 11], {8788}), (99, "127.0.0.1:50000", "127.0.0.1:8788"))
+        self.assertIsNone(reaper.outside_client(conns, [10, 11], {9999}))
+
+    def test_a_peer_on_another_host_shows_only_the_servers_end_and_is_outside(self):
+        conns = [(11, "100.80.0.9:8788", "100.64.0.2:51000")]
+        self.assertEqual(reaper.outside_client(conns, [10, 11], {8788}), conns[0])
+
+    def test_the_trees_own_client_of_another_listener_in_the_tree_is_internal(self):
+        conns = [(10, "127.0.0.1:50000", "127.0.0.1:63069"), (11, "127.0.0.1:63069", "127.0.0.1:50000")]
+        self.assertIsNone(reaper.outside_client(conns, [10, 11], {63069}))
+
+    def test_a_connection_of_the_tree_to_a_port_it_does_not_listen_on_is_not_use(self):
+        self.assertIsNone(reaper.outside_client([(10, "127.0.0.1:50000", "127.0.0.1:443")], [10], {8788}))
 
 
 class ListeningTest(unittest.TestCase):
