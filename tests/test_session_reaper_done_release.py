@@ -2,10 +2,12 @@
 """stima-api#12453: sessions past their own SESSION-DONE held 20-slot host capacity for hours.
 
 A session that ended its last reply on `SESSION-DONE:`, holds no open claim and has no unsaved or running work was kept
-by `waiting` (the keyword on its own done reply), `check-by-open` or `check-by-unknown`, so every close path had no
-candidate and only the `done-alive` alert printed. DONE_RELEASE (off | shadow | apply, default shadow) closes it after
-DONE_RELEASE_MINUTES idle: the held card is commented not-mine, never released, so the dispatcher resumes the session at
-its check-by. The name floor (`anyfast*`, `infra`, `relay-sop-*`) is closed to every path, whatever NEVER_CLOSE says.
+by `waiting-keyword` or by `check-by-open` on a card it holds by comment, so every close path had no candidate and only
+the `done-alive` alert printed. DONE_RELEASE (off | shadow | apply, default shadow) closes it after DONE_RELEASE_MINUTES
+idle once every unknown is ruled out and each open held card is proven its own wait: the held card is commented
+not-mine, never released, so the dispatcher resumes the session at its check-by. Shadow evaluates exactly what apply
+runs, and only a pull request promotes it. The name floor (`anyfast*`, `infra`, `relay-sop-*`) is closed to every path,
+whatever NEVER_CLOSE says, and the cards of a tmux session it names are never released as dead claims.
 Run: python3 -I -B tests/test_session_reaper_done_release.py"""
 
 import gc
@@ -35,17 +37,36 @@ reaper.ROSTER = Path("/nonexistent/cc-reaper-test/roster.json")  # never the liv
 
 REPO = "theQuert/stima-api"
 SID = "0f3c1d52-9a41-4d0b-8c1e-5b7a2e9f6d10"
-NOW = 1_800_000_000.0
+NOW = 1_800_000_000.0  # 2027-01-15T08:00:00Z
 H = 3600
 # the live conf of 2026-12-08: NEVER_CLOSE empty, every other path in shadow
 LIVE = dict(reaper.DEFAULTS, IDLE_MINUTES="60", CHECKBY_REPO=REPO, DISPATCH_FILE="", NEVER_CLOSE="", PROTECT="",
             DONE_GRACE="shadow", STATE_DONE="shadow", ORACLE_NOT_MINE="shadow")
+APPLY = dict(LIVE, DONE_RELEASE="apply")
 DONE = "SESSION-DONE: #11371 shipped; its check-by wakes a session"
+DUE = "2027-02-01T08:00:00Z"
 JSON_HELD = {"state": "open", "claimant": {"session": SID, "name": "kaka-10669", "harness": "claude"},
-             "pending_check_by": "2027-02-01T08:00:00Z", "due_check": ""}
+             "pending_check_by": DUE, "due_check": ""}
 JSON_HELD_CLEAR = dict(JSON_HELD, pending_check_by="")
-BRIEF_HELD = ("delivery #11371: serving-verified -> wait check-by  [d]\n"
-              "  check-by scheduled for 2027-02-01T08:00:00Z; the stranded-step dispatcher wakes the session then.")
+JSON_HELD_DUE = dict(JSON_HELD, pending_check_by="", due_check="2027-01-10T00:00:00Z")
+
+
+def own_wait(num="11371"):
+    """The oracle's own `-> wait` on a check-by: with JSON_HELD and CLAIM, CHECK it is this session's own wait."""
+    return (f"delivery #{num}: claimed -> wait check-by  [d]\n  wake: {DUE}: check-by {DUE}\n"
+            f"  check-by scheduled for {DUE}; the stranded-step dispatcher wakes the session then: end the turn.")
+
+
+def owed(num):
+    return f"delivery #{num}: open -> agent  [d]\n  claimant: Claude Code session {SID}; the step is that session's"
+
+
+BRIEF_LOOSE = (f"delivery #11371: serving-verified -> wait check-by  [d]\n"
+               f"  check-by scheduled for {DUE}; the stranded-step dispatcher wakes the session then.")
+CLAIM = {"createdAt": "2027-01-14T00:00:00Z", "body": f"Claimed by claude session {SID[:8]} (kaka-10669)"}
+CHECK = {"createdAt": "2027-01-14T01:00:00Z", "body": f"check-by {DUE}: the window pass-when: green on-fail: repair"}
+ORIGIN = ("git", "-C", "/w/stima-api", "remote", "get-url", "origin")
+PR_LIST = ("gh", "pr", "list")
 
 
 def session(**kw):
@@ -64,36 +85,56 @@ def wt(name="claude-11371-x", branch="claude/11371-x"):
 
 
 class World:
-    """decide() with GitHub and the filesystem answered from here: the sid search (`run`), the held card's oracle
-    reads, every claimed card's state, the worktree checks and the transcript."""
+    """decide() with GitHub and the filesystem answered from here: the sid search and every other command (`run`),
+    each held card's oracle `--json`, brief and comments, every claimed card's state, the worktree checks and the
+    transcript. By default #11371 is a held card whose check-by is this session's own wait, proven as #12383 asks."""
 
-    def __init__(self, search=(0, "false 1\n11371"), held=JSON_HELD, card="CLOSED", worktree=(), transcript=True):
-        self.search, self.held, self.card, self.worktree, self.transcript = search, held, card, list(worktree), transcript
-        self.searches = []
+    def __init__(self, search=(0, "false 1\n11371"), held=JSON_HELD, card="CLOSED", worktree=(), transcript=True,
+                 jsons=None, briefs=None, comments=None, gh=None, cwd=None):
+        self.search, self.card, self.worktree, self.transcript = search, card, list(worktree), transcript
+        self.jsons = {"11371": held, **(jsons or {})}
+        self.briefs = {"11371": own_wait(), **(briefs or {})}
+        self.comments = {"11371": [CLAIM, CHECK], **(comments or {})}
+        self.gh = gh or {}  # leading words of a command -> (rc, out); any other command fails
+        self.cwd = cwd  # worktree_state() of a path that is not a claude-* worktree (the session's cwd)
+        self.searches, self.calls, self.oracle_reads = [], [], []
 
     def run(self, cmd, timeout=30, cwd=None):
+        self.calls.append(cmd)
         if cmd[:5] == ["gh", "api", "-X", "GET", "search/issues"]:
             self.searches.append(cmd)
             return self.search
+        for head, answer in self.gh.items():
+            if tuple(cmd[:len(head)]) == head:
+                return answer
         return 1, ""
 
+    def oracle_json(self, r, n, c):
+        self.oracle_reads.append(str(n))
+        return self.jsons.get(str(n))
+
+    def worktree_state(self, w, c):
+        if self.cwd is not None and not w["path"].name.startswith("claude-"):
+            return list(self.cwd)
+        return list(self.worktree)
+
     def __enter__(self):
-        brief = lambda r, n, c, at: BRIEF_HELD if str(n) == "11371" else None  # noqa: E731
         self.patches = [
             mock.patch.object(reaper, "run", side_effect=self.run),
             mock.patch.object(reaper, "indexed_checkbys", return_value=set()),
-            mock.patch.object(reaper, "oracle_json", side_effect=lambda r, n, c: self.held if str(n) == "11371" else None),
-            mock.patch.object(reaper, "oracle_brief", side_effect=brief),
+            mock.patch.object(reaper, "oracle_json", side_effect=self.oracle_json),
+            mock.patch.object(reaper, "oracle_brief", side_effect=lambda r, n, c, at: self.briefs.get(str(n))),
             mock.patch.object(reaper, "checkby_state", return_value="CLEAR"),
             mock.patch.object(reaper, "issue_state", return_value=self.card),
-            mock.patch.object(reaper, "issue_comments", return_value=[]),
-            mock.patch.object(reaper, "worktree_state", side_effect=lambda w, c: list(self.worktree)),
+            mock.patch.object(reaper, "issue_comments", side_effect=lambda r, n, c=None: self.comments.get(str(n), [])),
+            mock.patch.object(reaper, "worktree_state", side_effect=self.worktree_state),
             mock.patch.object(reaper, "transcript_path", return_value=Path("/x/t.jsonl") if self.transcript else None),
             mock.patch.object(reaper, "refresh_briefs", return_value=[])]
         for p in self.patches:
             p.start()
         reaper._claim_cache.clear()
         reaper._comments_cache.clear()
+        reaper._pr_cache.clear()
         return self
 
     def __exit__(self, *exc):
@@ -106,20 +147,14 @@ def decide(s, cfg=None, **world):
         return reaper.decide(s, cfg or dict(LIVE, DONE_RELEASE="shadow"), NOW)
 
 
+def candidate(s):
+    return bool(s.get("done_release_shadow") or s.get("done_release_close"))
+
+
 class Candidates(unittest.TestCase):
-    """The three keeps of the audit's cases, and what each mode does with them."""
+    """The keeps a done session is released through, and what each mode does with them."""
 
-    def test_a_done_reply_that_matches_the_waiting_keyword_is_a_candidate(self):
-        text = "I need your approval to close this later, nothing else open.\n\n" + DONE
-        s = session(tmux="sub-cost-1129", name="sub-cost-1129", last_text=text, idle_min=925.0)
-        keep = decide(s, search=(0, "false 0"))
-        self.assertEqual(keep, ["waiting"])  # shadow: kept, and says what it would do
-        self.assertEqual(s["done_release_shadow"]["overrode"], ["waiting"])
-        self.assertEqual(s["done_release_shadow"]["cards"], {})
-        keep = decide(session(last_text=text), dict(LIVE, DONE_RELEASE="apply"), search=(0, "false 0"))
-        self.assertEqual(keep, [])
-
-    def test_a_done_session_with_an_open_check_by_on_a_held_card_is_a_candidate(self):
+    def test_a_done_session_whose_held_check_by_is_its_own_wait_is_a_candidate(self):
         s = session()
         keep = decide(s)
         self.assertEqual(keep, ["check-by-open"])
@@ -127,21 +162,25 @@ class Candidates(unittest.TestCase):
         self.assertEqual(list(s["done_release_shadow"]["cards"]), ["11371"])
         self.assertNotIn("done_release_close", s)
 
-    def test_a_done_session_whose_check_by_cannot_be_read_is_a_candidate(self):
-        s = session(tmux="seo-geo-1206", name="stima-api-13", idle_min=304.0)
-        keep = decide(s, search=(1, ""))
-        self.assertEqual(keep, ["check-by-unknown"])
-        self.assertEqual(s["done_release_shadow"]["overrode"], ["check-by-unknown"])
-        self.assertEqual(s["done_release_shadow"]["cards"], {})
-
     def test_apply_clears_the_keeps_and_names_the_held_card_for_a_not_mine_comment(self):
         s = session()
-        self.assertEqual(decide(s, dict(LIVE, DONE_RELEASE="apply")), [])
+        self.assertEqual(decide(s, APPLY), [])
         self.assertEqual(s["done_release_close"]["overrode"], ["check-by-open"])
         claims, not_mine = reaper.close_claims(s, LIVE)
         self.assertEqual(claims, [(REPO, "11371")])
         self.assertEqual(list(not_mine), ["11371"])
+        self.assertIn(f"wait check-by {DUE}", not_mine["11371"])
         self.assertNotIn("done_release_shadow", s)
+
+    def test_shadow_and_apply_reach_the_same_verdict(self):
+        for world in ({}, {"held": JSON_HELD_DUE}, {"briefs": {"11371": owed("11371")}}, {"search": (1, "")},
+                      {"cwd": ["uncommitted:x"]}):
+            with self.subTest(world=world):
+                a, b = session(), session()
+                decide(a, **world)
+                decide(b, APPLY, **world)
+                self.assertEqual(bool(a.get("done_release_shadow")), bool(b.get("done_release_close")))
+                self.assertEqual(a.get("done_release_held"), b.get("done_release_held"))
 
     def test_a_branch_claim_whose_card_is_closed_does_not_keep_it(self):
         for card in ("CLOSED", "MERGED"):
@@ -155,9 +194,17 @@ class Candidates(unittest.TestCase):
         released = [{"createdAt": "2026-12-07T00:00:00Z", "body": f"Claimed by Claude Code session {SID[:8]}"},
                     {"createdAt": "2026-12-07T01:00:00Z", "body": f"Released by kaka-10669 session {SID} (done)"}]
         s = session(claims=[(REPO, "7981")], owned=[wt()])
-        with World(card="OPEN"), mock.patch.object(reaper, "issue_comments", return_value=released):
-            keep = reaper.decide(s, dict(LIVE, DONE_RELEASE="apply"), NOW)
-        self.assertEqual(keep, [])
+        self.assertEqual(decide(s, APPLY, card="OPEN", comments={"7981": released}), [])
+        self.assertIn("done_release_close", s)
+
+    def test_a_waiting_keyword_reply_with_no_open_pull_request_is_a_candidate(self):
+        # the reply states open work (`待 merge`) beside the keyword, names no issue, and no PR is open on its branch
+        text = "The fix is 待 merge by the release owner; the approval is theirs.\n\nSESSION-DONE: handed over"
+        s = session(claims=[(REPO, "7981")], owned=[wt("claude-7981-x", "claude/7981-x")], last_text=text)
+        gh = {ORIGIN: (0, "git@github.com:theQuert/stima-api.git\n"), PR_LIST: (0, "")}
+        keep = decide(s, search=(0, "false 0"), gh=gh)
+        self.assertEqual(keep, ["waiting-keyword"])
+        self.assertEqual(s["done_release_shadow"], {"overrode": ["waiting-keyword"], "cards": {}})
 
     def test_the_default_mode_is_shadow_and_the_grace_is_thirty_minutes(self):
         self.assertEqual(reaper.DEFAULTS["DONE_RELEASE"], "shadow")
@@ -171,7 +218,8 @@ class Candidates(unittest.TestCase):
     def test_off_marks_nothing(self):
         s = session()
         self.assertEqual(decide(s, dict(LIVE, DONE_RELEASE="off")), ["check-by-open"])
-        self.assertNotIn("done_release_shadow", s)
+        self.assertFalse(candidate(s))
+        self.assertNotIn("done_release_held", s)
 
     def test_a_not_done_reply_or_one_prompted_since_is_no_candidate(self):
         for kw in ({"last_text": "Still looking at it."}, {"prompt_at": NOW - 10},
@@ -187,47 +235,174 @@ class Candidates(unittest.TestCase):
         self.assertNotIn("done_release_shadow", s)
 
 
+class Unknowns(unittest.TestCase):
+    """F1, F2: an unknown in the held read keeps the session, and so does a card the read did not reach."""
+
+    def assertKept(self, s, why=None, **world):
+        for mode in ("shadow", "apply"):
+            t = dict(s)
+            keep = decide(t, dict(LIVE, DONE_RELEASE=mode), **world)
+            self.assertTrue(keep, mode)
+            self.assertFalse(candidate(t), f"{mode}: {t.get('done_release_shadow') or t.get('done_release_close')}")
+            if why:
+                self.assertIn(why, " ".join(keep + (t.get("done_release_held") or [])), mode)
+
+    def test_a_failed_or_incomplete_search_keeps_it(self):
+        self.assertKept(session(), "check-by-unknown", search=(1, ""))
+        self.assertKept(session(), "check-by-unknown", search=(0, "true 1\n11371"))
+        self.assertKept(session(), "check-by-unknown", search=(0, "false 2\n11371"))  # the count does not match
+
+    def test_an_unreadable_oracle_for_a_held_card_keeps_it(self):
+        self.assertKept(session(), "check-by-unknown", held=None)
+        self.assertKept(session(), "check-by-unknown", held={"state": "open", "claimant": {"session": SID}})
+
+    def test_an_unreadable_card_after_an_own_wait_keeps_it(self):
+        # #11371 is an own wait, so the read goes on; #12001 cannot be read
+        self.assertKept(session(), "check-by-unknown", search=(0, "false 2\n11371\n12001"))
+        self.assertKept(session(idle_min=45.0), "check-by-unknown", search=(0, "false 2\n11371\n12001"))
+
+    def test_the_held_lookups_cap_keeps_it(self):
+        nums = [str(20000 + i) for i in range(reaper.HELD_LOOKUPS + 1)]
+        closed = {n: {"state": "closed"} for n in nums}
+        search = (0, f"false {len(nums)}\n" + "\n".join(nums))
+        self.assertKept(session(), "check-by-unknown", search=search, jsons=closed)
+        self.assertKept(session(idle_min=45.0), "check-by-unknown", search=search, jsons=closed)
+
+    def test_a_card_after_the_first_open_one_is_read_before_a_release(self):
+        # the shadow read stops at #11371 (OPEN); #12000, a card whose agent step this session owes, comes after it
+        world = {"search": (0, "false 2\n11371\n12000"), "jsons": {"12000": JSON_HELD_CLEAR},
+                 "briefs": {"12000": owed("12000")}}
+        self.assertKept(session(), "owed-step:#12000", **world)
+        s = session()
+        decide(s, APPLY, **world)
+        self.assertNotIn("12000", s.get("held_cards") or {})
+        # and in the other order the owed card is read first
+        self.assertKept(session(), "owed-step:#12000", **dict(world, search=(0, "false 2\n12000\n11371")))
+
+    def test_the_cards_of_a_released_session_are_every_card_it_read(self):
+        world = {"search": (0, "false 3\n11371\n11372\n11373"), "jsons": {"11372": JSON_HELD, "11373": {"state": "closed"}},
+                 "briefs": {"11372": own_wait("11372")}, "comments": {"11372": [CLAIM, CHECK]}}
+        s = session()
+        self.assertEqual(decide(s, APPLY, **world), [])
+        self.assertEqual(sorted(s["held_cards"]), ["11371", "11372"])
+
+    def test_check_by_unknown_is_never_soft(self):
+        self.assertFalse(reaper._done_release_soft("check-by-unknown", session(), LIVE))
+        for k in ("card-unknown:#1", "held-unknown:#1", "open-pr-unknown:x", "issue-unknown:#1", "claim-unknown",
+                  "unchecked:x", "open-pr:r#1", "owed-step:#1"):
+            self.assertFalse(reaper._done_release_soft(k, session(), LIVE), k)
+
+
+class OpenHeldCards(unittest.TestCase):
+    """F3: an open held card ends only on proof that the wait is this session's own (#12383)."""
+
+    def assertKept(self, **world):
+        for mode in ("shadow", "apply"):
+            t = session()
+            keep = decide(t, dict(LIVE, DONE_RELEASE=mode), **world)
+            self.assertIn("check-by-open", keep, mode)
+            self.assertFalse(candidate(t), mode)
+            self.assertEqual(t["done_release_held"], ["check-by-open"], mode)
+
+    def test_an_open_card_whose_oracle_step_is_an_agent_step_it_owes(self):
+        self.assertKept(briefs={"11371": owed("11371")})
+
+    def test_an_open_card_with_an_overdue_check(self):
+        self.assertKept(held=JSON_HELD_DUE)
+
+    def test_a_wait_line_that_is_not_the_oracles_own(self):
+        self.assertKept(briefs={"11371": BRIEF_LOOSE})
+
+    def test_a_check_by_the_brief_does_not_name_or_one_posted_before_its_claim(self):
+        self.assertKept(held=dict(JSON_HELD, pending_check_by="2027-02-02T08:00:00Z"))
+        self.assertKept(comments={"11371": [dict(CHECK, createdAt="2027-01-13T00:00:00Z"), CLAIM]})
+
+    def test_a_never_close_name_is_not_proven(self):
+        s = session(tmux="uiux-1", name="uiux-1")
+        decide(s, dict(LIVE, NEVER_CLOSE="uiux*"))
+        self.assertFalse(candidate(s))
+
+
 class Grace(unittest.TestCase):
     def test_a_session_idle_under_the_grace_is_kept_and_no_candidate(self):
         s = session(idle_min=20.0, text_at=NOW - 20 * 60)
-        keep = decide(s, dict(LIVE, DONE_RELEASE="apply"))
+        keep = decide(s, APPLY)
         self.assertTrue(keep)
         self.assertNotIn("done_release_close", s)
 
     def test_the_grace_replaces_the_idle_wait_between_thirty_and_sixty_minutes(self):
         s = session(idle_min=45.0, text_at=NOW - 45 * 60)
-        keep = decide(s, dict(LIVE, DONE_RELEASE="apply"))
+        keep = decide(s, APPLY)
         self.assertEqual(keep, [])
-        self.assertEqual(s["done_release_close"]["overrode"], ["idle:45<60min", "check-by-open"])
+        self.assertEqual(s["done_release_close"]["overrode"], ["idle:45<60min"])
+        self.assertEqual(list(s["done_release_close"]["cards"]), ["11371"])
 
     def test_the_grace_is_the_conf_value(self):
         s = session(idle_min=45.0, text_at=NOW - 45 * 60)
-        self.assertTrue(decide(s, dict(LIVE, DONE_RELEASE="apply", DONE_RELEASE_MINUTES="50")))
+        self.assertTrue(decide(s, dict(APPLY, DONE_RELEASE_MINUTES="50")))
         s = session(idle_min=30.0, text_at=NOW - 30 * 60)
-        self.assertEqual(decide(s, dict(LIVE, DONE_RELEASE="apply")), [])
+        self.assertEqual(decide(s, APPLY), [])
 
 
 class Kept(unittest.TestCase):
-    """Unsaved or running work, a pane question, an open card: the session stays whatever the mode."""
+    """Unsaved or running work, a question, an open card: the session stays whatever the mode."""
 
     def assertKept(self, s, expect, **world):
         for mode in ("shadow", "apply"):
             t = dict(s)
             keep = decide(t, dict(LIVE, DONE_RELEASE=mode), **world)
-            self.assertIn(expect, " ".join(keep), f"{mode}: {keep}")
-            self.assertNotIn("done_release_shadow", t)
-            self.assertNotIn("done_release_close", t)
+            self.assertIn(expect, " ".join(keep + (t.get("done_release_held") or [])), f"{mode}: {keep}")
+            self.assertFalse(candidate(t), mode)
 
     def test_unpushed_or_uncommitted_work(self):
         s = session(claims=[(REPO, "7981")], owned=[wt()], tmux="sprint-devflow")
         self.assertKept(s, "unpushed:", worktree=["unpushed:claude-11371-x"])
         self.assertKept(s, "uncommitted:", worktree=["uncommitted:claude-11371-x", "unpushed:claude-11371-x"])
 
+    def test_unsaved_work_in_a_cwd_it_does_not_own_as_a_worktree(self):
+        for state in (["uncommitted:x"], ["unpushed:x"], ["unchecked:x"]):
+            with self.subTest(state=state):
+                self.assertKept(session(cwd="/w/x"), state[0], cwd=state)
+                self.assertKept(session(cwd="/w/x", owned=[wt("claude-9-x", "claude/9-x")]), state[0], cwd=state)
+
+    def test_a_cwd_that_is_an_owned_worktree_is_read_once_as_one(self):
+        w = wt()
+        s = session(cwd=str(w["path"]), owned=[w])
+        self.assertEqual(decide(s, APPLY, cwd=["uncommitted:x"]), [])
+
     def test_a_question_on_the_pane(self):
         text = "Please confirm.\n\n" + DONE
         self.assertKept(session(asking=True, last_text=text), "waiting")
         self.assertKept(session(asking=True), "waiting")
         self.assertKept(session(screen_tail="Do you want to proceed?\n 1. Yes"), "handoff-pending:prompt")
+
+    def test_a_question_to_a_person_in_the_reply(self):
+        for text in ("Leo，要 A 還是 B？請確認後我再 merge。", "I need your approval to close this later, nothing else open.",
+                     "Please approve the deploy?"):
+            with self.subTest(text=text):
+                self.assertKept(session(tmux="sub-cost-1129", name="sub-cost-1129", last_text=text + "\n\n" + DONE),
+                                "waiting")
+
+    def test_the_waiting_rule_reads_the_done_line_and_the_question_marks(self):
+        s = session()
+        self.assertTrue(reaper._waiting_soft(dict(s, last_text="All shipped.\n\nSESSION-DONE: the approval is Leo's"), LIVE))
+        self.assertFalse(reaper._waiting_soft(dict(s, last_text="Awaiting approval.\n\n" + DONE), LIVE))
+        self.assertFalse(reaper._waiting_soft(dict(s, last_text="Merge it now?\n\nSESSION-DONE: approval asked"), LIVE))
+        self.assertFalse(reaper._waiting_soft(dict(s, last_text="要合併嗎？\n\nSESSION-DONE: 授權 asked"), LIVE))
+        self.assertFalse(reaper._waiting_soft(dict(s, last_text="請確認\nSESSION-DONE: x"), dict(LIVE)))
+        self.assertTrue(reaper._done_release_soft("waiting", dict(s, last_text="x\n\nSESSION-DONE: 等你 later"), LIVE))
+        self.assertFalse(reaper._done_release_soft("waiting", dict(s, asking=True, last_text="x\n\nSESSION-DONE: ok"), LIVE))
+
+    def test_a_waiting_keyword_reply_that_names_an_open_or_unknown_pull_request(self):
+        text = "PR #12999 is open and needs your approval to merge.\n\nSESSION-DONE: handed over"
+        s = session(claims=[(REPO, "7981")], owned=[wt("claude-7981-x", "claude/7981-x")], last_text=text)
+        origin = {ORIGIN: (0, "git@github.com:theQuert/stima-api.git\n")}
+        self.assertKept(s, "open-pr:theQuert/stima-api#12999", search=(0, "false 0"), gh={**origin, PR_LIST: (0, "12999\n")})
+        self.assertKept(s, "open-pr-unknown:", search=(0, "false 0"), gh={**origin, PR_LIST: (1, "")})
+        # no PR on its branch, but the reply names #12999: the named read cannot place it, so it keeps
+        self.assertKept(s, "open-pr-unknown:no-worktree", search=(0, "false 0"), gh={**origin, PR_LIST: (0, "")})
+        s = session(claims=[(REPO, "7981")], owned=[], last_text=text)
+        self.assertKept(s, "open-pr", search=(0, "false 0"), gh={PR_LIST: (0, "12999\n")})
 
     def test_a_running_shell_a_loop_a_scheduled_task_a_subagent_or_an_unread_transcript(self):
         for kw, why in (({"bg_shells": [901]}, "shell-child"), ({"loop": True}, "loop-pending"),
@@ -243,17 +418,20 @@ class Kept(unittest.TestCase):
         self.assertKept(s, "card-open:#7981", card="OPEN")
         self.assertKept(s, "card-unknown:#7981", card="UNKNOWN")
 
-    def test_a_card_open_below_the_idle_threshold_is_read_here_too(self):
-        s = session(claims=[(REPO, "7981")], owned=[wt()], idle_min=45.0, text_at=NOW - 45 * 60)
-        for mode in ("shadow", "apply"):
-            t = dict(s)
-            self.assertTrue(decide(t, dict(LIVE, DONE_RELEASE=mode), card="OPEN"))
-            self.assertNotIn("done_release_shadow", t)
-            self.assertNotIn("done_release_close", t)
+    def test_a_card_open_or_unknown_below_the_idle_threshold_is_read_here_too(self):
+        for card, why in (("OPEN", "card-open:#7981"), ("UNKNOWN", "card-unknown:#7981")):
+            with self.subTest(card=card):
+                s = session(claims=[(REPO, "7981")], owned=[wt()], idle_min=45.0, text_at=NOW - 45 * 60)
+                self.assertKept(s, why, card=card)
 
     def test_a_held_card_whose_step_is_owed_or_unknown(self):
-        s = session()
-        self.assertKept(s, "held-unknown:#11371", held=JSON_HELD_CLEAR)
+        self.assertKept(session(), "held-unknown:#11371", held=JSON_HELD_CLEAR)
+
+    def test_a_held_keep_found_only_by_the_release_itself(self):
+        # under the idle threshold decide() reads no held card; the release reads them, and their keeps stand
+        s = session(idle_min=45.0, text_at=NOW - 45 * 60)
+        self.assertKept(s, "owed-step:#12000", search=(0, "false 1\n12000"), jsons={"12000": JSON_HELD_CLEAR},
+                        briefs={"12000": owed("12000")})
 
     def test_a_routed_session_and_a_blocked_one(self):
         s = session()
@@ -264,16 +442,120 @@ class Kept(unittest.TestCase):
             self.assertIn("routed:#11371", keep)
             self.assertNotIn("done_release_shadow", t)
         t = session(last_text="BLOCKED:#555 waits for a person\n\n" + DONE)
-        decide(t, dict(LIVE, DONE_RELEASE="apply"))
+        decide(t, APPLY)
         self.assertNotIn("done_release_close", t)
 
+    def test_a_never_close_name(self):
+        for mode in ("shadow", "apply"):
+            t = session(tmux="uiux-1", name="uiux-1")
+            self.assertEqual(decide(t, dict(LIVE, DONE_RELEASE=mode, NEVER_CLOSE="uiux*")), ["check-by-open"])
+            self.assertFalse(candidate(t))
+
     def test_a_failure_in_the_trial_keeps_the_session_and_says_so(self):
-        s = session(last_text="Please confirm the approval.\n\n" + DONE)
-        with World(), mock.patch.object(reaper, "held_gate", side_effect=RuntimeError("boom")):
-            keep = reaper.decide(s, dict(LIVE, DONE_RELEASE="apply"), NOW)
-        self.assertEqual(keep, ["waiting"])
+        s = session()
+        with World(), mock.patch.object(reaper, "done_release_held", side_effect=RuntimeError("boom")):
+            keep = reaper.decide(s, APPLY, NOW)
+        self.assertEqual(keep, ["check-by-open"])
         self.assertIn("RuntimeError: boom", s["done_release_error"])
         self.assertNotIn("done_release_close", s)
+
+
+class OnlySessionDone(unittest.TestCase):
+    """F9: the release needs the `SESSION-DONE:` line itself; `SESSION-STATE: IDLE_NO_WORK` is not one."""
+
+    def test_idle_no_work_is_no_candidate(self):
+        for text in ("This session may be closed.\n\nSESSION-STATE: IDLE_NO_WORK", "nothing to do\n\nSESSION-STATE: IDLE_NO_WORK"):
+            with self.subTest(text=text):
+                s = session(last_text=text, idle_min=45.0, text_at=NOW - 45 * 60)
+                self.assertTrue(reaper.said_done(s))  # the grace path's own reading still counts it
+                self.assertTrue(decide(s, APPLY))
+                self.assertFalse(candidate(s))
+
+
+class Pinned(unittest.TestCase):
+    """F8: three guarantees, each shown to fail under its mutant (the report names them)."""
+
+    def test_a_keep_from_the_held_cards_the_release_reads_itself_keeps(self):
+        s = session(idle_min=45.0, text_at=NOW - 45 * 60)
+        keep = decide(s, APPLY, search=(0, "false 1\n12000"), jsons={"12000": JSON_HELD_CLEAR},
+                      briefs={"12000": owed("12000")})
+        self.assertEqual(keep, ["idle:45<60min"])
+        self.assertEqual(s["done_release_held"], ["owed-step:#12000"])
+        self.assertNotIn("done_release_close", s)
+
+    def test_an_unknown_branch_card_keeps(self):
+        s = session(claims=[(REPO, "7981")], owned=[wt()], idle_min=45.0, text_at=NOW - 45 * 60)
+        keep = decide(s, APPLY, card="UNKNOWN")
+        self.assertEqual(keep, ["idle:45<60min"])
+        self.assertEqual(s["done_release_held"], ["card-unknown:#7981"])
+        self.assertNotIn("done_release_close", s)
+
+    def test_never_close_is_in_the_gate(self):
+        # no held card: only the gate's own never_close() can keep it (claim_class() checks the name on held cards too)
+        for mode in ("shadow", "apply"):
+            with self.subTest(mode=mode):
+                cfg = dict(LIVE, DONE_RELEASE=mode)
+                s = session(tmux="uiux-1", name="uiux-1", idle_min=45.0, text_at=NOW - 45 * 60)
+                self.assertEqual(decide(s, dict(cfg, NEVER_CLOSE="uiux*"), search=(0, "false 0")), ["idle:45<60min"])
+                self.assertFalse(candidate(s))
+                t = session(tmux="uiux-1", name="uiux-1", idle_min=45.0, text_at=NOW - 45 * 60)
+                decide(t, cfg, search=(0, "false 0"))
+                self.assertTrue(candidate(t))  # the same session under an empty NEVER_CLOSE: only the name keeps it
+
+    def test_an_unknown_or_unread_held_read_keeps_even_when_held_gate_returns_no_keep(self):
+        # F1, F2: the release checks the read itself, not only held_gate()'s summary of it
+        for held, why in (((["OPEN", "UNKNOWN"], {"11371": "OPEN"}, [None], []), "check-by-unknown"),
+                          ((["OPEN"], {"11371": "OPEN"}, [None], ["12000"]), "held-unread:#12000"),
+                          ((["OPEN"], {"11371": "OPEN"}, [(["11371", "12000"], 1, [SID])], []), "held-unread:resume")):
+            with self.subTest(why=why):
+                s = session(idle_min=45.0, text_at=NOW - 45 * 60, _held=held)
+                with mock.patch.object(reaper, "held_gate", return_value=[]):
+                    self.assertTrue(decide(s, APPLY))
+                self.assertEqual(s["done_release_held"], [why])
+                self.assertFalse(candidate(s))
+
+
+class Cost(unittest.TestCase):
+    """F11: off does no DONE_RELEASE work; shadow and apply reuse the sweep's held search. DONE_GRACE is off here: its
+    own trial (a copy of the session) makes its own search, which is not this path's cost."""
+
+    CFG = dict(LIVE, DONE_GRACE="off")
+
+    def test_off_reads_nothing_for_the_release(self):
+        s = session(idle_min=45.0, text_at=NOW - 45 * 60)  # decide() itself reads no held card under the threshold
+        with World() as w:
+            reaper.decide(s, dict(self.CFG, DONE_RELEASE="off"), NOW)
+        self.assertEqual((w.searches, w.oracle_reads), ([], []))
+        with World() as w:
+            reaper.decide(session(idle_min=45.0, text_at=NOW - 45 * 60), self.CFG, NOW)
+        self.assertEqual(len(w.searches), 1)  # shadow: the one search decide() did not make
+
+    def test_shadow_reuses_the_search_decide_made(self):
+        with World() as w:
+            s = session()
+            reaper.decide(s, self.CFG, NOW)
+        self.assertIn("done_release_shadow", s)
+        self.assertEqual(len(w.searches), 1)
+        with World() as w:
+            s = session(idle_min=45.0, text_at=NOW - 45 * 60)
+            reaper.decide(s, dict(self.CFG, DONE_RELEASE="apply"), NOW)
+            reaper.decide(s, dict(self.CFG, DONE_RELEASE="apply"), NOW)  # a second decide (confirm_close()) searches no more
+        self.assertEqual(len(w.searches), 1)
+
+    def test_a_session_a_cheap_gate_keeps_costs_no_read(self):
+        for kw in ({"bg_shells": [1]}, {"asking": True}, {"last_text": "Please approve the merge?\n\n" + DONE}, {"tmux": "infra"}):
+            with self.subTest(kw=kw), World() as w:
+                reaper.decide(session(idle_min=45.0, text_at=NOW - 45 * 60, **kw), self.CFG, NOW)
+                self.assertEqual(w.searches, [])
+
+    def test_done_held_rows_make_no_github_read(self):
+        s = session(claims=[(REPO, "7981")], owned=[wt()], text_at=NOW - 3 * H)
+        with mock.patch.dict(reaper._issue_cache, {}, clear=True), \
+             mock.patch.dict(reaper._comments_cache, {}, clear=True), \
+             mock.patch.object(reaper, "run", side_effect=AssertionError("a GitHub read")):
+            rows = reaper.done_held_rows([(s, ["check-by-open"], "keep")], LIVE, NOW)
+        self.assertEqual(rows[0]["keeps"], ["check-by-open", "card-unknown:#7981"])
+        self.assertIsNone(rows[0]["excused"])
 
 
 class NameFloor(unittest.TestCase):
@@ -316,7 +598,7 @@ class NameFloor(unittest.TestCase):
                 self.assertFalse(reaper.protected(cfg, name))
                 self.assertFalse(reaper.never_close({"tmux": name}, cfg))
         s = session(tmux="infra-tools", name="infra-tools")
-        self.assertEqual(decide(s, cfg), [])
+        self.assertEqual(decide(s, dict(cfg, ORACLE_NOT_MINE="shadow")), [])
         self.assertIn("done_release_close", s)
 
     def test_a_conf_that_sets_protect_and_never_close_still_adds_to_the_floor(self):
@@ -343,6 +625,20 @@ class NameFloor(unittest.TestCase):
             job = {"name": name, "state": "done", "inFlight": {"tasks": 0, "queued": 0}}
             self.assertEqual(reaper.bg_judge("a0000001", worker, job, table, set(), cfg, NOW), ("", "protected"), name)
 
+    def test_a_no_agent_tmux_session_with_a_held_name_is_never_due(self):
+        # P-1: release_dead_claims() releases the cards of a `due` no-agent session (NO_AGENT_RELEASE=apply live)
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        cfg = dict(reaper.DEFAULTS, STATE_DIR=str(d), NO_AGENT_GRACE_HOURS="6", NEVER_CLOSE="uiux*", PROTECT="keep-*")
+        names = ("infra", "anyfast", "anyfast-pricing", "relay-sop-11230", "uiux-1", "keep-me", "infra-tools", "skill-audit")
+        live = {n: {"id": f"${i}", "agent": False, "activity": NOW - 7 * H} for i, n in enumerate(names)}
+        reaper.no_agent_sessions(cfg, NOW, live)
+        got = reaper.no_agent_sessions(cfg, NOW + 7 * H, live)
+        self.assertEqual(sorted(got["due"]), ["infra-tools", "skill-audit"])
+        self.assertEqual(got["young"], {})
+        self.assertEqual(sorted(reaper.no_agent_sessions(dict(cfg, NO_AGENT_NEVER="skill-*"), NOW + 7 * H, live)["due"]),
+                         ["infra-tools"])
+
     def test_reap_itself_refuses_a_floor_name(self):
         s = session(tmux="relay-sop-11230", name="relay-sop-11230", status_at=5, file="/nonexistent/f.json", start="x",
                     pane="%1")
@@ -359,11 +655,15 @@ class NameFloor(unittest.TestCase):
 
 
 class DoneHeld(unittest.TestCase):
-    def rows(self, *entries, cfg=None, cards="CLOSED"):
-        seen = [(s, keep, outcome) for s, keep, outcome in entries]
-        with mock.patch.object(reaper, "issue_state", return_value=cards), mock.patch.object(reaper, "issue_comments",
-                                                                                              return_value=[]):
-            return reaper.done_held_rows(seen, cfg or dict(LIVE), NOW)
+    def rows(self, *entries, cfg=None, cards="CLOSED", read=True):
+        """done_held_rows() on what the sweep read (`read`: every claimed card's state and comments are cached)."""
+        refs = [(r, n) for s, _, _ in entries for r, n in s.get("claims") or ()]
+        states = {(r, str(n)): cards for r, n in refs} if read else {}
+        comments = {(r, n): [] for r, n in refs} if read else {}
+        with mock.patch.dict(reaper._issue_cache, states, clear=True), \
+             mock.patch.dict(reaper._comments_cache, comments, clear=True), \
+             mock.patch.object(reaper, "run", side_effect=AssertionError("a GitHub read")):
+            return reaper.done_held_rows(list(entries), cfg or dict(LIVE), NOW)
 
     def done(self, hours, **kw):
         return session(text_at=NOW - hours * H, idle_min=hours * 60, **kw)
@@ -380,7 +680,7 @@ class DoneHeld(unittest.TestCase):
                 self.assertTrue(self.rows((self.done(3.0), keep, "keep"))[0]["excused"])
         for keep in (["check-by-open"], ["waiting"], ["claim-unknown"], ["check-by-unknown", "waiting-keyword"]):
             with self.subTest(keep=keep):
-                self.assertFalse(self.rows((self.done(3.0), keep, "keep"))[0]["excused"])
+                self.assertIs(self.rows((self.done(3.0), keep, "keep"))[0]["excused"], False)
 
     def test_a_protected_or_never_close_name_is_listed_and_excused(self):
         cfg = dict(LIVE, PROTECT="keep-*", NEVER_CLOSE="uiux*")
@@ -388,7 +688,20 @@ class DoneHeld(unittest.TestCase):
                         cfg=cfg)
         self.assertEqual([(r["tmux"], r["excused"]) for r in got], [("infra", True), ("keep-x", True), ("uiux-1", True)])
 
-    def test_only_a_session_past_the_alert_hours_after_its_own_done_with_every_card_closed_is_listed(self):
+    def test_a_card_that_cannot_be_read_lists_the_session_as_held_unknown(self):
+        # F10: the row is there, `excused` null (a reader counts it as held) and its keeps name the card
+        s = self.done(4.0, claims=[(REPO, "7981")], owned=[wt()])
+        for kw in ({"cards": "UNKNOWN"}, {"read": False}):
+            with self.subTest(kw=kw):
+                got = self.rows((s, ["check-by-open"], "keep"), **kw)
+                self.assertEqual(got, [{"tmux": "kaka-10669", "sid": SID[:8], "hours": 4.0,
+                                        "keeps": ["check-by-open", "card-unknown:#7981"], "excused": None}])
+        got = self.rows((s, ["card-unknown:#7981"], "keep"), cards="UNKNOWN")
+        self.assertEqual(got[0]["keeps"], ["card-unknown:#7981"])
+        got = self.rows((s, ["unpushed:x"], "keep"), cards="UNKNOWN")
+        self.assertIs(got[0]["excused"], True)  # unsaved work excuses it, whatever the card
+
+    def test_only_a_session_past_the_alert_hours_after_its_own_done_with_no_open_card_is_listed(self):
         young = self.done(1.0)
         not_done = session(last_text="working", text_at=NOW - 5 * H)
         reaped = self.done(4.0, tmux="gone")
@@ -405,19 +718,19 @@ class Report(unittest.TestCase):
         s = session()
         keep = decide(s)
         line = reaper.report_line(dict(s, claim_marks=[], descendants=0), keep, "would-close")
-        self.assertIn("would-close: done release (shadow): overrode check-by-open", line)
+        self.assertIn("would-close: done release (shadow): overrode check-by-open; cards #11371", line)
         applied = session()
-        decide(applied, dict(LIVE, DONE_RELEASE="apply"))
+        decide(applied, APPLY)
         self.assertIn("done release (apply): overrode check-by-open",
                       reaper.report_line(dict(applied, descendants=0), [], "reaped, verified"))
 
     def test_the_close_paths_list_it_with_its_mode_candidates_and_acted(self):
         a, b = session(), session(tmux="b")
         decide(a)
-        decide(b, dict(LIVE, DONE_RELEASE="apply"))
+        decide(b, APPLY)
         rows = reaper.path_rows(LIVE, True, [(a, ["check-by-open"], "would-close")], [], 0, [], 0)
         self.assertEqual(rows["DONE_RELEASE"], ("shadow", 1, 0))
-        rows = reaper.path_rows(dict(LIVE, DONE_RELEASE="apply"), True,
+        rows = reaper.path_rows(APPLY, True,
                                 [(a, ["check-by-open"], "would-close"), (b, [], "reaped, verified")], [], 0, [], 0)
         self.assertEqual(rows["DONE_RELEASE"], ("apply", 1, 1))
         self.assertTrue(any(l.startswith("- DONE_RELEASE: shadow; candidates 1; acted 0 (reports only")
@@ -426,8 +739,8 @@ class Report(unittest.TestCase):
 
     def test_the_close_log_names_the_rule_and_its_own_threshold(self):
         s = session(idle_min=45.0)
-        decide(s, dict(LIVE, DONE_RELEASE="apply"))
-        info = reaper.close_info(s, dict(LIVE, DONE_RELEASE="apply"), NOW)
+        decide(s, APPLY)
+        info = reaper.close_info(s, APPLY, NOW)
         self.assertEqual((info["reason"], info["threshold"], info["said_done"]), ("done-release", 30, True))
 
 
@@ -437,13 +750,13 @@ class NotMineComment(unittest.TestCase):
     def test_the_held_card_gets_a_not_mine_comment_and_no_release(self):
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d)
-        cfg = dict(LIVE, DONE_RELEASE="apply", REAPED_DIR=str(d / "reaped"), CLOSED_LOG=str(d / "closed.md"))
+        cfg = dict(APPLY, REAPED_DIR=str(d / "reaped"), CLOSED_LOG=str(d / "closed.md"))
         s = session(claims=[(REPO, "7981")], owned=[wt()])
         self.assertEqual(decide(s, cfg), [])
         claims, not_mine = reaper.close_claims(s, cfg)
         self.assertEqual(sorted(n for _, n in claims), ["11371", "7981"])
         with mock.patch.object(reaper, "oracle_json", return_value=JSON_HELD), \
-             mock.patch.object(reaper, "oracle_brief", return_value=BRIEF_HELD), \
+             mock.patch.object(reaper, "oracle_brief", return_value=own_wait()), \
              mock.patch.object(reaper, "has_marker", return_value=False), \
              mock.patch.object(reaper, "issue_comments", return_value=[]), \
              mock.patch.object(reaper, "comment", return_value=True) as comment:
@@ -459,14 +772,15 @@ class NotMineComment(unittest.TestCase):
 
 
 class Counter(unittest.TestCase):
-    """DONE_RELEASE counts clean rounds like the other shadow paths and writes `DONE_RELEASE=apply` itself."""
+    """DONE_RELEASE counts clean rounds like the other shadow paths; only a pull request promotes it (F4)."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         self.live = self.tmp / "session-reaper.conf"
-        self.live.write_text("APPLY=1\nDONE_RELEASE=shadow\nSTATE_DONE=off\nORACLE_NOT_MINE=off\nDONE_GRACE=off\n"
-                             "BARE_TMUX=off\nBG_STOP=off\n")
+        self.conf = ("APPLY=1\nDONE_RELEASE=shadow\nSTATE_DONE=off\nORACLE_NOT_MINE=off\nDONE_GRACE=off\n"
+                     "BARE_TMUX=off\nBG_STOP=off\n")
+        self.live.write_text(self.conf)
         self.sdir = self.tmp / "state"
         self.sdir.mkdir()
         patcher = mock.patch.object(reaper, "CONFIG", self.live)
@@ -477,27 +791,31 @@ class Counter(unittest.TestCase):
         seen = []
         for sid in sids:
             s = {"sid": sid, "tmux": f"t-{sid}", "status": status, "idle_min": 90, "status_at": active,
-                 "done_release_shadow": {"overrode": ["waiting"], "cards": {}}}
-            seen.append((s, ["waiting"], "would-close"))
+                 "done_release_shadow": {"overrode": ["check-by-open"], "cards": {}}}
+            seen.append((s, ["check-by-open"], "would-close"))
         return reaper.shadow_rounds(reaper.load_config(self.live), str(self.live), seen, self.sdir, NOW + i * 1800,
                                     False, {}, {})
 
     def counter(self):
         return json.loads(reaper.rounds_path(self.sdir, self.live).read_text())["DONE_RELEASE"]
 
-    def test_it_is_a_shadow_source_counted_by_the_existing_rule(self):
+    def test_it_is_a_shadow_source_promoted_by_a_pull_request_only(self):
         self.assertIn("DONE_RELEASE", reaper.SHADOW_SOURCES)
-        self.assertNotIn("DONE_RELEASE", reaper.PR_ONLY_SOURCES)
-        self.assertTrue(reaper._source_hit({"done_release_shadow": {"overrode": ["waiting"], "cards": {}}}, "DONE_RELEASE"))
+        self.assertIn("DONE_RELEASE", reaper.PR_ONLY_SOURCES)
+        self.assertTrue(reaper._source_hit({"done_release_shadow": {"overrode": ["x"], "cards": {}}}, "DONE_RELEASE"))
         self.assertFalse(reaper._source_hit({}, "DONE_RELEASE"))
 
-    def test_five_clean_rounds_over_three_sessions_write_apply(self):
+    def test_clean_rounds_are_counted_and_reported_and_the_conf_is_untouched(self):
         lines = []
-        for i in range(7):
+        for i in range(8):
             lines += self.sweep(i, ("a", "b", "c"))
-        self.assertIn("DONE_RELEASE=apply", self.live.read_text())
-        self.assertEqual(self.counter()["streak"], 5)  # the first round has nothing to verify; the flip ends the counting
-        self.assertEqual(sum("FLIP: DONE_RELEASE=apply" in l for l in lines), 1)
+        self.assertEqual(self.live.read_text(), self.conf)
+        self.assertEqual(self.counter()["streak"], 7)  # the first round has nothing to verify
+        self.assertNotIn("flipped_at", self.counter())
+        self.assertFalse(any("FLIP" in l for l in lines), lines)
+        last = [l for l in lines if l.startswith("- DONE_RELEASE=shadow:")][-1]
+        self.assertIn("7/5 clean rounds, 3 distinct sessions", last)
+        self.assertTrue(last.endswith("; promoted by a pull request only"), last)
 
     def test_a_candidate_used_after_it_was_called_finished_resets_the_streak(self):
         for i in range(3):
@@ -545,12 +863,21 @@ class Main(unittest.TestCase):
     def run_main(self, conf, reap=None):
         self.live.write_text(self.base + conf)
         reap = reap or mock.Mock(side_effect=AssertionError("a test run never reaps"))
+        self.searched = []
+
+        def held(s, cfg, skip=(), at=None):  # the sid search: #11371, a card each session holds by comment
+            self.searched.append(s["tmux"])
+            s["held_found"], s["held_resume"], s["held_left"] = {"11371": "OPEN"}, None, []
+            return ["OPEN"]
         patches = [mock.patch.object(reaper, "HOME", self.tmp), mock.patch.object(reaper, "CONFIG", self.live),
                    mock.patch.object(reaper, "gather", return_value=self.sessions()),
                    mock.patch.object(reaper, "reap", reap),
                    mock.patch.object(reaper, "recover_exiting", return_value=[]),
                    mock.patch.object(reaper, "alert"), mock.patch.object(reaper, "oracle_claims", return_value=[]),
-                   mock.patch.object(reaper, "held_checkbys", side_effect=lambda *a: ["UNKNOWN"]),
+                   mock.patch.object(reaper, "held_checkbys", side_effect=held),
+                   mock.patch.object(reaper, "oracle_brief", side_effect=lambda r, n, c, at: own_wait(n)),
+                   mock.patch.object(reaper, "oracle_json", return_value=JSON_HELD),
+                   mock.patch.object(reaper, "issue_comments", return_value=[CLAIM, CHECK]),
                    mock.patch.object(reaper, "transcript_path", return_value=Path("/x/t.jsonl")),
                    mock.patch.object(reaper, "worktree_state", return_value=[]),
                    mock.patch.dict(os.environ, {"CC_NEVER_KILL_PIDS": "", ss.ENV_FILE: str(self.live_file)})]
@@ -569,18 +896,20 @@ class Main(unittest.TestCase):
         rc, report = self.run_main("DONE_RELEASE=shadow\n")
         self.assertEqual(rc, 0)
         row = next(l for l in report.splitlines() if l.startswith("| kaka-10669 |"))
-        self.assertIn("would-close: done release (shadow): overrode check-by-unknown", row)
-        self.assertIn("would-close", row)
+        self.assertIn("would-close: done release (shadow): overrode check-by-open; cards #11371", row)
         self.assertIn("- DONE_RELEASE: shadow; candidates 1; acted 0 (reports only, closes nothing)", report)
         self.assertNotIn("done release", next(l for l in report.splitlines() if l.startswith("| infra |")))
         self.assertNotIn("done release", next(l for l in report.splitlines() if l.startswith("| work |")))
         self.assertIn("- DONE_RELEASE=shadow: 0/5 clean rounds", report)
+        self.assertIn("; promoted by a pull request only", next(l for l in report.splitlines()
+                                                               if l.startswith("- DONE_RELEASE=shadow:")))
+        self.assertEqual(self.searched.count("kaka-10669"), 1)  # decide()'s search is the release's too
         doc = json.loads(self.live_file.read_text())
         by = {r["tmux"]: r for r in doc["done_held"]}
         self.assertEqual(sorted(by), ["infra", "kaka-10669", "work"])
         self.assertEqual((by["kaka-10669"]["sid"], by["kaka-10669"]["excused"], by["kaka-10669"]["hours"]),
                          (SID[:8], False, 3.0))
-        self.assertEqual(by["kaka-10669"]["keeps"], ["check-by-unknown"])
+        self.assertEqual(by["kaka-10669"]["keeps"], ["check-by-open"])
         self.assertTrue(by["infra"]["excused"])  # a floor name: never closed, so not a defect
         self.assertTrue(by["work"]["excused"])  # a running shell
 
@@ -593,14 +922,16 @@ class Main(unittest.TestCase):
         rc, report = self.run_main("DONE_RELEASE=apply\n", mock.Mock(side_effect=reap))
         self.assertEqual(reaped, ["kaka-10669"])
         row = next(l for l in report.splitlines() if l.startswith("| kaka-10669 |"))
-        self.assertIn("done release (apply): overrode check-by-unknown", row)
+        self.assertIn("done release (apply): overrode check-by-open", row)
         self.assertIn("- DONE_RELEASE: apply; candidates 0; acted 1", report)
         self.assertNotIn("DONE_RELEASE=shadow:", report)
 
-    def test_off_changes_nothing_for_the_session(self):
+    def test_off_changes_nothing_for_the_session_and_still_lists_the_held_slots(self):
         rc, report = self.run_main("DONE_RELEASE=off\n")
         self.assertNotIn("done release", report)
         self.assertIn("- DONE_RELEASE: off; candidates 0; acted 0", report)
+        doc = json.loads(self.live_file.read_text())
+        self.assertEqual(sorted(r["tmux"] for r in doc["done_held"]), ["infra", "kaka-10669", "work"])
 
 
 if __name__ == "__main__":
