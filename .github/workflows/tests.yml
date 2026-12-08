@@ -50,6 +50,10 @@ jobs:
         run: python3 tests/test_session_reaper_no_agent.py
       - name: gce-disk-watch
         run: python3 tests/gce-disk-watch.py
+      - name: dev-server-reaper
+        run: python3 tests/dev-server-reaper.py
+      - name: orphan-process-reaper
+        run: bash tests/orphan-process-reaper.sh
       - name: disk-janitor
         run: bash tests/disk-janitor.sh
       - name: host-temp-reaper
