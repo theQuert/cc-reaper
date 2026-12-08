@@ -213,4 +213,13 @@ printf '%s\n' "$out" | grep -q 'retired agent com.cc-reaper.stall-watch .*still 
   && ok "a retired agent that will not boot out is reported still loaded" || bad "refused bootout: $(printf '%s\n' "$out" | grep 'retired agent')"
 rm -f "$S/com.cc-reaper.stall-watch.loaded"
 
+# stima-api#12453, #12492: launchd's Background class and LowPriorityIO throttle CPU and I/O. On 2026-12-08, with the
+# host paging, a reaper round took 50 to 100 minutes under them, and the stuck-watch tick (same class) lost every step
+# to its time limit until the class was removed. The reaper closes sessions and releases cards; it is not background.
+plist="$ROOT_DIR/launchd/com.cc-reaper.session-reaper.plist"
+[ "$(plutil -extract ProcessType raw -o - "$plist" 2>/dev/null)" != Background ] \
+  && ok "the session reaper is not in launchd's throttled Background class" || bad "session-reaper plist ProcessType is Background"
+[ "$(plutil -extract LowPriorityIO raw -o - "$plist" 2>/dev/null)" != true ] \
+  && ok "the session reaper's I/O is not throttled" || bad "session-reaper plist sets LowPriorityIO"
+
 [ "$failures" -eq 0 ] && echo "install-check: all passed" || { echo "install-check: $failures failed"; exit 1; }
