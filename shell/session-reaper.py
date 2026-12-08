@@ -1986,7 +1986,8 @@ def done_release_keeps(s, cfg, keep, now=None):
       under the conf's own ORACLE_NOT_MINE, as decide() judges it past IDLE_MINUTES.
     The same function decides in both modes: `apply` clears the keeps and puts the held cards in s["held_cards"], so
     the close comments on them not-mine and never releases them; `shadow` records the same verdict in
-    s["done_release_shadow"]. A session it keeps has the reason in s["done_release_held"]. Any error keeps the session
+    s["done_release_shadow"]. A done session it keeps has the reason in s["done_release_held"]: the gate by name
+    (`grace:`, `blocked-in-reply`, `no-transcript`) or done_release_held()'s; a hard keep or a held name is its own reason. Any error keeps the session
     (s["done_release_error"]). The mode is promoted to `apply` by a pull request only (PR_ONLY_SOURCES)."""
     mode = cfg.get("DONE_RELEASE", DEFAULTS["DONE_RELEASE"])
     if mode not in ("shadow", "apply") or not keep:
@@ -1995,9 +1996,14 @@ def done_release_keeps(s, cfg, keep, now=None):
         at = now if now is not None else time.time()
         minutes = float(cfg.get("DONE_RELEASE_MINUTES") or DEFAULTS["DONE_RELEASE_MINUTES"])
         names = [n for n in (s.get("tmux"), s.get("name")) if n]
-        if (s.get("kind") == "bg" or s["status"] != "idle" or s["idle_min"] < minutes or not _ends_on(s, DONE_RE)
-                or never_close(s, cfg) or protected(cfg, *names) or BLOCKED_RE.search(s["last_text"])
-                or not transcript_path(s["sid"]) or not all(k.startswith(DONE_RELEASE_SOFT) for k in keep)):
+        if (s.get("kind") == "bg" or s["status"] != "idle" or not _ends_on(s, DONE_RE) or never_close(s, cfg)
+                or protected(cfg, *names) or not all(k.startswith(DONE_RELEASE_SOFT) for k in keep)):
+            return keep  # the keeps themselves say why
+        gate = (f"grace:{s['idle_min']:.0f}<{minutes:.0f}min" if s["idle_min"] < minutes
+                else "blocked-in-reply" if BLOCKED_RE.search(s["last_text"])
+                else "no-transcript" if not transcript_path(s["sid"]) else "")
+        if gate:  # a done session with only soft keeps: the gate that kept it out, for its report and done_held rows
+            s["done_release_held"] = [gate]
             return keep
         why, cards = done_release_held(s, cfg, keep, at)
         if why:
@@ -4111,7 +4117,8 @@ EXCUSED_KEEPS = ("uncommitted:", "unpushed:", "shell-child", "subagent-active", 
 def done_held_rows(seen, cfg, now):
     """The `done_held` list of sessions.json (stima-api#12453): one row per interactive session alive more than
     DONE_ALERT_HOURS after its own SESSION-DONE with no claimed card open (done_alive()'s set, but a protected, floor or
-    NEVER_CLOSE name is listed too): {tmux, sid (8), hours, keeps, excused}. `excused` is true when a keep is unsaved or
+    NEVER_CLOSE name is listed too): {tmux, sid (8), hours, keeps, excused}. A row also carries `release_kept`, the gate
+    that kept the session out of DONE_RELEASE (done_release_keeps()), when one did. `excused` is true when a keep is unsaved or
     running work, or the name is one no path closes; otherwise false when every card reads closed, released or none,
     and null when a card cannot be read (its `card-unknown:#N` is in `keeps`). A reader counts every row whose
     `excused` is not true, a null as held. Card states come only from what the sweep already read (claim_card_state()
@@ -4129,7 +4136,8 @@ def done_held_rows(seen, cfg, now):
         names = protected(cfg, s["tmux"], s.get("name")) or never_close(s, cfg)
         excused = True if names or any(k.startswith(EXCUSED_KEEPS) for k in keep) else None if unknown else False
         out.append({"tmux": s["tmux"], "sid": s["sid"][:8], "hours": round((now - s["text_at"]) / 3600, 1),
-                    "keeps": [*keep, *(k for k in unknown if k not in keep)], "excused": excused})
+                    "keeps": [*keep, *(k for k in unknown if k not in keep)], "excused": excused,
+                    **({"release_kept": list(s["done_release_held"])} if s.get("done_release_held") else {})})
     return out
 
 
@@ -4226,6 +4234,7 @@ def report_line(s, keep, outcome):
             + (f"; cards {', '.join('#' + n for n in s['done_release_close']['cards'])}"
                if s["done_release_close"]["cards"] else "")] if s.get("done_release_close") else []
     why += [f"done release error: {_cell(s['done_release_error'], 120)}"] if s.get("done_release_error") else []
+    why += [f"done release kept: {_cell(', '.join(s['done_release_held']), 120)}"] if s.get("done_release_held") else []
     why += [f"state DONE held: {_cell(s['state_held'], 120)}"] if s.get("state_held") else []
     why += [f"state error: {_cell(s['state_error'], 120)}"] if s.get("state_error") else []
     why += ["fresh brief changed: " + ",".join(f"#{n}" for n in s["brief_changed"])] if s.get("brief_changed") else []

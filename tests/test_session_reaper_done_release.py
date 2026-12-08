@@ -536,6 +536,45 @@ class Kept(unittest.TestCase):
         self.assertNotIn("done_release_close", s)
 
 
+class KeptReason(unittest.TestCase):
+    """A done session that is no candidate says which gate kept it out, in the report row and in its done_held row."""
+
+    def held(self, cfg=None, **kw):
+        world = {k: kw.pop(k) for k in ("transcript", "held") if k in kw}
+        s = session(**kw)
+        decide(s, cfg, **world)
+        return s.get("done_release_held")
+
+    def test_each_cheap_gate_names_itself(self):
+        self.assertEqual(self.held(idle_min=20.0, text_at=NOW - 20 * 60), ["grace:20<30min"])
+        self.assertEqual(self.held(last_text="BLOCKED:#555 waits for a person\n\n" + DONE), ["blocked-in-reply"])
+        self.assertEqual(self.held(transcript=False), ["no-transcript"])
+
+    def test_a_hard_keep_a_held_name_and_a_busy_status_are_their_own_reason(self):
+        for kw in ({"tmux": "infra", "name": "infra"}, {"last_text": "Awaiting approval.\n\n" + DONE}, {"status": "busy"}):
+            with self.subTest(kw=kw):
+                self.assertIsNone(self.held(**kw))
+
+    def test_a_held_card_keep_is_the_reason(self):
+        self.assertEqual(self.held(held=JSON_HELD_DUE), ["check-by-open", "owed-step:#11371"])
+
+    def test_a_reply_that_is_not_done_a_candidate_and_off_record_no_reason(self):
+        self.assertIsNone(self.held(last_text="Still working."))
+        self.assertIsNone(self.held())
+        self.assertIsNone(self.held(dict(LIVE, DONE_RELEASE="off"), idle_min=20.0, text_at=NOW - 20 * 60))
+
+    def test_the_report_row_and_the_done_held_row_carry_it(self):
+        s = session(idle_min=20.0, text_at=NOW - 3 * H)
+        keep = decide(s)
+        self.assertIn("done release kept: grace:20<30min", reaper.report_line(dict(s, descendants=0), keep, "keep"))
+        with mock.patch.object(reaper, "run", side_effect=AssertionError("a GitHub read")):
+            rows = reaper.done_held_rows([(s, keep, "keep")], dict(LIVE), NOW)
+        self.assertEqual(rows[0]["release_kept"], ["grace:20<30min"])
+        plain = session(text_at=NOW - 3 * H)
+        with mock.patch.object(reaper, "run", side_effect=AssertionError("a GitHub read")):
+            self.assertNotIn("release_kept", reaper.done_held_rows([(plain, ["check-by-open"], "keep")], dict(LIVE), NOW)[0])
+
+
 class OnlySessionDone(unittest.TestCase):
     """F9: the release needs the `SESSION-DONE:` line itself; `SESSION-STATE: IDLE_NO_WORK` is not one."""
 
