@@ -363,6 +363,23 @@ class BareTmux(unittest.TestCase):
         self.assertEqual([x[0] for x in got], ["mem-leak", "release-speed"])
         self.assertTrue(all(x[1].startswith("$") for x in got))
 
+    def test_a_pane_parked_on_sleep_is_bare_and_a_shell_running_sleep_is_not(self):
+        o = self.OLD
+        rows = [("parked", 0, o, o, 201, "sleep"),
+                ("parked-two", 0, o, o, 202, "sleep"), ("parked-two", 0, o, o, 203, "zsh"),
+                ("shell-sleeping", 0, o, o, 204, "sleep"),
+                ("sleep-with-child", 0, o, o, 205, "sleep"),
+                ("named-sleep", 0, o, o, 206, "sleep"),
+                ("recent-parked", 0, self.NEW, self.NEW, 207, "sleep"),
+                ("keep-parked", 0, o, o, 208, "sleep")]
+        stamp = "Sun Nov 22 00:00:00 2026"
+        t = {201: (1, stamp, "sleep 2147483647"), 202: (1, stamp, "sleep 2147483647"), 203: (1, stamp, "-zsh"),
+             204: (1, stamp, "-zsh"), 904: (204, stamp, "sleep 600"),
+             205: (1, stamp, "sleep 2147483647"), 905: (205, stamp, "node server.js"),
+             206: (1, stamp, "/bin/bash sleep-until-reset.sh"),
+             207: (1, stamp, "sleep 2147483647"), 208: (1, stamp, "sleep 2147483647")}
+        self.assertEqual([x[0] for x in self.pick(rows, t)], ["parked", "parked-two"])
+
     def test_a_never_kill_pid_keeps_its_session(self):
         rows = [("release-speed", 0, self.OLD, self.OLD, 101, "zsh")]
         self.assertEqual(self.pick(rows, self.table(101), CC_NEVER_KILL_PIDS="101"), [])

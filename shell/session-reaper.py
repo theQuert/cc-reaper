@@ -202,6 +202,10 @@ DEFAULTS = {
     "NO_AGENT_NEVER": "*helmway*",
 }
 BARE_SHELLS = {"zsh", "bash", "sh", "fish", "-zsh", "-bash", "-sh", "login"}
+# stima-api#12453: a pane whose own process is `sleep N` is a placeholder left where a session was stopped (the Mac-load pause of
+# 2026-12-05 parked five panes on `sleep 2147483647`; none was ever a candidate, so they stayed three days). It runs nothing and
+# holds nothing: bare, like an idle shell. A shell that runs `sleep` is not this: its pane pid is the shell, with a descendant.
+PLACEHOLDER_RE = re.compile(r"sleep \d+")
 STATUS_SESSION_RE = re.compile(r"^\s*session:\s*`?([^`\s]+)`?\s*$", re.I)
 SESSIONS_DIR = HOME / ".claude" / "sessions"
 PROJECTS_DIR = HOME / ".claude" / "projects"
@@ -3835,8 +3839,8 @@ def release_dead_claims(cfg, now, apply, extra=((), ()), noagent=None):
 
 def bare_tmux_sessions(cfg, now, table=None):
     """[(name, session id, idle hours)] of the tmux sessions to close: unattached, every window quiet BARE_TMUX_HOURS
-    (session_activity moves only on input, window_activity on output), every pane an idle shell with no descendant in
-    one ps snapshot and no never-kill pid, not PROTECT or NEVER_CLOSE. None when tmux cannot say; a ps that fails
+    (session_activity moves only on input, window_activity on output), every pane an idle shell or a `sleep N` placeholder
+    (PLACEHOLDER_RE: the pane's own process, never a shell's child) with no descendant in one ps snapshot and no never-kill pid, not PROTECT or NEVER_CLOSE. None when tmux cannot say; a ps that fails
     raises, so nothing is closed on a guess."""
     rc, out = tmux("list-panes", "-a", "-F", "#{session_name}\t#{session_id}\t#{session_attached}\t"
                    "#{session_activity}\t#{window_activity}\t#{pane_pid}\t#{pane_current_command}")
@@ -3860,10 +3864,12 @@ def bare_tmux_sessions(cfg, now, table=None):
         idle = (now - activity) / 3600
         if attached or idle < hours or protected(cfg, name) or never_close({"tmux": name}, cfg):
             continue
-        if not all(p[6].strip().lower() in BARE_SHELLS for p in panes):
+        if not all(p[6].strip().lower() in BARE_SHELLS | {"sleep"} for p in panes):
             continue
         table = ps_table() if table is None else table
         if any(pid not in table or pid in keep or descendants(table, pid) for pid in pids):
+            continue
+        if not all(p[6].strip().lower() in BARE_SHELLS or PLACEHOLDER_RE.fullmatch(table[int(p[5])][2].strip()) for p in panes):
             continue
         found.append((name, sid, idle))
     return found
