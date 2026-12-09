@@ -293,6 +293,13 @@ wt rc2 feat/6207-rmfile; echo r > "$WORK/rc2/racy.txt"; age "$WORK/rc2"; echo "$
 WIP_TEST_AFTER_LIST="$WORK/bin/race-rm-file" run
 check "race: a file deleted mid-snapshot is retried, no FAIL" \
   '! grep -q "FAIL snapshot .*rc2" "$WORK/out" && grep -q "rc2" "$WORK/out"'
+printf '#!/bin/sh\nchmod 000 "${1:?}/locked.txt"\n' > "$WORK/bin/race-lock-file"
+chmod +x "$WORK/bin/race-lock-file"
+wt rc3 feat/6207-addfail; echo r > "$WORK/rc3/locked.txt"; age "$WORK/rc3"; echo "$WORK/rc3" > "$WORK/live"
+WIP_TEST_AFTER_LIST="$WORK/bin/race-lock-file" run
+chmod 644 "$WORK/rc3/locked.txt"
+check "race: an add failure in a checkout that still exists is FAIL snapshot and exit 1" \
+  'grep -q "FAIL snapshot .*rc3" "$WORK/out" && [ "$(cat "$WORK/rc")" = 1 ]'
 
 echo "wip-backup: $PASSED passed, $FAILURES failed"
 [ "$FAILURES" -eq 0 ]
