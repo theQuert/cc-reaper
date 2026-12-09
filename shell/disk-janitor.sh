@@ -51,7 +51,7 @@ Environment:
   CC_DJ_PROC_AGE_BOUND  off, shadow or apply: the age bound of the orphan reaper (stima-api#12429): a workflow
                         step past 6 h with no run in progress, a live-owner tree or a dev server past 72 h with no
                         sign of use, named WOULD-REAP in shadow and stopped in apply; old trees no class covers are
-                        listed; any value but off or apply is shadow (default: shadow)
+                        listed; any value but off or apply is shadow (default: apply)
   CC_DJ_ACT_FREE_GB     --check acts below this many free GB, or `off` (default: 30)
   CC_DJ_ACT_COOLDOWN_SECS  Seconds between two low-disk actions (default: 10800)
   CC_DJ_ACT_LOW_FREE_GB    Under this many free GB the shorter cooldown below applies (default: 20,
@@ -136,7 +136,7 @@ CC_DJ_DEV_SERVER_MIN_HOURS="${CC_DJ_DEV_SERVER_MIN_HOURS:-6}"
 CC_DJ_ORPHAN_PROC_REAP="${CC_DJ_ORPHAN_PROC_REAP:-report}"
 CC_DJ_ORPHAN_PROC_LOOP_HOURS="${CC_DJ_ORPHAN_PROC_LOOP_HOURS:-24}"
 CC_DJ_ORPHAN_PROC_SPIN_MINUTES="${CC_DJ_ORPHAN_PROC_SPIN_MINUTES:-10}"
-CC_DJ_PROC_AGE_BOUND="${CC_DJ_PROC_AGE_BOUND:-shadow}"
+CC_DJ_PROC_AGE_BOUND="${CC_DJ_PROC_AGE_BOUND:-apply}"
 CC_DJ_CHROME_CLONE_MIN_AGE_DAYS="${CC_DJ_CHROME_CLONE_MIN_AGE_DAYS:-1}"
 CC_DJ_BUILDER_PRUNE_UNTIL="${CC_DJ_BUILDER_PRUNE_UNTIL:-24h}"
 CC_DJ_ACT_FREE_GB="${CC_DJ_ACT_FREE_GB:-30}"
