@@ -46,7 +46,7 @@ tool shell holding a live lease or listening with a connection is kept like a tr
 Every rule above keeps a tree that something owns or uses, and none of them had an age. On 2026-12-08 a
 workflow step (`bash -c`, pid 18988) was 14 days 17 hours old and a `wrangler pages dev` tree (pid 62879) 15 days,
 both kept as `owner-live` and `serving`. The age bound reads those two keeps against an age, after every protection
-above and before the keep line, and `CC_DJ_PROC_AGE_BOUND` (`off`, `shadow`, `apply`; default `shadow`) decides what
+above and before the keep line, and `CC_DJ_PROC_AGE_BOUND` (`off`, `shadow`, `apply`; default `apply`) decides what
 a past-bound tree with nothing to show it is used gets. It is separate from `CC_DJ_ORPHAN_PROC_REAP`, which keeps
 its meaning for every verdict above; a `report` pass never stops anything, whatever the age bound says.
 
@@ -137,9 +137,10 @@ its meaning for every verdict above; a `report` pass never stops anything, whate
   (`dev-server-reaper.py` `connections()` and `outside_client()`), and the status of a workflow run, one `gh run view`
   per run, only for a step past its bound.
 
-Rollout (SCRIPT-SAFE-RULE): ships in `shadow`; after five clean scheduled passes, every `WOULD-REAP` checked against
-its signals, one pull request sets `CC_DJ_PROC_AGE_BOUND=apply` in the host's `disk-janitor.conf`. Rollback is
-`CC_DJ_PROC_AGE_BOUND=shadow` or `off`, which takes effect on the next pass.
+Rollout (SCRIPT-SAFE-RULE): shipped in `shadow`; after five clean scheduled passes, every `WOULD-REAP` checked against
+its signals (stima-api#12429), `apply` is the default and `config/disk-janitor.conf` carries
+`: "${CC_DJ_PROC_AGE_BOUND:=apply}"`. Rollback is `CC_DJ_PROC_AGE_BOUND=shadow` or `off` in that file, which takes
+effect on the next pass.
 
 ## What it never stops
 

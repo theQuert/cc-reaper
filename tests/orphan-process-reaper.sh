@@ -807,6 +807,14 @@ sample_day(w)
 w.run(apply=True, age_bound="apply")
 check("owner-live-idle" in w.out and "dev-server-idle" not in w.out, "a live owner's tree is judged by the owner-live rule, not the dev-server one")
 
+# 11c'. The shadow's real case (stima-api#12429): ended owner, no card, no outside connection, 387 h old: shadow names it, apply stops it.
+w = server_tree(age=387 * HOUR)
+w.run(apply=False, age_bound="shadow")
+check(w.sent == [] and "WOULD-REAP(dev-server-idle age=387h bound=72h" in w.out, "387 h tree, shadow: kept, named WOULD-REAP(dev-server-idle ...)")
+w.run(apply=True, age_bound="apply")
+check(w.stopped() == [7000012, 7000011, 7000010] and all(sig == signal.SIGTERM for _, sig in w.sent)
+      and "age-bound dev-server-idle age=387h bound=72h" in w.out, "387 h tree, apply: stopped with SIGTERM, children first")
+
 # 11d. An unclassified old tree (a4) is listed and counted, never stopped.
 w = World()
 for i in range(3):
