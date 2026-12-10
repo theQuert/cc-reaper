@@ -3,10 +3,10 @@
 ### Requirement: An abandoned tree is archived, then reclaimed
 The janitor SHALL treat a worktree classified `KEEP(unlanded)` or `KEEP(unrebuildable=N)` as reclaimable
 when all of the following hold, asked again against fresh scans immediately before the removal: no process
-holds it; no live session maps to it; no recent session within `CC_WJ_ABANDON_DAYS` (default 7) maps to it;
-its last commit, its files and git's `HEAD` and `index` are older than that many days; it is not deny-listed;
+holds it; no live session maps to it;
+its last commit, its files and git's `HEAD` and `index` are older than `CC_WJ_ABANDON_DAYS` (default 7) days; it is not deny-listed;
 no launchd job runs from it; no other worktree's `node_modules` link resolves into it; no git operation is in
-progress. A session record that cannot be read SHALL keep the trees it could be about. Whether an open GitHub
+progress. Whether an open GitHub
 issue claim names the branch SHALL NOT be asked.
 
 Before removing it the janitor SHALL create `<CC_WJ_ARCHIVE_DIR>/<repository>/<tree>-<UTC>.<random>/` with
@@ -30,7 +30,7 @@ archive_bytes=...`. `CC_WJ_ABANDON_DAYS=0` SHALL turn it off.
 - **AND** the commits, the tracked diff, the untracked and the ignored files are restorable from the archive alone
 
 #### Scenario: A tree something stirred in
-- **WHEN** a process, a session within 7 days, a commit, a file or a deny-list name touches it
+- **WHEN** a process, a live session, a commit, a file or a deny-list name touches it
 - **THEN** it is kept
 
 #### Scenario: An archive that fails

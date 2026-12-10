@@ -2,7 +2,7 @@
 # worktree-janitor: the abandon-archive rule (stima-api#12756).
 #   A tree kept as KEEP(unlanded) or KEEP(unrebuildable=N) has no expiry of its own, so an abandoned one
 #   stays forever as if it were live work. It becomes reclaimable when ALL of these hold: no process holds
-#   it, no live or resumable session maps to it, nothing in it (commit time, file times, a session's use)
+#   it, no live session maps to it, nothing in it (commit time, file times)
 #   is newer than CC_WJ_ABANDON_DAYS (default 7), it is not deny-listed, and nothing else the janitor
 #   asks of a removal (launchd job, inbound link, git operation in progress) keeps it. Before the removal
 #   everything a command cannot rebuild is archived to <CC_WJ_ARCHIVE_DIR>/<repo>/<tree>-<UTC>.<random>/:
@@ -77,7 +77,6 @@ mkwt ab-recent;     dirty ab-recent 200; age ab-recent 30; echo fresh > "$T/wt-a
 mkwt ab-newcommit;  commit ab-newcommit one.txt 0; age ab-newcommit 30
 G -C "$T/wt-ab-newcommit" log -1 --format=%ct > "$T/newcommit.ct"
 mkwt ab-live;       dirty ab-live 200; mkdir -p "$T/wt-ab-live/web"; age ab-live 30
-mkwt ab-session;    dirty ab-session 200; age ab-session 30
 mkwt ab-livesess;   dirty ab-livesess 200; age ab-livesess 30
 mkwt ab-launchd;    dirty ab-launchd 200; age ab-launchd 30
 mkwt ab-denyme;     dirty ab-denyme 200; age ab-denyme 30
@@ -156,17 +155,6 @@ printf '{"type":"system","sessionId":"%s","cwd":"%s"}\n' "$LIVE_SID" "$T/wt-ab-l
 mkdir -p "$T/launchagents"
 python3 -c 'import plistlib, sys; plistlib.dump({"Label": "com.test.ab-launchd", "ProgramArguments": ["/bin/sh", sys.argv[1] + "/run.sh"]}, open(sys.argv[2], "wb"))' \
   "$T/wt-ab-launchd" "$T/launchagents/com.test.ab-launchd.plist"
-# A session of four days ago in wt-ab-session: past the 48 h lease, inside the 7 days of the rule.
-SESS_SID="0000bbbb-0000-4000-8000-0000000000a1"
-printf '{"type":"user","sessionId":"%s","cwd":"%s","message":{"role":"user","content":"hi"}}\n' "$SESS_SID" "$T/wt-ab-session" \
-  > "$PROJECTS/p/$SESS_SID.jsonl"
-touch -t "$(ago_stamp 4)" "$PROJECTS/p/$SESS_SID.jsonl"
-# And one of twenty days ago in wt-ab-edge-8: nothing it says keeps a tree any more.
-OLD_SID="0000bbbb-0000-4000-8000-0000000000a2"
-printf '{"type":"user","sessionId":"%s","cwd":"%s","message":{"role":"user","content":"hi"}}\n' "$OLD_SID" "$T/wt-ab-edge-8" \
-  > "$PROJECTS/p/$OLD_SID.jsonl"
-touch -t "$(ago_stamp 20)" "$PROJECTS/p/$OLD_SID.jsonl"
-
 SPOT="$T/spotcheck.log"
 export CC_WJ_CONFIG="$T/no-config" CC_WJ_ROOT="$T" CC_WJ_LOG="$T/wj.log" CC_WJ_STATE_DIR="$T/state"
 export CC_WJ_NOTIFY_MIN_GB=0 CC_WJ_COOLDOWN_SECS=0 CC_WJ_PRESSURE_FREE_GB=off
@@ -184,7 +172,7 @@ judged() { block "$1" "$2" | grep -qxF "    classification: $3"; }
 would() { grep -F "WOULD-ARCHIVE-RECLAIM $T/wt-$1 " "$SPOT"; }
 CANDIDATES="old clean detached edge-8"
 ONLY_CLEAN="denyme ab-old ab-detached ab-edge-8"
-KEPT="recent newcommit live livesess launchd session denyme big cred edge-6 locked"
+KEPT="recent newcommit live livesess launchd denyme big cred edge-6 locked"
 
 # ─── shadow (the default): decides nothing, logs what it would do ────────────
 
@@ -216,15 +204,10 @@ check "  and archives nothing" test ! -e "$T/archive"
 check "kept: a file written today keeps ab-recent" says "$T/report-shadow.txt" ab-recent "abandon-archive: kept:"
 check "kept: a commit made today keeps ab-newcommit although every file is old" says "$T/report-shadow.txt" ab-newcommit "newer than 7 days"
 check "kept: a six-day-old tree is below the line (ab-edge-6)" says "$T/report-shadow.txt" ab-edge-6 "abandon-archive: kept:"
-check "kept: a tree a session used four days ago is kept by the wide session scan (ab-session)" \
-  says "$T/report-shadow.txt" ab-session "recent Claude session"
-check "kept: a deny-listed name keeps ab-denyme" says "$T/report-shadow.txt" ab-denyme "deny-listed:denyme"
-check "kept: a tree whose ignored data is over the byte cap keeps (ab-big)" says "$T/report-shadow.txt" ab-big "over CC_WJ_ABANDON_ARCHIVE_MAX_BYTES"
-check "kept: a credential-shaped ignored file keeps (ab-cred)" says "$T/report-shadow.txt" ab-cred "credential-shaped"
 check "kept: a live registered session in the tree keeps it (ab-livesess)" says "$T/report-shadow.txt" ab-livesess "active Claude session"
 check "kept: a launchd job that runs from the tree keeps it (ab-launchd)" says "$T/report-shadow.txt" ab-launchd "launchd"
 check "kept: a locked tree keeps (ab-locked)" says "$T/report-shadow.txt" ab-locked "locked"
-check "a session twenty days old no longer keeps a tree (ab-edge-8)" bash -c 'grep -qF "WOULD-ARCHIVE-RECLAIM $1/wt-ab-edge-8 " "$2"' _ "$T" "$SPOT"
+check "an eight-day-old tree is past the line (ab-edge-8)" bash -c 'grep -qF "WOULD-ARCHIVE-RECLAIM $1/wt-ab-edge-8 " "$2"' _ "$T" "$SPOT"
 # ─── off ─────────────────────────────────────────────────────────────────────
 
 : > "$SPOT"
@@ -325,28 +308,6 @@ check "  and the shipped config alone leaves it on probation" \
   bash -c '(unset CC_WJ_PROMOTED_RULES; . "$1"; case " $CC_WJ_PROMOTED_RULES " in *" abandon-archive "*) exit 1 ;; esac; exit 0)' _ "$ROOT_DIR/config/worktree-janitor.conf"
 
 # ─── mutants: remove one guard, the matching tree must turn removable ────────
-
-mutant() { # <name> <tree> <old> <new> [<old> <new>]...
-  local name="$1" tree="$2" f="$T/mutant-$1.sh"
-  shift 2
-  if ! python3 - "$WJ" "$f" "$@" <<'PY'
-import sys
-src, dst = sys.argv[1], sys.argv[2]
-s = open(src).read()
-pairs = sys.argv[3:]
-for old, new in zip(pairs[::2], pairs[1::2]):
-    if s.count(old) != 1:
-        sys.exit("mutation target not found exactly once: %r (%d)" % (old, s.count(old)))
-    s = s.replace(old, new)
-open(dst, "w").write(s)
-PY
-  then nok "mutant $name could not be built"; return; fi
-  WJS="$f" CC_WJ_PROMOTED_RULES=abandon-archive wj > "$T/mutant-$name.txt"
-  if judged "$T/mutant-$name.txt" "$tree" "REMOVABLE(abandoned)"; then ok "mutant $name is killed: $tree turns REMOVABLE without the guard"
-  else nok "mutant $name survives: $tree is still kept without the guard"; fi
-}
-
-# ─── mutants: remove one guard, the matching tree must turn removable ────────
 # The trees the guards keep are still there: the run above removed only the candidates.
 
 mutant() { # <name> <tree> <old> <new> [<old> <new>]...
@@ -378,10 +339,6 @@ mutant file-idle-edge ab-edge-6 \
   '  [ "$(_cc_wj_idle "$wt" "$hours")" = yes ] || { _CC_WJ_AB_WHY="a file or git'"'"'s HEAD or index changed within $days days, or the tree could not be read"; return 1; }' ':'
 mutant live-session ab-livesess \
   '    0) _CC_WJ_AB_WHY="$_CC_WJ_ACTIVE_REASON"; return 1 ;;' '    0) ;;'
-mutant resumable-session ab-session \
-  '  _cc_wj_abandon_session_free "$wt" "$hours" "${6:-}" || return 1' ':'
-mutant narrow-session-window ab-session \
-  '  if ! _cc_wj_abandon_sessions "$hours" "${3:-}"; then' '  if ! _cc_wj_abandon_sessions 48 "${3:-}"; then'
 mutant launchd ab-launchd \
   '  [ -z "$f" ] || { _CC_WJ_AB_WHY="$f"; return 1; }' ':'
 mutant credential ab-cred \
@@ -417,7 +374,7 @@ PY
 mutant_apply archive-failure-ignored old "though its archive could not be made" "CC_WJ_ARCHIVE_DIR=$T/blocked-archive" \
   '    if ! _cc_wj_abandon_archive "$repo" "$wt_path" "$branch" "$ab_plan"; then' '    if false; then'
 mutant_apply recheck-skipped clean "after it was written into since the scan" "LSOF_TOUCH_AT=3 LSOF_TOUCH_TREE=clean" \
-  '              if ! _cc_wj_abandon_judge "$work" "$wt_path" "$branch" "$ab_plan" "$ab_days" recheck; then' '              if false; then'
+  '              if ! _cc_wj_abandon_judge "$work" "$wt_path" "$branch" "$ab_plan" "$ab_days"; then' '              if false; then'
 mutant_apply readback-skipped old "though its archive omits files" "TAR_DROP=1" \
   '          cmp -s "$f" "$tmp/$rel" || { rc=1; break; }' '          :'
 

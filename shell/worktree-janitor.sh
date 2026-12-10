@@ -3783,60 +3783,6 @@ _cc_wj_abandon_max_bytes() {
   echo $((10#$v))
 }
 
-# The recent-session scan, widened to the abandon window. The ordinary scan keeps only the
-# session grace (48 h) of transcripts, and widening it would stretch every other lease, so this one
-# runs beside it and leaves the ordinary state as it found it. Taken once per phase, like the ordinary
-# scan, and again before a removal when it is older than CC_WJ_RECHECK_FRESH_SECONDS.
-_CC_WJ_AB_RC=""; _CC_WJ_AB_AT=0; _CC_WJ_AB_CLAIMS=""; _CC_WJ_AB_TRANSCRIPTS=""; _CC_WJ_AB_UNKNOWN=""; _CC_WJ_AB_ERROR=""
-_cc_wj_abandon_sessions() { # <hours> [recheck]
-  local hours="$1" now fresh rc=0 s_claims s_trans s_unknown s_attr s_errs s_err s_reason
-  now="$(date +%s)"
-  fresh="$(_cc_wj_recheck_fresh_seconds)" || fresh=120
-  [ "${2:-}" = recheck ] || fresh=999999999
-  if [ -n "$_CC_WJ_AB_RC" ] && [ $((now - _CC_WJ_AB_AT)) -lt "$fresh" ]; then
-    return "$_CC_WJ_AB_RC"
-  fi
-  s_claims="$_CC_WJ_RECENT_CLAIMS"; s_trans="$_CC_WJ_RECENT_TRANSCRIPTS"
-  s_unknown="$_CC_WJ_UNKNOWN"; s_attr="$_CC_WJ_UNKNOWN_ATTR"; s_errs="$_CC_WJ_UNKNOWN_ERRORS"
-  s_err="$_CC_WJ_ACTIVE_ERROR"; s_reason="$_CC_WJ_RECENT_REASON"
-  _CC_WJ_RECENT_CLAIMS=""; _CC_WJ_RECENT_TRANSCRIPTS=""; _CC_WJ_UNKNOWN=""; _CC_WJ_ACTIVE_ERROR=""
-  { _cc_wj_scan_claude_recent "$hours" && _cc_wj_scan_codex_recent "$hours"; } || rc=1
-  _CC_WJ_AB_CLAIMS="$_CC_WJ_RECENT_CLAIMS"; _CC_WJ_AB_TRANSCRIPTS="$_CC_WJ_RECENT_TRANSCRIPTS"
-  _CC_WJ_AB_UNKNOWN="$_CC_WJ_UNKNOWN"; _CC_WJ_AB_ERROR="$_CC_WJ_ACTIVE_ERROR"
-  _CC_WJ_RECENT_CLAIMS="$s_claims"; _CC_WJ_RECENT_TRANSCRIPTS="$s_trans"
-  _CC_WJ_UNKNOWN="$s_unknown"; _CC_WJ_UNKNOWN_ATTR="$s_attr"; _CC_WJ_UNKNOWN_ERRORS="$s_errs"
-  _CC_WJ_ACTIVE_ERROR="$s_err"; _CC_WJ_RECENT_REASON="$s_reason"
-  _CC_WJ_AB_RC="$rc"; _CC_WJ_AB_AT="$now"
-  return "$rc"
-}
-
-# Status 0 when no session, live or resumable within $2 hours, maps to worktree $1. Fails closed: a
-# scan that failed, a transcript that cannot be parsed, or an unreadable record that may be about
-# the tree keeps it. Sets _CC_WJ_AB_WHY.
-_cc_wj_abandon_session_free() { # <worktree> <hours> [recheck]
-  local wt="$1" hours="$2" rc s_claims s_trans s_unknown s_attr s_errs s_err s_reason
-  if ! _cc_wj_abandon_sessions "$hours" "${3:-}"; then
-    _CC_WJ_AB_WHY="the recent-session scan failed: ${_CC_WJ_AB_ERROR:-unknown}"; return 1
-  fi
-  s_claims="$_CC_WJ_RECENT_CLAIMS"; s_trans="$_CC_WJ_RECENT_TRANSCRIPTS"
-  s_unknown="$_CC_WJ_UNKNOWN"; s_attr="$_CC_WJ_UNKNOWN_ATTR"; s_errs="$_CC_WJ_UNKNOWN_ERRORS"
-  s_err="$_CC_WJ_ACTIVE_ERROR"; s_reason="$_CC_WJ_RECENT_REASON"
-  _CC_WJ_RECENT_CLAIMS="$_CC_WJ_AB_CLAIMS"; _CC_WJ_RECENT_TRANSCRIPTS="$_CC_WJ_AB_TRANSCRIPTS"
-  _CC_WJ_UNKNOWN="${s_unknown}${_CC_WJ_AB_UNKNOWN}"
-  _cc_wj_recent_claim "$wt" "$hours" all; rc=$?
-  case "$rc" in
-    0) _CC_WJ_AB_WHY="$_CC_WJ_RECENT_REASON" ;;
-    2) _CC_WJ_AB_WHY="${_CC_WJ_ACTIVE_ERROR:-a recent session transcript could not be parsed}" ;;
-    *) if [ -n "$_CC_WJ_UNKNOWN" ] && _cc_wj_unknown_keeps "$wt" "$hours"; then
-         rc=2; _CC_WJ_AB_WHY="$_CC_WJ_UNKNOWN_REASON"
-       fi ;;
-  esac
-  _CC_WJ_RECENT_CLAIMS="$s_claims"; _CC_WJ_RECENT_TRANSCRIPTS="$s_trans"
-  _CC_WJ_UNKNOWN="$s_unknown"; _CC_WJ_UNKNOWN_ATTR="$s_attr"; _CC_WJ_UNKNOWN_ERRORS="$s_errs"
-  _CC_WJ_ACTIVE_ERROR="$s_err"; _CC_WJ_RECENT_REASON="$s_reason"
-  [ "$rc" -eq 1 ]
-}
-
 # The archive's contents for worktree $1 on branch $2, listed into directory $3: ignored.nul (what
 # the janitor counts as unrebuildable among the ignored entries, and the files an archive: line
 # copies), untracked.nul, tracked.diff, bundle.ref and commits.count. Sets _CC_WJ_AB_BYTES, the size of
@@ -3923,7 +3869,7 @@ ABPINS
 # and its idle days in _CC_WJ_AB_DAYS. Every question that cannot be answered keeps the tree; the first
 # reason is in _CC_WJ_AB_WHY. A deny-listed name, a locked checkout, a missing directory and the like
 # are KEEPs the classification names before this is asked.
-_cc_wj_abandon_judge() { # <work dir> <worktree> <branch> <plan dir> <days> [recheck]
+_cc_wj_abandon_judge() { # <work dir> <worktree> <branch> <plan dir> <days>
   local work="$1" wt="$2" branch="$3" plan="$4" days="$5" hours ct now gd m newest f rc
   hours=$((days * 24)); now="$(date +%s)"
   _CC_WJ_AB_WHY=""; _CC_WJ_AB_DAYS=0; _CC_WJ_AB_BYTES=0
@@ -3941,7 +3887,6 @@ _cc_wj_abandon_judge() { # <work dir> <worktree> <branch> <plan dir> <days> [rec
     2) _CC_WJ_AB_WHY="${_CC_WJ_ACTIVE_ERROR:-the live sessions could not be read}"; return 1 ;;
     *) _CC_WJ_AB_WHY="${_CC_WJ_RECENT_REASON:-a session lease applies}"; return 1 ;;
   esac
-  _cc_wj_abandon_session_free "$wt" "$hours" "${6:-}" || return 1
   f="$(_cc_wj_launchd_keep "$work" "$wt" "${LAUNCHD_OK:-no}")"
   [ -z "$f" ] || { _CC_WJ_AB_WHY="$f"; return 1; }
   if _cc_wj_inbound_keep "$wt"; then _CC_WJ_AB_WHY="$_CC_WJ_INBOUND_REASON"; return 1; fi
@@ -5727,7 +5672,6 @@ _cc_wj_run_inner() {
   local uk_scope uk_note="" uk_bytes uk_holder uk_would=0
   uk_scope="$(_cc_wj_unknown_scope)"
   _CC_WJ_UNKNOWN=""; _CC_WJ_UNKNOWN_ATTR=""; _CC_WJ_UNKNOWN_ERRORS=""; _CC_WJ_UNKNOWN_KEPT=""
-  _CC_WJ_AB_RC=""
   if ! _cc_wj_scan_holders "$work"; then
     LSOF_OK="no"
     echo "worktree-janitor: the process scan failed or saw nothing, so no worktree can be shown unheld" >&2
@@ -6608,7 +6552,7 @@ KEEP
             # is listed anew; the content and idle questions below are the ordinary tree's.
             if [ "$abandon" = yes ]; then
               rm -rf "${ab_plan:?}"; mkdir -p "$ab_plan"
-              if ! _cc_wj_abandon_judge "$work" "$wt_path" "$branch" "$ab_plan" "$ab_days" recheck; then
+              if ! _cc_wj_abandon_judge "$work" "$wt_path" "$branch" "$ab_plan" "$ab_days"; then
                 printf "    → kept: abandon-archive no longer holds: %s\n" "$_CC_WJ_AB_WHY"
                 total_kept=$((total_kept + 1))
                 continue

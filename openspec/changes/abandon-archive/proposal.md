@@ -12,11 +12,12 @@ live work.
 ## What Changes
 
 - **A new rule, `abandon-archive`.** A tree classified `KEEP(unlanded)` or `KEEP(unrebuildable=N)` becomes
-  reclaimable when no process holds it, no live or resumable session maps to it (the recent-session scan is
-  run again over the abandon window), nothing in it is newer than `CC_WJ_ABANDON_DAYS` (default 7: the last
+  reclaimable when no process holds it, no live session maps to it (a week-wide transcript lookup was measured to keep
+  none of 146 real trees that the commit time, file times and live-session check did not, at 120 to 160 s a
+  tree, and was cut), nothing in it is newer than `CC_WJ_ABANDON_DAYS` (default 7: the last
   commit, every file, git's HEAD and index), and it is not deny-listed, held by a launchd job or an inbound
   link, or in a git operation. Open GitHub issue claims are not asked: that needs the network per tree, and a
-  claim is held by a session the scan already reads.
+  claim is held by a session the live-session check already reads.
 - **Archive first.** Before the worktree is removed, `<CC_WJ_ARCHIVE_DIR>/<repo>/<tree>-<UTC>.<random>/` gets
   `commits.bundle` (commits no remote-tracking ref holds), `tracked.diff`, `untracked.tar`, `ignored.tar` (the
   entries the janitor counts as unrebuildable) and `MANIFEST.txt`, each read back; a row goes to `index.tsv`.

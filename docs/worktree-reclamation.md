@@ -391,17 +391,17 @@ branches left behind when Codex was retired. `abandon-archive` (stima-api#12756)
 a tree so classified is archived and then reclaimed when **all** of these hold, asked afresh against the
 scans taken right before the removal:
 
-- no process holds it, and no live session maps to it;
-- no recent session maps to it **within `CC_WJ_ABANDON_DAYS`** (default 7). The ordinary session lease is
-  48 hours; the rule runs a second recent-session scan over the longer window and leaves the ordinary one
-  alone. A session record that cannot be read keeps the trees it could be about;
+- no process holds it, and no live session maps to it. A session that ended is not asked: on the real
+  machine on 2026-12-10 not one of 146 trees was kept by a week-wide transcript lookup that the commit
+  time, the file times and the live-session check had not kept already, and the lookup cost 120 to 160 s
+  a tree. The ordinary 48 hour session lease still applies to every tree before this rule is asked;
 - its last commit, every file in it (the cache directories the idle gate already skips aside), and git's
   `HEAD` and `index` are older than the window;
 - it is not deny-listed, no launchd job runs from it, no other worktree's `node_modules` link points into it,
   and no rebase, merge, bisect or lock is in progress.
 
 Not asked: whether an open GitHub issue claim names the branch. That needs the network and a lookup per tree;
-a claim is held by a live or resumable session, which the scan above reads. The branch always stays, so a
+a claim is held by a live session, which the check above reads. The branch always stays, so a
 claim's work is never lost.
 
 Before the checkout goes everything a command cannot rebuild is copied to
@@ -437,6 +437,7 @@ config's list:
     sed -i '' 's/^\(: "${CC_WJ_PROMOTED_RULES:=.*\)}"$/\1 abandon-archive}"/' ~/.cc-reaper/worktree-janitor.conf
 
 `CC_WJ_ABANDON_DAYS=0` turns the rule off.
+
 
 ## Where to run it
 
