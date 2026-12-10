@@ -863,16 +863,17 @@ def cmd_devprocs(a):
 # stima-api#12756. Claude Code keeps `<project>/<session id>/subagents/agent-<id>.jsonl` and an
 # `agent-<id>.meta.json` beside it for as long as the parent session lives; its own sweep keys on the
 # parent, so a long-lived session keeps every subagent transcript it ever spawned. A file here goes when
-# its mtime is older than the host's `cleanupPeriodDays` and all of: the parent session's name is known and
-# is not one of the protected four (the matcher is dev-server-reaper.py's, the one copy of stima-api
-# scripts/ops/system_hold.py EXCLUDED); nothing holds it open; it is a regular file inside a real
-# `<root>/<project>/<session id>/subagents/` (no symlink anywhere on the way). A subagent still running
-# keeps writing, so its mtime is inside the window and lsof lists the file: either alone keeps it. An
-# agent's files (the jsonl and its sidecars) go together or stay together.
+# the whole agent (its jsonl and sidecars) has an mtime older than the `cleanupPeriodDays` of the settings
+# file (absent, unreadable or not a whole number of days, 1 or more: nothing goes), its parent session has a
+# name, and no name the parent ever had is protected (the registry, job records and name map, then every
+# title record in the parent's own transcript: a session renamed away from AnyFast still counts). A name
+# nothing establishes keeps. The mtime is read again on the directory descriptor right before the unlink,
+# so an agent that was resumed since the listing keeps its file. Only a regular file directly in
+# `<root>/<project>/<session id>/subagents/` is ever listed (no symlink entered) or unlinked
+# (descriptor-relative, O_NOFOLLOW); no directory is removed.
 
 SUBAGENT_DIR = "subagents"
 SESSION_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-TRANSCRIPT_BUDGET_SECONDS = 60
 
 
 def _sibling(name):
@@ -884,16 +885,6 @@ def _sibling(name):
     return module
 
 
-def subagent_path_ok(root, path):
-    """True only for <root>/<project>/<session id>/subagents/<file>: the last gate before an unlink."""
-    prefix = root.rstrip("/") + "/"
-    if not path.startswith(prefix):
-        return False
-    parts = path[len(prefix):].split("/")
-    return (len(parts) == 4 and parts[2] == SUBAGENT_DIR and SESSION_ID.match(parts[1]) is not None
-            and all(p not in ("", ".", "..") for p in parts))
-
-
 def cleanup_period_days(settings):
     """cleanupPeriodDays of the settings file when it is a whole number of days, 1 or more; else None."""
     try:
@@ -901,16 +892,11 @@ def cleanup_period_days(settings):
             value = json.loads(f.read(1 << 20)).get("cleanupPeriodDays")
     except (OSError, ValueError, AttributeError):
         return None
-    if type(value) is int and value >= 1:
-        return value
-    return None
+    return value if type(value) is int and value >= 1 else None
 
 
 def _scan(path):
-    """The entries of a directory that is itself not a symlink; [] when unreadable."""
     try:
-        if os.path.islink(path):
-            return []
         with os.scandir(path) as it:
             return sorted(it, key=lambda e: e.name)
     except OSError:
@@ -918,8 +904,8 @@ def _scan(path):
 
 
 def subagent_groups(root):
-    """{(project, session id): {agent stem: [lstat'ed entries]}} for every regular or odd file directly in
-    <root>/<project>/<session id>/subagents/. A directory or a symlink at any level on the way is not entered."""
+    """{(project, session id): {agent stem: [entries]}} for the files directly in
+    <root>/<project>/<session id>/subagents/, no symlink entered."""
     found = {}
     for proj in _scan(root):
         if not proj.is_dir(follow_symlinks=False):
@@ -936,16 +922,13 @@ def subagent_groups(root):
 
 
 def parent_name(dsr, names, root, sid, deadline):
-    """("protected", name) | ("named", name) | ("unknown", why) for a parent session. The registry, the job
-    records and the name map first; then the titles in the session's own transcript under `root`, read to the end
-    within the deadline. A name nothing establishes is unknown."""
+    """("protected", name) | ("named", name) | ("unknown", why). Any protected name in the registry, the job
+    records or the map, or in a title record of the parent's transcript, protects; the transcript is always
+    read, whatever the registry says now."""
     protected = names.protected([sid])
     if protected:
         return "protected", protected
-    known = names.names(sid)
-    if known:
-        return "named", known[0]
-    titles = []
+    named = (names.names(sid) or [""])[0]
     for proj in _scan(root):
         path = os.path.join(proj.path, sid + ".jsonl")
         if not os.path.lexists(path):
@@ -957,10 +940,26 @@ def parent_name(dsr, names, root, sid, deadline):
             return "unknown", "transcript not read to the end"
         if found[0] == "protected":
             return "protected", found[1]
-        titles += found[1]
-    if titles:
-        return "named", titles[0]
-    return "unknown", "no name in the registry, the job records, the map or the transcript"
+        named = named or (found[1] or [""])[0]
+    return ("named", named) if named else ("unknown", "no name anywhere")
+
+
+def remove_subagent_file(root, path, cutoff):
+    """Unlink one regular file <root>/<project>/<session id>/subagents/<file> whose mtime, read on the parent's
+    descriptor now, is still older than `cutoff`. Raises OSError when it refuses."""
+    parts = path[len(root.rstrip("/")) + 1:].split("/")
+    if len(parts) != 4 or parts[2] != SUBAGENT_DIR:
+        raise OSError("not a subagent transcript path")
+    fd, leaf = _open_parent(root, path)
+    try:
+        st = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("is not a regular file")
+        if st.st_mtime >= cutoff:
+            raise OSError("modified since it was listed")
+        os.unlink(leaf, dir_fd=fd)
+    finally:
+        os.close(fd)
 
 
 def cmd_subagents(a):
@@ -970,78 +969,47 @@ def cmd_subagents(a):
         return 0
     days = cleanup_period_days(a.settings)
     if days is None:
-        print("SKIPPED\tcleanupPeriodDays in %s is absent, unreadable or not a whole number of days, 1 or more" % a.settings)
+        print("ERR\tcleanupPeriodDays in %s is absent, unreadable or not a whole number of days, 1 or more; nothing removed" % a.settings)
         return 0
     now = time.time()
-    deadline = now + a.seconds
+    cutoff = now - days * 86400
+    deadline = time.monotonic() + a.seconds
     dsr = _sibling("dev-server-reaper.py")
     names = dsr.SessionNames(a.home, write=False)
-    kept = {"recent": 0, "protected": 0, "unknown": 0, "held": 0, "unsafe": 0}
-    old = {}        # (project, session id) -> [[(path, lstat) of one agent's files] ...]
-    for key, agents in sorted(subagent_groups(root).items()):
+    for (proj, sid), agents in sorted(subagent_groups(root).items()):
+        old = []
         for files in agents.values():
             group = []
             for f in files:
                 try:
                     st = os.lstat(f.path)
                 except OSError:
-                    group = None
                     break
-                if not stat.S_ISREG(st.st_mode) or not subagent_path_ok(root, f.path):
-                    kept["unsafe"] += 1
-                    group = None
-                elif now - st.st_mtime <= days * 86400:
-                    kept["recent"] += 1
-                    group = None
-                if group is None:
+                if not stat.S_ISREG(st.st_mode) or st.st_mtime >= cutoff:
                     break
-                group.append((f.path, st))
-            if group:
-                old.setdefault(key, []).append(group)
-    held = held_paths([root]) if old else []
-    if held is None:
-        print("SKIPPED\tlsof cannot report open files; every subagent transcript is kept")
-        return 0
-    n = total = removed = 0
-    names_deadline = time.monotonic() + TRANSCRIPT_BUDGET_SECONDS
-    for (proj, sid), groups in sorted(old.items()):
-        state, why = parent_name(dsr, names, root, sid, names_deadline)
-        count = sum(len(g) for g in groups)
-        if state != "named":
-            kept[state] += count
-            print("SESSION\tskipped session=%s reason=%s%s files=%d bytes=%d" % (
-                sid, state, (" name=" + why) if state == "protected" else " (" + why + ")", count,
-                sum(st.st_blocks * 512 for g in groups for _, st in g)))
+                group.append((f.path, st.st_blocks * 512))
+            else:
+                old.append(group)
+        if not old:
             continue
-        for group in groups:
-            if any(is_held(p, held) for p, _ in group):
-                kept["held"] += len(group)
-                continue
-            for path, st in group:
-                age = int((now - st.st_mtime) // 86400)
-                b = st.st_blocks * 512
-                n += 1
-                total += b
-                if a.dry_run:
-                    print("WOULD-DELETE\t%s\tage_days=%d\tbytes=%d" % (path, age, b))
-                    continue
-                if time.time() >= deadline:
+        state, why = parent_name(dsr, names, root, sid, deadline)
+        if state != "named":
+            print("KEEP\t%s\t%s %s" % (sid, state, why))
+            continue
+        for group in old:
+            for path, size in group:
+                if time.monotonic() >= deadline:
                     print("ERR\ttime budget spent; the rest waits for the next run")
-                    n -= 1
-                    total -= b
+                    return 0
+                if a.mode != "apply":
+                    print("WOULD-REMOVE\t%s\t%d" % (path, size))
                     continue
                 try:
-                    if not subagent_path_ok(root, path):
-                        raise OSError("not a subagent transcript path")
-                    safe_unlink(root, path)
-                    prune_empty_parents(root, path)
+                    remove_subagent_file(root, path, cutoff)
                 except OSError as e:
-                    print("REFUSED\t%s\t%s" % (path, e))
+                    print("ERR\t%s refused: %s" % (path, e))
                     continue
-                removed += 1
-                print("DELETED\t%s\tage_days=%d\tbytes=%d" % (path, age, b))
-    print("SUMMARY\tcandidates=%d bytes=%d removed=%d older_than=%dd kept_protected=%d kept_unknown=%d kept_held=%d kept_recent=%d kept_unsafe=%d"
-          % (n, total, removed, days, kept["protected"], kept["unknown"], kept["held"], kept["recent"], kept["unsafe"]))
+                print("REMOVED\t%s\t%d" % (path, size))
     return 0
 
 
@@ -1069,7 +1037,7 @@ def main(argv=None):
     e.add_argument("--limit", type=int, default=20000)
     e.set_defaults(fn=cmd_evidence)
     t = sub.add_parser("subagents")
-    t.add_argument("--dry-run", action="store_true", help="print what would go, with count and bytes; delete nothing")
+    t.add_argument("--mode", choices=["shadow", "apply"], default="shadow")
     t.add_argument("--root", required=True)
     t.add_argument("--settings", default=os.path.expanduser("~/.claude/settings.json"))
     t.add_argument("--home", default=os.path.expanduser("~"))
