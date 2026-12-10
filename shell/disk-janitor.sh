@@ -182,6 +182,9 @@ CC_DJ_RET_PROJECTS_MODE="${CC_DJ_RET_PROJECTS_MODE:-shadow}"
 CC_DJ_RET_PROJECTS_DAYS="${CC_DJ_RET_PROJECTS_DAYS:-7}"
 CC_DJ_RET_PROJECTS_DIR="${CC_DJ_RET_PROJECTS_DIR:-$HOME/.claude/projects}"
 CC_DJ_RET_PROJECTS_MATCH="${CC_DJ_RET_PROJECTS_MATCH:--worktrees-}"
+CC_DJ_RET_SUBAGENTS_MODE="${CC_DJ_RET_SUBAGENTS_MODE:-apply}"
+CC_DJ_RET_SUBAGENTS_DIR="${CC_DJ_RET_SUBAGENTS_DIR:-$HOME/.claude/projects}"
+CC_DJ_RET_SUBAGENTS_SETTINGS="${CC_DJ_RET_SUBAGENTS_SETTINGS:-$HOME/.claude/settings.json}"
 CC_DJ_RET_GOCACHE_MODE="${CC_DJ_RET_GOCACHE_MODE:-apply}"
 CC_DJ_RET_GOCACHE_ACT_GB="${CC_DJ_RET_GOCACHE_ACT_GB:-${CC_RW_DISK_ACT_GB:-40}}"
 CC_DJ_RET_GOCACHE_INTERVAL_SECONDS="${CC_DJ_RET_GOCACHE_INTERVAL_SECONDS:-86400}"
@@ -1448,6 +1451,15 @@ _cc_dj_ret_evidence() {
     --root "worktrees:$CC_DJ_RET_CODEX_WORKTREES_DIR" --root "archived:$CC_DJ_RET_CODEX_ARCHIVED_DIR"
 }
 
+_cc_dj_ret_subagents() {
+  local mode left
+  mode="$(_cc_dj_ret_mode "$CC_DJ_RET_SUBAGENTS_MODE")"; [ "$mode" = off ] && return 0
+  _cc_dj_ret_root subagents "$CC_DJ_RET_SUBAGENTS_DIR" || return 0
+  left=$(( ${_CC_DJ_RET_DEADLINE:-0} - SECONDS )); [ "$left" -ge 1 ] || left=1
+  _cc_dj_ret_helper_rule subagents "$mode" subagents --mode "$([ "$mode" = apply ] && echo apply || echo shadow)" \
+    --root "$_CC_DJ_RET_ROOT" --settings "$CC_DJ_RET_SUBAGENTS_SETTINGS" --home "$HOME" --seconds "$left"
+}
+
 _cc_dj_ret_dev_processes() {
   local mode hours idle grace
   mode="$(_cc_dj_ret_mode "$CC_DJ_RET_DEV_MODE")"; [ "$mode" = off ] && return 0
@@ -1475,6 +1487,7 @@ _cc_dj_retention() {  # [--report]
   _cc_dj_ret_release_owner
   _cc_dj_ret_scratchpads
   _cc_dj_ret_projects
+  _cc_dj_ret_subagents
   _cc_dj_ret_go_cache
   _cc_dj_ret_evidence
   _cc_dj_ret_dev_processes

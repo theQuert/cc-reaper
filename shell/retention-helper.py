@@ -2,13 +2,15 @@
 """Retention judgements disk-janitor.sh hands to Python (stima-api#7881).
 
 disk-janitor.sh owns the knobs, the modes, the log and the byte report; this file holds the
-three rules whose predicate is too long for shell and needs an exact answer:
+four rules whose predicate is too long for shell and needs an exact answer:
 
   projects   ~/.claude/projects/<encoded cwd> directories whose worktree no longer exists
   evidence   ~/.codex/helmway-evidence/<dated dir> and ~/handoffs/i<N>* directories whose
              issue is CLOSED (handoffs also quiet for N days), plus ~/.codex/worktrees entries
              that are clean with every commit on a remote and ~/.codex/archived_sessions entries,
              both only when no process holds anything in them
+  subagents  ~/.claude/projects/<project>/<session id>/subagents/* older than cleanupPeriodDays whose
+             parent session is named and not protected, held by no process (stima-api#12756)
   devprocs   long-running dev servers (next dev, proxy.mjs, ...) in a merged or idle worktree
              whose Claude session is gone
 
@@ -856,6 +858,161 @@ def cmd_devprocs(a):
     return 0
 
 
+# ------------------------------------------------------------------ subagent transcripts
+
+# stima-api#12756. Claude Code keeps `<project>/<session id>/subagents/agent-<id>.jsonl` and an
+# `agent-<id>.meta.json` beside it for as long as the parent session lives; its own sweep keys on the
+# parent, so a long-lived session keeps every subagent transcript it ever spawned. A file here goes when
+# the whole agent (its jsonl and sidecars) has an mtime older than the `cleanupPeriodDays` of the settings
+# file (absent, unreadable or not a whole number of days, 1 or more: nothing goes), its parent session has a
+# name, and no name the parent ever had is protected (the registry, job records and name map, then every
+# title record in the parent's own transcript: a session renamed away from AnyFast still counts). A name
+# nothing establishes keeps. The mtime is read again on the directory descriptor right before the unlink,
+# so an agent that was resumed since the listing keeps its file. Only a regular file directly in
+# `<root>/<project>/<session id>/subagents/` is ever listed (no symlink entered) or unlinked
+# (descriptor-relative, O_NOFOLLOW); no directory is removed.
+
+SUBAGENT_DIR = "subagents"
+SESSION_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def _sibling(name):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(name[:-3].replace("-", "_"),
+                                                  os.path.join(os.path.dirname(os.path.realpath(__file__)), name))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def cleanup_period_days(settings):
+    """cleanupPeriodDays of the settings file when it is a whole number of days, 1 or more; else None."""
+    try:
+        with open(settings, "rb") as f:
+            value = json.loads(f.read(1 << 20)).get("cleanupPeriodDays")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return value if type(value) is int and value >= 1 else None
+
+
+def _scan(path):
+    try:
+        with os.scandir(path) as it:
+            return sorted(it, key=lambda e: e.name)
+    except OSError:
+        return []
+
+
+def subagent_groups(root):
+    """{(project, session id): {agent stem: [entries]}} for the files directly in
+    <root>/<project>/<session id>/subagents/, no symlink entered."""
+    found = {}
+    for proj in _scan(root):
+        if not proj.is_dir(follow_symlinks=False):
+            continue
+        for sess in _scan(proj.path):
+            if not sess.is_dir(follow_symlinks=False) or SESSION_ID.match(sess.name) is None:
+                continue
+            for sub in _scan(sess.path):
+                if sub.name != SUBAGENT_DIR or not sub.is_dir(follow_symlinks=False):
+                    continue
+                for f in _scan(sub.path):
+                    found.setdefault((proj.name, sess.name), {}).setdefault(f.name.split(".")[0], []).append(f)
+    return found
+
+
+def parent_name(dsr, names, root, sid, deadline):
+    """("protected", name) | ("named", name) | ("unknown", why). Any protected name in the registry, the job
+    records or the map, or in a title record of the parent's transcript, protects; the transcript is always
+    read, whatever the registry says now."""
+    protected = names.protected([sid])
+    if protected:
+        return "protected", protected
+    named = (names.names(sid) or [""])[0]
+    for proj in _scan(root):
+        path = os.path.join(proj.path, sid + ".jsonl")
+        if not os.path.lexists(path):
+            continue
+        if os.path.islink(path) or not os.path.isfile(path):
+            return "unknown", "transcript is not a regular file"
+        found = dsr.scan_titles(path, deadline, time.monotonic)
+        if found is None:
+            return "unknown", "transcript not read to the end"
+        if found[0] == "protected":
+            return "protected", found[1]
+        named = named or (found[1] or [""])[0]
+    return ("named", named) if named else ("unknown", "no name anywhere")
+
+
+def remove_subagent_file(root, path, cutoff):
+    """Unlink one regular file <root>/<project>/<session id>/subagents/<file> whose mtime, read on the parent's
+    descriptor now, is still older than `cutoff`. Raises OSError when it refuses."""
+    parts = path[len(root.rstrip("/")) + 1:].split("/")
+    if len(parts) != 4 or parts[2] != SUBAGENT_DIR:
+        raise OSError("not a subagent transcript path")
+    fd, leaf = _open_parent(root, path)
+    try:
+        st = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("is not a regular file")
+        if st.st_mtime >= cutoff:
+            raise OSError("modified since it was listed")
+        os.unlink(leaf, dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+def cmd_subagents(a):
+    root = real_root(a.root)
+    if root is None:
+        print("ERR\tsubagents root %s is missing, a symlink, or not owned by us / writable by others" % a.root)
+        return 0
+    days = cleanup_period_days(a.settings)
+    if days is None:
+        print("ERR\tcleanupPeriodDays in %s is absent, unreadable or not a whole number of days, 1 or more; nothing removed" % a.settings)
+        return 0
+    now = time.time()
+    cutoff = now - days * 86400
+    deadline = time.monotonic() + a.seconds
+    dsr = _sibling("dev-server-reaper.py")
+    names = dsr.SessionNames(a.home, write=False)
+    for (proj, sid), agents in sorted(subagent_groups(root).items()):
+        old = []
+        for files in agents.values():
+            group = []
+            for f in files:
+                try:
+                    st = os.lstat(f.path)
+                except OSError:
+                    break
+                if not stat.S_ISREG(st.st_mode) or st.st_mtime >= cutoff:
+                    break
+                group.append((f.path, st.st_blocks * 512))
+            else:
+                old.append(group)
+        if not old:
+            continue
+        state, why = parent_name(dsr, names, root, sid, deadline)
+        if state != "named":
+            print("KEEP\t%s\t%s %s" % (sid, state, why))
+            continue
+        for group in old:
+            for path, size in group:
+                if time.monotonic() >= deadline:
+                    print("ERR\ttime budget spent; the rest waits for the next run")
+                    return 0
+                if a.mode != "apply":
+                    print("WOULD-REMOVE\t%s\t%d" % (path, size))
+                    continue
+                try:
+                    remove_subagent_file(root, path, cutoff)
+                except OSError as e:
+                    print("ERR\t%s refused: %s" % (path, e))
+                    continue
+                print("REMOVED\t%s\t%d" % (path, size))
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -879,6 +1036,13 @@ def main(argv=None):
     e.add_argument("--gh", default="gh")
     e.add_argument("--limit", type=int, default=20000)
     e.set_defaults(fn=cmd_evidence)
+    t = sub.add_parser("subagents")
+    t.add_argument("--mode", choices=["shadow", "apply"], default="shadow")
+    t.add_argument("--root", required=True)
+    t.add_argument("--settings", default=os.path.expanduser("~/.claude/settings.json"))
+    t.add_argument("--home", default=os.path.expanduser("~"))
+    t.add_argument("--seconds", type=float, default=900)
+    t.set_defaults(fn=cmd_subagents)
     d = sub.add_parser("devprocs")
     d.add_argument("--mode", choices=["shadow", "apply"], default="shadow")
     d.add_argument("--min-age-hours", type=float, default=168)

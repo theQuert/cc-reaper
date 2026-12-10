@@ -272,6 +272,146 @@ t_projects_default_shadow() {
   return $r
 }
 
+# stima-api#12756: subagent transcripts past cleanupPeriodDays whose parent session is named and was never protected.
+SA_PROT=aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa      # registry: AnyFast
+SA_NAMED=eeeeeeee-5555-4555-8555-eeeeeeeeeeee     # registry: ci
+SA_RENAMED=bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb   # registry: pricing-followup; its transcript still has custom-title AnyFast
+SA_UNNAMED=ffffffff-6666-4666-8666-ffffffffffff   # no name anywhere
+SA_TITLED=88888888-8888-4888-8888-888888888888    # no registry row; transcript custom-title dashboard
+
+sa_reg() {  # <pid> <session id> <name>
+  mkdir -p "$FH/.claude/sessions"
+  printf '{"pid": %s, "sessionId": "%s", "name": "%s"}\n' "$1" "$2" "$3" > "$FH/.claude/sessions/$1.json"
+}
+sa_agent() {  # <session id> <agent> <days>: agent-<agent>.jsonl and .meta.json, aged
+  local d="$PJ/$1/subagents"
+  mkdir -p "$d"; echo '{"line":1}' > "$d/agent-$2.jsonl"; echo '{"agentType":"x"}' > "$d/agent-$2.meta.json"
+  age "$d/agent-$2.jsonl" "$3"; age "$d/agent-$2.meta.json" "$3"
+}
+sa_main() {  # <session id> <days> [title...]: the main-session transcript, one custom-title record per title
+  local t
+  : > "$PJ/$1.jsonl"; printf '{"type":"user","sessionId":"%s"}\n' "$1" >> "$PJ/$1.jsonl"
+  for t in "${@:3}"; do printf '{"type":"custom-title","customTitle":"%s","sessionId":"%s"}\n' "$t" "$1" >> "$PJ/$1.jsonl"; done
+  age "$PJ/$1.jsonl" "$2"
+}
+
+# sets SR (the projects root) and PJ (a project directory)
+sa_fixture() {
+  SR="$T/projects"; PJ="$SR/-Users-x-worktrees-one"; mkdir -p "$PJ" "$FH/.claude"
+  printf '{"cleanupPeriodDays": 14}\n' > "$FH/.claude/settings.json"
+  sa_reg 9001 "$SA_PROT" AnyFast; sa_reg 9005 "$SA_NAMED" ci; sa_reg 9006 "$SA_RENAMED" pricing-followup
+  sa_agent "$SA_PROT" p1 20; sa_main "$SA_PROT" 30
+  sa_agent "$SA_RENAMED" r1 20; sa_main "$SA_RENAMED" 30 AnyFast pricing-followup
+  sa_agent "$SA_UNNAMED" u1 20; sa_main "$SA_UNNAMED" 30
+  sa_agent "$SA_TITLED" t1 20; sa_main "$SA_TITLED" 30 dashboard           # goes: named by its transcript
+  sa_agent "$SA_NAMED" old1 20                                             # goes: jsonl and meta
+  sa_agent "$SA_NAMED" fresh 3                                             # inside the window
+  sa_agent "$SA_NAMED" half 3; age "$PJ/$SA_NAMED/subagents/agent-half.meta.json" 20   # a fresh jsonl keeps its old sidecar
+  mkdir -p "$PJ/$SA_NAMED/tool-results"; echo big > "$PJ/$SA_NAMED/tool-results/out.txt"; age "$PJ/$SA_NAMED/tool-results/out.txt" 20
+  sa_main "$SA_NAMED" 30                                                   # a main-session transcript is never touched
+  echo outside > "$T/outside/target.jsonl"; age "$T/outside" 40
+  ln -s "$T/outside/target.jsonl" "$PJ/$SA_NAMED/subagents/agent-link.jsonl"; age "$PJ/$SA_NAMED/subagents/agent-link.jsonl" 20
+  mkdir -p "$T/outside/subs" "$SR/-Users-x-worktrees-two/$SA_NAMED"; echo x > "$T/outside/subs/agent-s.jsonl"; age "$T/outside" 40
+  ln -s "$T/outside/subs" "$SR/-Users-x-worktrees-two/$SA_NAMED/subagents"
+}
+
+sa_run() { run "$1" CC_DJ_RET_SUBAGENTS_DIR="$SR"; }                  # the rule as the retention entry runs it
+sa_dry() { RUN_ARG=--retention-report run "$1" CC_DJ_RET_SUBAGENTS_DIR="$SR"; }
+
+t_subagents() {
+  local sd="$1" r=0 s f
+  begin; sa_fixture
+  sa_dry "$sd"
+  has 'rule=subagents mode=shadow candidates=4 ' || { echo "  the dry run should find four files"; r=1; }
+  for f in "$PJ/$SA_NAMED/subagents/agent-old1.jsonl" "$PJ/$SA_NAMED/subagents/agent-old1.meta.json" \
+           "$PJ/$SA_TITLED/subagents/agent-t1.jsonl" "$PJ/$SA_TITLED/subagents/agent-t1.meta.json"; do
+    [ -f "$f" ] || { echo "  the dry run removed $f"; r=1; }
+    grep -q "WOULD-REMOVE $f " "$T/spot.log" || { echo "  no WOULD-REMOVE record for $f"; r=1; }
+  done
+  sa_run "$sd"
+  has 'rule=subagents mode=apply candidates=4 .* removed=4' || { echo "  apply line wrong"; r=1; }
+  for f in "$PJ/$SA_NAMED/subagents/agent-old1.jsonl" "$PJ/$SA_NAMED/subagents/agent-old1.meta.json" \
+           "$PJ/$SA_TITLED/subagents/agent-t1.jsonl" "$PJ/$SA_TITLED/subagents/agent-t1.meta.json"; do
+    [ ! -e "$f" ] || { echo "  survived: $f"; r=1; }
+    grep -q "REMOVED $f " "$T/spot.log" || { echo "  no REMOVED record for $f"; r=1; }
+  done
+  [ -d "$PJ/$SA_TITLED/subagents" ] || { echo "  an emptied subagents directory was removed"; r=1; }
+  [ -f "$PJ/$SA_PROT/subagents/agent-p1.jsonl" ] && [ -f "$PJ/$SA_PROT/subagents/agent-p1.meta.json" ] || { echo "  a protected session's file was removed"; r=1; }
+  [ -f "$PJ/$SA_RENAMED/subagents/agent-r1.jsonl" ] || { echo "  a session renamed away from AnyFast was reclaimed"; r=1; }
+  [ -f "$PJ/$SA_UNNAMED/subagents/agent-u1.jsonl" ] || { echo "  a session with no name was removed"; r=1; }
+  [ -f "$PJ/$SA_NAMED/subagents/agent-fresh.jsonl" ] && [ -f "$PJ/$SA_NAMED/subagents/agent-fresh.meta.json" ] || { echo "  a file inside the window was removed"; r=1; }
+  [ -f "$PJ/$SA_NAMED/subagents/agent-half.jsonl" ] && [ -f "$PJ/$SA_NAMED/subagents/agent-half.meta.json" ] || { echo "  an old sidecar of a fresh transcript was removed"; r=1; }
+  [ -f "$PJ/$SA_NAMED/tool-results/out.txt" ] || { echo "  a file outside subagents/ was removed"; r=1; }
+  for s in "$SA_NAMED" "$SA_PROT" "$SA_RENAMED" "$SA_UNNAMED" "$SA_TITLED"; do
+    [ -f "$PJ/$s.jsonl" ] || { echo "  a main-session transcript was removed ($s)"; r=1; }
+  done
+  [ -L "$PJ/$SA_NAMED/subagents/agent-link.jsonl" ] && [ -f "$T/outside/target.jsonl" ] || { echo "  a symlinked file was removed or followed"; r=1; }
+  [ -f "$T/outside/subs/agent-s.jsonl" ] && [ -L "$SR/-Users-x-worktrees-two/$SA_NAMED/subagents" ] || { echo "  a symlinked subagents directory was followed"; r=1; }
+  : > "$T/dj.log"; sa_run "$sd"
+  has 'rule=subagents mode=apply candidates=0 .* removed=0' || { echo "  second run is not a no-op"; r=1; }
+  return $r
+}
+
+t_subagents_settings() {
+  local sd="$1" r=0 v
+  begin; sa_fixture
+  # Anything but a whole number of days, 1 or more, removes nothing; so does no file.
+  for v in '"14"' 'true' '0'; do
+    printf '{"cleanupPeriodDays": %s}\n' "$v" > "$FH/.claude/settings.json"; : > "$T/dj.log"; sa_run "$sd"
+    [ -f "$PJ/$SA_NAMED/subagents/agent-old1.jsonl" ] && has 'rule=subagents .*cleanupPeriodDays' || { echo "  cleanupPeriodDays=$v removed or logged nothing"; r=1; }
+  done
+  printf '{broken' > "$FH/.claude/settings.json"; : > "$T/dj.log"; sa_run "$sd"
+  [ -f "$PJ/$SA_NAMED/subagents/agent-old1.jsonl" ] && has 'rule=subagents .*cleanupPeriodDays' || { echo "  unreadable settings removed"; r=1; }
+  printf '{"other": 1}\n' > "$FH/.claude/settings.json"; : > "$T/dj.log"; sa_run "$sd"
+  [ -f "$PJ/$SA_NAMED/subagents/agent-old1.jsonl" ] && has 'rule=subagents .*cleanupPeriodDays' || { echo "  a missing key removed"; r=1; }
+  # The window is the configured one: 30 days keeps the 20-day-old files.
+  printf '{"cleanupPeriodDays": 30}\n' > "$FH/.claude/settings.json"; : > "$T/dj.log"; sa_dry "$sd"
+  has 'rule=subagents mode=shadow candidates=0 ' || { echo "  a 30-day window took 20-day-old files"; r=1; }
+  return $r
+}
+
+t_subagents_root_symlink() {
+  local sd="$1" r=0
+  begin; sa_fixture
+  ln -s "$SR" "$T/linked-projects"
+  run "$sd" CC_DJ_RET_SUBAGENTS_DIR="$T/linked-projects"
+  [ -f "$PJ/$SA_NAMED/subagents/agent-old1.jsonl" ] && has 'rule=subagents skipped: root .* is a symlink' || { echo "  a symlinked root was followed"; r=1; }
+  return $r
+}
+
+# The last gate before an unlink: one regular file directly in <root>/<project>/<session id>/subagents/ whose
+# mtime, read now, is still older than the cutoff.
+t_subagents_gate() {
+  local sd="$1" r=0 out
+  begin; mkdir -p "$T/projects/-p/$UUID_A/subagents" "$T/projects/-p/$UUID_A/tool-results"
+  echo x > "$T/projects/-p/$UUID_A/subagents/agent-old.jsonl"; echo x > "$T/projects/-p/$UUID_A/subagents/agent-new.jsonl"
+  echo x > "$T/projects/-p/$UUID_A/tool-results/o.txt"; echo x > "$T/projects/-p/$UUID_A.jsonl"
+  age "$T/projects/-p/$UUID_A/subagents/agent-old.jsonl" 20; age "$T/projects/-p/$UUID_A/tool-results/o.txt" 20; age "$T/projects/-p/$UUID_A.jsonl" 20
+  out="$(python3 -I - "$sd/retention-helper.py" "$T/projects" "$UUID_A" <<'PY' 2>&1
+import importlib.util, sys, time
+spec = importlib.util.spec_from_file_location("rh", sys.argv[1])
+rh = importlib.util.module_from_spec(spec); spec.loader.exec_module(rh)
+root, sid = sys.argv[2], sys.argv[3]
+cutoff = time.time() - 14 * 86400
+errs = []
+for rel, should in (("-p/%s.jsonl" % sid, False), ("-p/%s/tool-results/o.txt" % sid, False),
+                    ("-p/%s/subagents/agent-new.jsonl" % sid, False), ("-p/%s/subagents/agent-old.jsonl" % sid, True)):
+    try:
+        rh.remove_subagent_file(root, root + "/" + rel, cutoff)
+        got = True
+    except OSError:
+        got = False
+    except Exception as e:
+        got = "raised %r" % (e,)
+    if got != should:
+        errs.append("%s: removed=%s, expected %s" % (rel, got, should))
+print("; ".join(errs) if errs else "OK")
+PY
+)"
+  [ "$out" = OK ] || { echo "  $out"; r=1; }
+  return $r
+}
+
 t_gocache() {
   local sd="$1" r=0 n
   begin; mkdir -p "$T/gocache/ab"; head -c 100000 /dev/zero > "$T/gocache/ab/entry"
@@ -983,7 +1123,7 @@ t_codex_linked_worktrees() {
   return $r
 }
 
-CASES="t_prune_parents t_evidence_year_names t_evidence_weak_keeps t_codex_linked_worktrees t_gcloud t_gcloud_root_symlink t_gcloud_default_apply t_release t_scratch t_scratch_unknown_keeps
+CASES="t_subagents t_subagents_settings t_subagents_root_symlink t_subagents_gate t_prune_parents t_evidence_year_names t_evidence_weak_keeps t_codex_linked_worktrees t_gcloud t_gcloud_root_symlink t_gcloud_default_apply t_release t_scratch t_scratch_unknown_keeps
 t_scratch_lsof_unknown_keeps t_scratch_default_shadow t_projects t_projects_default_shadow t_gocache
 t_evidence t_evidence_gh_failure t_dev t_dev_sigkill t_dev_young_keeps t_dev_active_worktree_keeps
 t_dev_merged_worktree_stops t_dev_primary_keeps t_dev_live_session_keeps t_dev_claude_ancestor_keeps
@@ -1002,7 +1142,7 @@ mutant() {  # <label> <file> <old> <new> <case...>
   local label="$1" file="$2" old="$3" new="$4" dir rc=0 c; shift 4
   # M2_OLD/M2_NEW: a second replacement in the same file, for a guard backed by a second layer.
   dir="$(mktemp -d "$WORK/mut.XXXXXX")"
-  cp "$SRC/disk-janitor.sh" "$SRC/retention-helper.py" "$dir/"
+  cp "$SRC/disk-janitor.sh" "$SRC/retention-helper.py" "$SRC/dev-server-reaper.py" "$dir/"
   if ! python3 - "$dir/$file" "$old" "$new" "${M2_OLD:-}" "${M2_NEW:-}" <<'PY'
 import sys
 p, old, new, old2, new2 = sys.argv[1:6]
@@ -1031,7 +1171,7 @@ J=disk-janitor.sh; H=retention-helper.py
 mutant "gcloud: any age is old enough" $J '-type f -mmin +"$((days * 1440))" -print0' '-type f -mmin +0 -print0' t_gcloud
 mutant "gcloud: find follows symlinks" $J 'find "$root" -type f -mmin' 'find -L "$root" -type f -mmin' t_gcloud
 mutant "gcloud: default mode is shadow" $J 'CC_DJ_RET_GCLOUD_MODE:-apply' 'CC_DJ_RET_GCLOUD_MODE:-shadow' t_gcloud_default_apply t_defaults
-mutant "root symlink is followed" $J 'if [ -L "$dir" ]; then _cc_dj_log "retention: rule=$rule skipped: root $dir is a symlink"; return 1; fi' ':' t_gcloud_root_symlink
+mutant "root symlink is followed" $J 'if [ -L "$dir" ]; then _cc_dj_log "retention: rule=$rule skipped: root $dir is a symlink"; return 1; fi' ':' t_gcloud_root_symlink t_subagents_root_symlink
 # 2 release-owner
 mutant "release: keeps none of the newest" $J '[ "$i" -gt "$keep" ] || continue' '[ "$i" -gt 0 ] || continue' t_release
 mutant "release: ignores the 24 h guard" $J '[ -z "$recent" ] || continue' ': "$recent"' t_release
@@ -1133,7 +1273,7 @@ mutant "dev: CC_NEVER_KILL_PIDS ignored" $H '        if never_kill(pid, rows):' 
 mutant "dev: default mode is apply" $J 'CC_DJ_RET_DEV_MODE:-shadow' 'CC_DJ_RET_DEV_MODE:-apply' t_defaults
 mutant "dev: default pattern drifts in the script" $J '\S*proxy\.mjs|vite(?: |$)|react' '\S*proxy\.mjs|react' t_dev_match_default
 # shared safety
-mutant "report mode deletes" $J 'if [ "${_CC_DJ_RET_REPORT:-0}" = 1 ]; then echo shadow; else echo apply; fi' 'echo apply' t_report_forces_shadow
+mutant "report mode deletes" $J 'if [ "${_CC_DJ_RET_REPORT:-0}" = 1 ]; then echo shadow; else echo apply; fi' 'echo apply' t_report_forces_shadow t_subagents
 mutant "unknown mode deletes" $J '    *) echo shadow ;;' '    *) echo apply ;;' t_bad_mode_is_shadow
 mutant "removal guard: variables unchecked" $J 'local root="${1:?}" list="${2:?}" kind="${3:?}" helper out line left' 'local root="${1:-}" list="${2:-}" kind="${3:-d}" helper out line left' t_remove_guards
 mutant "removal guard: outside the root" $H '    if not path.startswith(root + "/"):' '    if False:' t_remove_guards
@@ -1153,6 +1293,33 @@ mutant "not wired into --check" $J '  _cc_dj_retention
   # By GB' '
   # By GB' t_wired_into_check
 mutant "CC_DJ_RETENTION=off ignored" $J 'if [ "$CC_DJ_RETENTION" = off ]; then' 'if false; then' t_retention_off
+
+# 8 subagent transcripts (stima-api#12756)
+mutant "subagents: the registry name ends the search (I1, a renamed session)" $H '    named = (names.names(sid) or [""])[0]
+' '    named = (names.names(sid) or [""])[0]
+    if named:
+        return "named", named
+' t_subagents
+mutant "subagents: a protected registry name does not keep" $H '    if protected:
+        return "protected", protected
+    named' '    if False:
+        return "protected", protected
+    named' t_subagents
+mutant "subagents: a protected transcript title does not keep" $H '        if found[0] == "protected":' '        if False:' t_subagents
+mutant "subagents: an unnamed parent goes" $H '    return ("named", named) if named else ("unknown", "no name anywhere")' '    return "named", named' t_subagents
+mutant "subagents: age window ignored" $H '                if not stat.S_ISREG(st.st_mode) or st.st_mtime >= cutoff:' '                if not stat.S_ISREG(st.st_mode):' t_subagents t_subagents_settings
+mutant "subagents: a missing setting defaults to 14" $H '    days = cleanup_period_days(a.settings)' '    days = cleanup_period_days(a.settings) or 14' t_subagents_settings
+mutant "subagents: true counts as a day" $H 'return value if type(value) is int and value >= 1 else None' 'return value if isinstance(value, int) and value >= 1 else None' t_subagents_settings
+mutant "subagents: a sidecar is judged alone" $H 'setdefault(f.name.split(".")[0], [])' 'setdefault(f.name, [])' t_subagents
+mutant "subagents: a folder other than subagents/ is listed" $H '                if sub.name != SUBAGENT_DIR or not sub.is_dir(follow_symlinks=False):' '                if not sub.is_dir(follow_symlinks=False):' t_subagents
+mutant "subagents: a symlinked subagents directory is entered" $H '                if sub.name != SUBAGENT_DIR or not sub.is_dir(follow_symlinks=False):' '                if sub.name != SUBAGENT_DIR or not sub.is_dir():' t_subagents
+mutant "subagents: a symlinked file is judged by its target" $H '                    st = os.lstat(f.path)' '                    st = os.stat(f.path)' t_subagents
+mutant "subagents: the path gate is gone" $H '    if len(parts) != 4 or parts[2] != SUBAGENT_DIR:' '    if False:' t_subagents_gate
+mutant "subagents: the mtime is not read again before the unlink" $H '        if st.st_mtime >= cutoff:' '        if False:' t_subagents_gate
+mutant "subagents: default mode is shadow" $J 'CC_DJ_RET_SUBAGENTS_MODE:-apply' 'CC_DJ_RET_SUBAGENTS_MODE:-shadow' t_subagents
+mutant "subagents: shadow passes apply to the helper" $J 'subagents --mode "$([ "$mode" = apply ] && echo apply || echo shadow)"' 'subagents --mode apply' t_subagents
+mutant "subagents: not run by the retention entry" $J '  _cc_dj_ret_subagents
+  _cc_dj_ret_go_cache' '  _cc_dj_ret_go_cache' t_subagents
 
 echo "1..done failures=$failures"
 [ "$failures" -eq 0 ]
