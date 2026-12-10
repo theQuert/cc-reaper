@@ -3747,6 +3747,262 @@ DENY_SESSIONS
   return 1
 }
 
+# ─── abandon-archive (stima-api#12756) ────────────────────────────────────────
+
+# KEEP(unlanded) and KEEP(unrebuildable=N) have no expiry: a tree whose work never reached the base,
+# or that holds files a command cannot rebuild, was kept for ever whether anybody still worked in it
+# or not. Measured 2026-12-10 on the Mac mini: 110 worktrees, 69 GB, a sweep that removed 0 and kept
+# 105, 46 of them `codex/*` branches abandoned when Codex was. A tree is abandoned when nothing
+# stirred in it for CC_WJ_ABANDON_DAYS (default 7): no process holds it, no live session maps to it
+# (a session that has ended is not asked beyond the ordinary 48 hour session lease), no commit, file
+# or git HEAD/index is newer, it is not deny-listed, and no launchd job, inbound link or git operation in progress names
+# it. Before the checkout goes, everything a command cannot rebuild is archived under
+# <CC_WJ_ARCHIVE_DIR>/<repository>/<tree>-<UTC>.<random>/ and the archive verified: commits.bundle
+# (commits no remote-tracking ref holds), tracked.diff, untracked.tar, ignored.tar, MANIFEST.txt. Any
+# failure keeps the tree. Only the worktree goes; the branch stays.
+#
+# A rule on probation: shadow (the default) logs WOULD-ARCHIVE-RECLAIM to the spot-check log and
+# decides nothing; naming `abandon-archive` in CC_WJ_PROMOTED_RULES (or CC_WJ_NEW_RULES_MODE=auto)
+# lets it decide. CC_WJ_ABANDON_DAYS=0 turns it off.
+#
+# Not asked: whether an open GitHub issue claim names the branch. It needs the network and an issue
+# lookup per tree; a claim is held by a live session, which the live-session check reads, and by the
+# idle window. A session that ended and is resumed later holds nothing.
+_cc_wj_abandon_days() {
+  local v="${CC_WJ_ABANDON_DAYS:-7}"
+  case "$v" in ''|*[!0-9]*|?????*) return 1 ;; esac
+  v=$((10#$v))
+  [ "$v" -gt 0 ] || return 1
+  echo "$v"
+}
+
+# Largest archive one tree may leave behind (default 1 GiB); a larger one keeps the tree.
+_cc_wj_abandon_max_bytes() {
+  local v="${CC_WJ_ABANDON_ARCHIVE_MAX_BYTES:-1073741824}"
+  case "$v" in ''|*[!0-9]*|??????????????*) return 1 ;; esac
+  echo $((10#$v))
+}
+
+# The archive's contents for worktree $1 on branch $2, listed into directory $3: ignored.nul (what
+# the janitor counts as unrebuildable among the ignored entries, and the files an archive: line
+# copies), untracked.nul, tracked.diff, bundle.ref and commits.count. Sets _CC_WJ_AB_BYTES, the size of
+# it all. Anything it cannot list, or cannot copy without surprise (a credential-shaped name, a newline
+# in a name, a nested repository, more than the byte cap), keeps the tree.
+_cc_wj_abandon_plan() { # <worktree> <branch> <plan dir>
+  local wt="$1" branch="$2" plan="$3" maxb out line code rest p total=0 n sz gd
+  _CC_WJ_AB_WHY=""; _CC_WJ_AB_BYTES=0
+  maxb="$(_cc_wj_abandon_max_bytes)" || { _CC_WJ_AB_WHY="CC_WJ_ABANDON_ARCHIVE_MAX_BYTES is not a whole number"; return 1; }
+  : > "$plan/archivable.list"; : > "$plan/ignored.raw"
+  out="$(_cc_wj_pins "$wt" "$plan/archivable.list")" ||
+    { _CC_WJ_AB_WHY="its unrebuildable entries could not be read"; return 1; }
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    code="${line:0:2}"; rest="${line:3}"
+    [ "$code" = '!!' ] || continue
+    p="$rest"
+    # An annotation, `<path> (<why>)`, follows a path that is also kept for another reason.
+    if [ ! -e "$wt/$p" ] && [ ! -L "$wt/$p" ]; then p="${p% (*}"; fi
+    p="${p%/}"
+    case "$p" in ''|/*|-*|*..*) _CC_WJ_AB_WHY="the entry $rest cannot be named for the copy"; return 1 ;; esac
+    { [ -e "$wt/$p" ] || [ -L "$wt/$p" ]; } ||
+      { _CC_WJ_AB_WHY="the entry $rest could not be found for the copy"; return 1; }
+    printf '%s\n' "$p" >> "$plan/ignored.raw"
+  done <<ABPINS
+$out
+ABPINS
+  cat "$plan/archivable.list" >> "$plan/ignored.raw"
+  LC_ALL=C sort -u "$plan/ignored.raw" | LC_ALL=C grep -v '^$' > "$plan/ignored.list" || true
+  while IFS= read -r p; do
+    case "$p" in ''|/*|-*|*..*) _CC_WJ_AB_WHY="the entry $p cannot be named for the copy"; return 1 ;; esac
+    if [ -d "$wt/$p" ] && [ ! -L "$wt/$p" ]; then
+      if _cc_wj_find_credential "$wt/$p" "" all; then
+        _CC_WJ_AB_WHY="$p holds a credential-shaped file"; return 1
+      fi
+    elif _cc_wj_sensitive_name "${p##*/}"; then
+      _CC_WJ_AB_WHY="$p is credential-shaped"; return 1
+    fi
+  done < "$plan/ignored.list"
+  tr '\n' '\0' < "$plan/ignored.list" > "$plan/ignored.nul"
+  git --no-optional-locks -c core.fsmonitor=false -C "$wt" ls-files --others --exclude-standard -z > "$plan/untracked.nul" 2>/dev/null ||
+    { _CC_WJ_AB_WHY="its untracked files could not be listed"; return 1; }
+  [ "$(LC_ALL=C tr -cd '\n' < "$plan/untracked.nul" | wc -c | tr -d ' ')" = 0 ] ||
+    { _CC_WJ_AB_WHY="an untracked file name holds a newline"; return 1; }
+  while IFS= read -r -d '' p; do
+    case "$p" in
+      */) _CC_WJ_AB_WHY="untracked directory $p holds a repository of its own"; return 1 ;;
+      -*) _CC_WJ_AB_WHY="the untracked name $p cannot be named for the copy"; return 1 ;;
+    esac
+    if _cc_wj_sensitive_name "${p##*/}"; then _CC_WJ_AB_WHY="the untracked file $p is credential-shaped"; return 1; fi
+  done < "$plan/untracked.nul"
+  # Against a private copy of the index: `git diff` refreshes the one it reads and writes it back
+  # even without optional locks, and a rewritten index is a tree that looks worked in just now.
+  gd="$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null)" && cp "$gd/index" "$plan/index.copy" 2>/dev/null &&
+    GIT_INDEX_FILE="$plan/index.copy" git --no-optional-locks -c core.fsmonitor=false -C "$wt" diff HEAD --binary --no-ext-diff > "$plan/tracked.diff" 2>/dev/null ||
+    { _CC_WJ_AB_WHY="its tracked changes could not be read"; return 1; }
+  n="$(git -C "$wt" rev-list --count HEAD --not --remotes 2>/dev/null)"
+  case "$n" in ''|*[!0-9]*) _CC_WJ_AB_WHY="its unpushed commits could not be counted"; return 1 ;; esac
+  printf '%s\n' "$n" > "$plan/commits.count"
+  if [ "$branch" = "(detached)" ]; then printf 'HEAD\n' > "$plan/bundle.ref"; else printf 'refs/heads/%s\n' "$branch" > "$plan/bundle.ref"; fi
+  # Size, as the bytes the files hold (not blocks), the bundle by git's own count.
+  while IFS= read -r p; do
+    sz="$(find "$wt/$p" -type f -exec ls -ln {} + 2>/dev/null | awk '{ s += $5 } END { print s + 0 }')"
+    total=$((total + ${sz:-0}))
+  done < "$plan/ignored.list"
+  if [ -s "$plan/untracked.nul" ]; then
+    sz="$(cd "$wt" && xargs -0 ls -lnd < "$plan/untracked.nul" 2>/dev/null | awk '{ s += $5 } END { print s + 0 }')"
+    total=$((total + ${sz:-0}))
+  fi
+  total=$((total + $(wc -c < "$plan/tracked.diff" | tr -d ' ')))
+  if [ "$n" -gt 0 ]; then
+    sz="$(git -C "$wt" rev-list --objects --disk-usage HEAD --not --remotes 2>/dev/null)"
+    case "$sz" in ''|*[!0-9]*) sz=0 ;; esac
+    total=$((total + sz))
+  fi
+  _CC_WJ_AB_BYTES="$total"
+  if [ "$total" -gt "$maxb" ]; then
+    _CC_WJ_AB_WHY="its archive would hold $total bytes, over CC_WJ_ABANDON_ARCHIVE_MAX_BYTES=$maxb"; return 1
+  fi
+  return 0
+}
+
+# Whether worktree $2 (branch $3) is abandoned for $5 days, with its archive listed into directory $4
+# and its idle days in _CC_WJ_AB_DAYS. Every question that cannot be answered keeps the tree; the first
+# reason is in _CC_WJ_AB_WHY. A deny-listed name, a locked checkout, a missing directory and the like
+# are KEEPs the classification names before this is asked.
+_CC_WJ_AB_UNREAD=0  # set when a live-session claim could not be read: the sweep's pass is then not complete
+_cc_wj_abandon_judge() { # <work dir> <worktree> <branch> <plan dir> <days>
+  local work="$1" wt="$2" branch="$3" plan="$4" days="$5" hours ct now gd m newest f rc
+  hours=$((days * 24)); now="$(date +%s)"
+  _CC_WJ_AB_WHY=""; _CC_WJ_AB_DAYS=0; _CC_WJ_AB_BYTES=0
+  [ "$LSOF_OK" = yes ] || { _CC_WJ_AB_WHY="the process scan failed"; return 1; }
+  [ "${ACTIVE_OK:-}" = yes ] || { _CC_WJ_AB_WHY="${_CC_WJ_ACTIVE_ERROR:-the session scan failed}"; return 1; }
+  if _cc_wj_held "$work" "$wt"; then _CC_WJ_AB_WHY="a process holds it"; return 1; fi
+  ct="$(git -C "$wt" log -1 --format=%ct HEAD 2>/dev/null)"
+  case "$ct" in ''|*[!0-9]*) _CC_WJ_AB_WHY="its last commit time could not be read"; return 1 ;; esac
+  [ $((now - ct)) -ge $((hours * 3600)) ] || { _CC_WJ_AB_WHY="its last commit is newer than $days days"; return 1; }
+  [ "$(_cc_wj_idle "$wt" "$hours")" = yes ] || { _CC_WJ_AB_WHY="a file or git's HEAD or index changed within $days days, or the tree could not be read"; return 1; }
+  _cc_wj_live_claim no "$wt" all; rc=$?
+  case "$rc" in
+    0) _CC_WJ_AB_WHY="$_CC_WJ_ACTIVE_REASON"; return 1 ;;
+    1) ;;
+    2) _CC_WJ_AB_WHY="${_CC_WJ_ACTIVE_ERROR:-the live sessions could not be read}"; _CC_WJ_AB_UNREAD=1; return 1 ;;
+    *) _CC_WJ_AB_WHY="${_CC_WJ_RECENT_REASON:-a session lease applies}"; return 1 ;;
+  esac
+  f="$(_cc_wj_launchd_keep "$work" "$wt" "${LAUNCHD_OK:-no}")"
+  [ -z "$f" ] || { _CC_WJ_AB_WHY="$f"; return 1; }
+  if _cc_wj_inbound_keep "$wt"; then _CC_WJ_AB_WHY="$_CC_WJ_INBOUND_REASON"; return 1; fi
+  _cc_wj_abandon_plan "$wt" "$branch" "$plan" || return 1
+  gd="$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null)" || { _CC_WJ_AB_WHY="its git directory could not be read"; return 1; }
+  newest="$ct"
+  for f in "$gd/HEAD" "$gd/index"; do
+    [ -e "$f" ] || continue
+    m="$(_cc_wj_mtime_epoch "$f")" && [ "$m" -gt "$newest" ] && newest="$m"
+  done
+  _CC_WJ_AB_DAYS=$(((now - newest) / 86400))
+  return 0
+}
+
+# Make the archive directory for worktree $2 of repository $1 and fill it from plan directory $4,
+# then verify it. Sets _CC_WJ_ARCHIVE_DEST. Every failure answers 1 with _CC_WJ_AB_WHY; the tree stays.
+# A completed archive is never deleted. The directory of a failed attempt is: it was made by this call,
+# holds an unverified copy of a tree that is still there, and a sweep that fails every six hours would
+# otherwise leave a gigabyte of it each time.
+_CC_WJ_ARCHIVE_MADE=""
+_cc_wj_abandon_archive() { # <repo> <worktree> <branch> <plan dir>
+  local old rc
+  old="$(umask)"; umask 077
+  _CC_WJ_ARCHIVE_MADE=""
+  _cc_wj_abandon_archive_inner "$@"; rc=$?
+  umask "$old"
+  if [ "$rc" -ne 0 ] && [ -n "$_CC_WJ_ARCHIVE_MADE" ] && [ -d "$_CC_WJ_ARCHIVE_MADE" ]; then
+    rm -rf "${_CC_WJ_ARCHIVE_MADE:?}"
+  fi
+  return "$rc"
+}
+
+# A tar written from NUL-separated list $3 relative to worktree $2 must hold every file of it byte for
+# byte (a link by its target, an empty directory as a directory).
+_cc_wj_abandon_tar_verify() { # <tar> <worktree> <nul list>
+  local tarf="$1" wt="$2" list="$3" tmp p f rel rc=0
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/cc-wj-verify.XXXXXX")" || return 1
+  { tar -tf "$tarf" >/dev/null 2>&1 && tar -xf "$tarf" -C "$tmp" 2>/dev/null; } || rc=1
+  if [ "$rc" -eq 0 ]; then
+    while IFS= read -r -d '' p; do
+      p="${p%/}"
+      if [ -d "$wt/$p" ] && [ ! -L "$wt/$p" ]; then [ -d "$tmp/$p" ] || { rc=1; break; }; fi
+      while IFS= read -r -d '' f; do
+        rel="${f#"$wt/"}"
+        if [ -L "$f" ]; then
+          { [ -L "$tmp/$rel" ] && [ "$(readlink "$f")" = "$(readlink "$tmp/$rel")" ]; } || { rc=1; break; }
+        else
+          cmp -s "$f" "$tmp/$rel" || { rc=1; break; }
+        fi
+      done < <(find "$wt/$p" \( -type f -o -type l \) -print0 2>/dev/null)
+      [ "$rc" -eq 0 ] || break
+    done < "$list"
+  fi
+  rm -rf "${tmp:?}"
+  return "$rc"
+}
+
+_cc_wj_abandon_archive_inner() { # <repo> <worktree> <branch> <plan dir>
+  local repo wt="$2" branch="$3" plan="$4" root dest head ref
+  _CC_WJ_AB_WHY=""
+  repo="$(cd "$1" 2>/dev/null && pwd -P)"; repo="${repo##*/}"
+  root="${CC_WJ_ARCHIVE_DIR:-$HOME/.cc-reaper/archive}"
+  _CC_WJ_ARCHIVE_DEST="$root/${repo:-repository}"
+  mkdir -p "$_CC_WJ_ARCHIVE_DEST" 2>/dev/null || { _CC_WJ_AB_WHY="the archive directory $_CC_WJ_ARCHIVE_DEST could not be made"; return 1; }
+  dest="$(mktemp -d "$_CC_WJ_ARCHIVE_DEST/${wt##*/}-$(date -u +%Y%m%dT%H%M%SZ).XXXXXX" 2>/dev/null)" ||
+    { _CC_WJ_AB_WHY="a directory under $_CC_WJ_ARCHIVE_DEST could not be made"; return 1; }
+  _CC_WJ_ARCHIVE_DEST="$dest"; _CC_WJ_ARCHIVE_MADE="$dest"
+  head="$(git -C "$wt" rev-parse HEAD 2>/dev/null)" || { _CC_WJ_AB_WHY="HEAD could not be read"; return 1; }
+  ref="$(cat "$plan/bundle.ref" 2>/dev/null)"
+  {
+    printf 'worktree: %s\nbranch: %s\nhead: %s\nrepository: %s\narchived: %s\nrule: abandon-archive (stima-api#12756)\n' \
+      "$wt" "$branch" "$head" "$repo" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf 'unpushed commits: %s\n' "$(cat "$plan/commits.count" 2>/dev/null)"
+    printf '\nRestore, in a clone of the repository:\n'
+    printf '  git fetch commits.bundle %s:refs/heads/<name> && git checkout <name>   (when commits.bundle exists)\n' "${ref:-HEAD}"
+    printf '  git apply tracked.diff; tar -xf untracked.tar; tar -xf ignored.tar        (each when it exists)\n'
+  } > "$dest/MANIFEST.txt" 2>/dev/null || { _CC_WJ_AB_WHY="MANIFEST.txt could not be written"; return 1; }
+  if [ "$(cat "$plan/commits.count" 2>/dev/null)" -gt 0 ] 2>/dev/null; then
+    { git -C "$wt" bundle create "$dest/commits.bundle" "$ref" --not --remotes >/dev/null 2>&1 &&
+      git -C "$wt" bundle verify "$dest/commits.bundle" >/dev/null 2>&1 &&
+      git -C "$wt" bundle list-heads "$dest/commits.bundle" 2>/dev/null | grep -q "^$head "; } ||
+      { _CC_WJ_AB_WHY="the commit bundle could not be made and verified"; return 1; }
+  fi
+  if [ -s "$plan/tracked.diff" ]; then
+    { cp "$plan/tracked.diff" "$dest/tracked.diff" 2>/dev/null && cmp -s "$plan/tracked.diff" "$dest/tracked.diff" &&
+      git -C "$wt" apply --check -R "$dest/tracked.diff" >/dev/null 2>&1; } ||
+      { _CC_WJ_AB_WHY="the tracked diff could not be copied and verified"; return 1; }
+  fi
+  if [ -s "$plan/untracked.nul" ]; then
+    { tar -cf "$dest/untracked.tar" -C "$wt" --null -T "$plan/untracked.nul" 2>/dev/null &&
+      _cc_wj_abandon_tar_verify "$dest/untracked.tar" "$wt" "$plan/untracked.nul"; } ||
+      { _CC_WJ_AB_WHY="the untracked files could not be archived and verified"; return 1; }
+  fi
+  if [ -s "$plan/ignored.nul" ]; then
+    { tar -cf "$dest/ignored.tar" -C "$wt" --null -T "$plan/ignored.nul" 2>/dev/null &&
+      _cc_wj_abandon_tar_verify "$dest/ignored.tar" "$wt" "$plan/ignored.nul"; } ||
+      { _CC_WJ_AB_WHY="the ignored files could not be archived and verified"; return 1; }
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\tabandon-archive\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$wt" "$branch" "$head" "$dest" \
+    >> "$root/index.tsv" 2>/dev/null || { _CC_WJ_AB_WHY="index.tsv could not be written"; return 1; }
+  return 0
+}
+
+# One shadow record: what the rule would have archived and reclaimed, and nothing done. The line is
+# the report's, the spot-check log's (with run id and time) and the tally's.
+_cc_wj_abandon_shadow() { # <worktree> <reason> <idle days> <archive bytes>
+  local line log
+  line="WOULD-ARCHIVE-RECLAIM $1 reason=$2 idle_days=$3 archive_bytes=$4"
+  log="$(_cc_wj_spotcheck_log)"
+  mkdir -p "$(dirname "$log")" 2>/dev/null || true
+  _cc_wj_bound_log "$log"
+  printf '[%s] run=%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "${_CC_WJ_RUN_ID:-?}" "$line" >> "$log" 2>/dev/null || true
+  printf '%s\n' "$line"
+}
+
 # Print every entry a removal would destroy that nothing is known to rebuild, one per
 # line as `<porcelain code> <path>`. When the status cannot be read, print one line
 # saying so and fail: an unreadable repository must not read as a clean one.
@@ -5489,6 +5745,23 @@ KEEP
   local pi_rule="" pi_hours="" pi_idle="" pi_note="" pi_ok pi_rc pi_cls pi_bytes pi_would=0
   local dp_rule="" dp_hours="" dp_normal="" dp_ok sv_active_ok sv_blind dp_used="" rule_use="" uk_freed="" ev_why="" tally_text="" line
   local st_path st_branch st_dirty st_ahead st_push st_pins
+  local abandon=no ab_days="" ab_plan="" ab_note="" ab_would=0 ab_reason ab_run=no ab_blind=0 ab_scoped=0 ab_stamp ab_key
+  # The abandon pass is asked once per UTC day, per mode: trees abandoned for days do not change
+  # between hourly sweeps. The stamp is written when a pass has run to its end, so a pass that was
+  # killed, ran out of budget, yielded a repository to another sweep or could not read its scans is
+  # asked again at the next sweep. Only a sweep of the whole machine reads or writes it: one that names
+  # repositories (--repo, as SessionEnd does) or paths to keep always asks, and stamps nothing.
+  _CC_WJ_AB_UNREAD=0
+  { [ "${#explicit_repos[@]}" -gt 0 ] || [ -n "${CC_WJ_KEEP_PATH:-}" ]; } && ab_scoped=1
+  ab_stamp="$(_cc_wj_state_dir)/abandon-pass"
+  ab_key="$(date -u +%F) apply=$apply auto=$(_cc_wj_rule_auto abandon-archive && echo 1 || echo 0)"
+  if [ "$trim" -eq 0 ] && _cc_wj_abandon_days >/dev/null; then
+    if [ "$ab_scoped" -eq 0 ] && [ "$(cat "$ab_stamp" 2>/dev/null)" = "$ab_key" ]; then
+      echo "worktree-janitor: abandon-archive: already asked today (UTC), asked again tomorrow"
+    else
+      ab_run=yes
+    fi
+  fi
   # Said once, because the absence is otherwise silent: every squash-merged worktree just
   # reads KEEP(unlanded). That is how the scheduled sweep went without landed=pr for weeks.
   if [ "$trim" -eq 0 ] && ! command -v gh >/dev/null 2>&1; then
@@ -5527,6 +5800,7 @@ KEEP
       _cc_wj_lock "$lock" || lock_rc=$?
       if [ "$lock_rc" -ne 0 ]; then
         [ "$lock_rc" -eq 2 ] || skipped=1
+        [ "$lock_rc" -ne 2 ] || ab_blind=1
         continue
       fi
     fi
@@ -6113,10 +6387,35 @@ KEEP
         ACTIVE_OK="$nr_active_ok"; activity_blind="$nr_blind"
       fi
 
+      # abandon-archive (stima-api#12756): a tree kept as unlanded or unrebuildable, with nothing stirring
+      # in it for CC_WJ_ABANDON_DAYS, is archived and reclaimed. Asked last, of a tree the rules above
+      # kept for exactly that reason; shadow logs what it would do, and the classification stays.
+      abandon=no; ab_note=""
+      [ "$LSOF_OK/${ACTIVE_OK:-}" = yes/yes ] || ab_blind=1
+      if [ "$ab_run" = yes ] && ab_days="$(_cc_wj_abandon_days)"; then
+        case "$classification" in
+          'KEEP(unlanded)'|KEEP\(unrebuildable=*\))
+            ab_plan="$work/abandon-plan"; rm -rf "${ab_plan:?}"; mkdir -p "$ab_plan"
+            if _cc_wj_abandon_judge "$work" "$wt_path" "$branch" "$ab_plan" "$ab_days"; then
+              if _cc_wj_rule_auto abandon-archive; then
+                ab_reason="$classification"
+                classification="REMOVABLE(abandoned)"; abandon=yes; wip=no
+                ab_note="abandon-archive: $ab_reason, idle_days=$_CC_WJ_AB_DAYS archive_bytes=$_CC_WJ_AB_BYTES: archived, then removed"
+              else
+                ab_note="$(_cc_wj_abandon_shadow "$wt_path" "$classification" "$_CC_WJ_AB_DAYS" "$_CC_WJ_AB_BYTES")"
+                _cc_wj_tally abandon-archive shadow removal "$wt_path" "$_CC_WJ_AB_BYTES"
+                ab_would=$((ab_would + 1))
+              fi
+            else
+              ab_note="abandon-archive: kept: $_CC_WJ_AB_WHY"
+            fi ;;
+        esac
+      fi
       # What decided, for the per-rule report: rules that discounted an entry of this tree
       # (auto or promoted), the pushed-idle window, an unreadable session record the per-tree rule let go.
       rule_use="$(W="$wt_path" LC_ALL=C awk -F'\t' '$1 == ENVIRON["W"] && !seen[$2]++ { printf "%s%s", (n++ ? "," : ""), $2 }' "$work/ruleuse")"
       [ -z "$pi_rule" ] || rule_use="${rule_use:+$rule_use,}$pi_rule"
+      [ "$abandon" != yes ] || rule_use="${rule_use:+$rule_use,}abandon-archive"
       [ -z "$uk_freed" ] || rule_use="${rule_use:+$rule_use,}$uk_freed"
       printf "  WORKTREE  %s\n" "$wt_path"
       printf "    branch=%s  dirty=%s  ahead=%s  push=%s  active=%s  recent=%s  landed=%s  idle=%s\n" \
@@ -6154,6 +6453,7 @@ KEEP
               "${_CC_WJ_BASE:-<default branch>}" ;;
         esac
       fi
+      [ -z "$ab_note" ] || printf "    %s\n" "$ab_note"
       case "$classification" in
         KEEP\(base-unfetched\)) printf "    %s\n" "$_CC_WJ_BASE_WHY" ;;
         KEEP\(idle-unknown\)) printf "    the idle test could not read the whole tree\n" ;;
@@ -6267,12 +6567,22 @@ KEEP
               total_kept=$((total_kept + 1))
               continue
             fi
+            # An abandoned tree is asked again, whole, against the scans just taken, and its archive
+            # is listed anew; the content and idle questions below are the ordinary tree's.
+            if [ "$abandon" = yes ]; then
+              rm -rf "${ab_plan:?}"; mkdir -p "$ab_plan"
+              if ! _cc_wj_abandon_judge "$work" "$wt_path" "$branch" "$ab_plan" "$ab_days"; then
+                printf "    → kept: abandon-archive no longer holds: %s\n" "$_CC_WJ_AB_WHY"
+                total_kept=$((total_kept + 1))
+                continue
+              fi
+            fi
             # The same read lists what the removal must copy out first.
             : > "$work/archive-list"
             if _cc_wj_held "$work" "$wt_path" ||
-               { if [ "$wip" = yes ]; then ! _cc_wj_wip_ok "$wt_path" "$work/archive-list"
-                 else [ "$(_cc_wj_undiscounted_count "$wt_path" "$work/archive-list")" != "0" ]; fi; } ||
-               [ "$(_cc_wj_idle "$wt_path" "$wt_idle_hours")" != "yes" ] ||
+               { [ "$abandon" != yes ] && { if [ "$wip" = yes ]; then ! _cc_wj_wip_ok "$wt_path" "$work/archive-list"
+                 else [ "$(_cc_wj_undiscounted_count "$wt_path" "$work/archive-list")" != "0" ]; fi; }; } ||
+               { [ "$abandon" != yes ] && [ "$(_cc_wj_idle "$wt_path" "$wt_idle_hours")" != "yes" ]; } ||
                [ -z "$head0" ] ||
                [ "$(git -C "$wt_path" rev-parse HEAD 2>/dev/null)" != "$head0" ] ||
                { [ -n "$pi_rule" ] && [ "$(_cc_wj_pushed_fetched "$wt_path")" != yes ]; } ||
@@ -6296,6 +6606,17 @@ KEEP
                 "$(wc -l < "$work/archive-list" | tr -d ' ')" "$_CC_WJ_ARCHIVE_DEST"
               _cc_wj_log_write "archived $(wc -l < "$work/archive-list" | tr -d ' ') file(s) of $wt_path to $_CC_WJ_ARCHIVE_DEST: $(awk '{ printf "%s%s", (NR > 1 ? "; " : ""), $0 }' "$work/archive-list")"
             fi
+            if [ "$abandon" = yes ]; then
+              # What no command rebuilds is copied out and read back first; a failure keeps the tree.
+              if ! _cc_wj_abandon_archive "$repo" "$wt_path" "$branch" "$ab_plan"; then
+                printf "    → kept: archiving it to %s failed: %s\n" "$_CC_WJ_ARCHIVE_DEST" "$_CC_WJ_AB_WHY"
+                _cc_wj_log_write "ARCHIVE-FAILED $wt_path: $_CC_WJ_AB_WHY (archive: $_CC_WJ_ARCHIVE_DEST)"
+                total_kept=$((total_kept + 1))
+                continue
+              fi
+              printf "    → archived to %s\n" "$_CC_WJ_ARCHIVE_DEST"
+              _cc_wj_log_write "archived (abandon-archive) $wt_path to $_CC_WJ_ARCHIVE_DEST"
+            fi
             if [ "$wip" = yes ]; then
               # Last step before the one irreversible one, and the only way a dirty tree is
               # removed: its edits must be on origin, read back, and unchanged since.
@@ -6313,7 +6634,7 @@ KEEP
               total_kept=$((total_kept + 1))
               continue
             fi
-            if _cc_wj_remove_worktree "$repo" "$wt_path" "$([ "$wip" = yes ] && echo --force)"; then
+            if _cc_wj_remove_worktree "$repo" "$wt_path" "$({ [ "$wip" = yes ] || [ "$abandon" = yes ]; } && echo --force)"; then
               total_removed=$((total_removed + 1))
               total_reclaimed=$((total_reclaimed + bytes))
               _cc_wj_tally "$rule_use" decides removal "$wt_path" "$bytes"
@@ -6354,6 +6675,10 @@ KEEP
     _cc_wj_log_write "$phase phase budget exhausted: budget=${sweep_budget}s elapsed=${elapsed}s unexamined=$unexamined"
     [ -n "$progress_common" ] && _cc_wj_cursor_write "$repo_cursor_file" "$progress_common"
   fi
+  if [ "$ab_run" = yes ] && [ "$ab_scoped" -eq 0 ] && [ "$budget_hit" -eq 0 ] && [ "$_CC_WJ_AB_UNREAD" -eq 0 ] && [ "$skipped" -eq 0 ] && [ "$ab_blind" -eq 0 ]; then
+    mkdir -p "$(_cc_wj_state_dir)" 2>/dev/null
+    printf '%s\n' "$ab_key" > "$ab_stamp" 2>/dev/null
+  fi
   # Every apply run says how many worktrees it left unexamined, 0 included, so "unexamined=0 at
   # least once a day" can be read off the log (stima-api#7106), and how far its rotation is from a
   # whole cycle: cycle_left is what no run of the current cycle has examined yet, and cycle_runs
@@ -6385,6 +6710,10 @@ KEEP
   if [ "$uk_would" -gt 0 ]; then
     echo "worktree-janitor: spotcheck: session-unknown-per-tree would free $uk_would worktree(s) the unreadable records kept; logged to $(_cc_wj_spotcheck_log), nothing removed" >&2
     _cc_wj_log_write "spotcheck: session-unknown-per-tree would free $uk_would worktree(s)"
+  fi
+  if [ "$ab_would" -gt 0 ]; then
+    echo "worktree-janitor: spotcheck: abandon-archive would archive and reclaim $ab_would worktree(s) kept as unlanded or unrebuildable though nothing stirred in them; logged to $(_cc_wj_spotcheck_log), nothing removed" >&2
+    _cc_wj_log_write "spotcheck: abandon-archive would archive and reclaim $ab_would worktree(s)"
   fi
   if [ "$pi_would" -gt 0 ]; then
     echo "worktree-janitor: spotcheck: pushed-idle would free $pi_would worktree(s) kept as unlanded though a fetched origin ref holds them; logged to $(_cc_wj_spotcheck_log), nothing removed" >&2

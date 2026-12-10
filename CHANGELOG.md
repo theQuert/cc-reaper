@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Added
+- **`worktree-janitor.sh`: `abandon-archive`, an exit for `KEEP(unlanded)` and `KEEP(unrebuildable=N)` trees nobody touched (stima-api #12756).**
+  On 2026-12-10 the Mac mini held 110 worktrees (69 GB) and a sweep kept 105 of them, 46 `codex/*` branches among them,
+  because neither keep reason had an expiry. A tree with no holder, no live session, no commit, file or git
+  `HEAD`/`index` newer than `CC_WJ_ABANDON_DAYS` (default 7), no launchd job, inbound link or operation in progress, and not
+  deny-listed is archived to `~/.cc-reaper/archive/<repo>/<tree>-<UTC>.<random>/` (commit bundle, tracked diff, untracked and
+  ignored tars, read back before anything is removed) and then reclaimed; the branch stays. A failed archive keeps the tree.
+  On probation: by default it only logs `WOULD-ARCHIVE-RECLAIM <path> reason=... idle_days=... archive_bytes=...`; name
+  `abandon-archive` in `CC_WJ_PROMOTED_RULES` to let it decide. Not asked: open GitHub issue claims (network per tree). Asked once per UTC day, not
+  at every hourly sweep: `<state dir>/abandon-pass` is written only when a pass ran to its end. Tests:
+  `tests/worktree-janitor-abandon-archive.sh`.
+
 ### Fixed
 - **`wip-backup.sh`: a vanished worktree or file during the snapshot counted as a failure (stima-api #6207).**
   The race between `ls-files` and `add` made a run log `add failed` / `FAIL snapshot` and exit 1 (seen 2026-11-20 and

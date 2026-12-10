@@ -382,6 +382,69 @@ evidence kept it (`evidence-expired: kept: <reason>`), and a run ends with one
 `rule-effect: <rule> ... trees=N GiB=X` line for the rule and for each rule that freed, or in
 spot-check would free, something.
 
+### An abandoned tree: `abandon-archive`
+
+`KEEP(unlanded)` (work that never reached the base) and `KEEP(unrebuildable=N)` (files no command
+rebuilds) had no expiry, so a tree nobody had touched in weeks was kept as if it were live work. On
+2026-12-10 the Mac mini held 110 worktrees, 69 GB; a sweep removed 0 and kept 105, 46 of them `codex/*`
+branches left behind when Codex was retired. `abandon-archive` (stima-api#12756) gives them an exit:
+a tree so classified is archived and then reclaimed when **all** of these hold, asked afresh against the
+scans taken right before the removal:
+
+- no process holds it, and no live session maps to it. A session that ended is not asked: on the real
+  machine on 2026-12-10 not one of 146 trees was kept by a week-wide transcript lookup that the commit
+  time, the file times and the live-session check had not kept already, and the lookup cost 120 to 160 s
+  a tree. The ordinary 48 hour session lease still applies to every tree before this rule is asked;
+- its last commit, every file in it (the cache directories the idle gate already skips aside), and git's
+  `HEAD` and `index` are older than the window;
+- it is not deny-listed, no launchd job runs from it, no other worktree's `node_modules` link points into it,
+  and no rebase, merge, bisect or lock is in progress.
+
+Not asked: whether an open GitHub issue claim names the branch. That needs the network and a lookup per tree;
+a claim is held by a live session, which the check above reads. The branch always stays, so a
+claim's work is never lost.
+
+Before the checkout goes everything a command cannot rebuild is copied to
+`$CC_WJ_ARCHIVE_DIR/<repository>/<tree>-<UTC>.<random>/` (default `~/.cc-reaper/archive`, mode 700) and read back:
+
+| file | holds | verified by |
+|---|---|---|
+| `commits.bundle` | the branch's commits no remote-tracking ref holds | `git bundle verify`, and its head is the tree's HEAD |
+| `tracked.diff` | `git diff HEAD --binary` (staged and unstaged edits) | byte-equal copy, and it reverse-applies to the tree |
+| `untracked.tar` | untracked files git does not ignore | extracted and compared file by file |
+| `ignored.tar` | the ignored entries the janitor counts as unrebuildable, and files an `archive:` line copies | extracted and compared file by file |
+| `MANIFEST.txt` | worktree, branch, HEAD, time, and how to restore | |
+
+and a row goes to `index.tsv` beside the archive. Anything that cannot be archived keeps the tree: a
+credential-shaped file (ignored or untracked), a nested repository, a name with a newline, an archive over
+`CC_WJ_ABANDON_ARCHIVE_MAX_BYTES` (default 1 GiB), a failed bundle, diff or tar, a read-back that differs.
+A failure is logged as `ARCHIVE-FAILED <path>: <reason>` and the directory that attempt made is removed (a completed archive never is). Only the worktree is removed, never the branch; a
+detached HEAD is pinned as `refs/cc-reaper/detached/<sha>` first. Restoring: clone the repository,
+`git fetch commits.bundle refs/heads/<branch>:refs/heads/<branch>`, check it out, `git apply tracked.diff`,
+`tar -xf untracked.tar`, `tar -xf ignored.tar`.
+
+The rule is **on probation**. By default (`shadow`) it decides nothing and logs, per tree it would reclaim,
+
+    WOULD-ARCHIVE-RECLAIM <path> reason=KEEP(unlanded) idle_days=<n> archive_bytes=<n>
+
+to the spot-check log (`CC_WJ_SPOTCHECK_LOG`) and the report, and a `rule-effect: abandon-archive (shadow...)`
+line counts the trees and GiB. The report says why any other tree was kept (`abandon-archive: kept: <reason>`).
+`idle_days` is the age of the newest of the commit and git's `HEAD`/`index` (a file newer than the window would
+have kept the tree). After **five clean scheduled sweeps** (no logged tree held a live session, a holder or
+work the archive would not restore), promote it with one line, which appends the name to the installed
+config's list:
+
+    sed -i '' 's/^\(: "${CC_WJ_PROMOTED_RULES:=.*\)}"$/\1 abandon-archive}"/' ~/.cc-reaper/worktree-janitor.conf
+
+`CC_WJ_ABANDON_DAYS=0` turns the rule off.
+
+The rule is asked once per UTC day (per apply and rule mode), not at every hourly sweep: trees idle for days do not
+change between sweeps, and asking costs a file walk and a git read per candidate. `<state dir>/abandon-pass` holds the
+day and mode of the last pass that ran to its end; a sweep that was killed, ran out of its budget, skipped a repository
+or could not read the processes or sessions leaves it unwritten, so the next sweep asks again. The rest of the sweep
+runs every hour as before.
+
+
 ## Where to run it
 
 - **From cc-reaper's six-hour LaunchAgent** for repositories under the installed `~/GitHub`
