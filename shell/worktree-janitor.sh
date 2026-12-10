@@ -3753,9 +3753,9 @@ DENY_SESSIONS
 # or that holds files a command cannot rebuild, was kept for ever whether anybody still worked in it
 # or not. Measured 2026-12-10 on the Mac mini: 110 worktrees, 69 GB, a sweep that removed 0 and kept
 # 105, 46 of them `codex/*` branches abandoned when Codex was. A tree is abandoned when nothing
-# stirred in it for CC_WJ_ABANDON_DAYS (default 7): no process holds it, no live or resumable session
-# maps to it (the session scan is widened to the same window), no commit, file or git HEAD/index is
-# newer, it is not deny-listed, and no launchd job, inbound link or git operation in progress names
+# stirred in it for CC_WJ_ABANDON_DAYS (default 7): no process holds it, no live session maps to it
+# (a session that has ended is not asked beyond the ordinary 48 hour session lease), no commit, file
+# or git HEAD/index is newer, it is not deny-listed, and no launchd job, inbound link or git operation in progress names
 # it. Before the checkout goes, everything a command cannot rebuild is archived under
 # <CC_WJ_ARCHIVE_DIR>/<repository>/<tree>-<UTC>.<random>/ and the archive verified: commits.bundle
 # (commits no remote-tracking ref holds), tracked.diff, untracked.tar, ignored.tar, MANIFEST.txt. Any
@@ -3766,8 +3766,8 @@ DENY_SESSIONS
 # lets it decide. CC_WJ_ABANDON_DAYS=0 turns it off.
 #
 # Not asked: whether an open GitHub issue claim names the branch. It needs the network and an issue
-# lookup per tree; a claim is held by a live or resumable session, which the session scan above
-# already reads, and by the idle window.
+# lookup per tree; a claim is held by a live session, which the live-session check reads, and by the
+# idle window. A session that ended and is resumed later holds nothing.
 _cc_wj_abandon_days() {
   local v="${CC_WJ_ABANDON_DAYS:-7}"
   case "$v" in ''|*[!0-9]*|?????*) return 1 ;; esac
@@ -3869,6 +3869,7 @@ ABPINS
 # and its idle days in _CC_WJ_AB_DAYS. Every question that cannot be answered keeps the tree; the first
 # reason is in _CC_WJ_AB_WHY. A deny-listed name, a locked checkout, a missing directory and the like
 # are KEEPs the classification names before this is asked.
+_CC_WJ_AB_UNREAD=0  # set when a live-session claim could not be read: the sweep's pass is then not complete
 _cc_wj_abandon_judge() { # <work dir> <worktree> <branch> <plan dir> <days>
   local work="$1" wt="$2" branch="$3" plan="$4" days="$5" hours ct now gd m newest f rc
   hours=$((days * 24)); now="$(date +%s)"
@@ -3884,7 +3885,7 @@ _cc_wj_abandon_judge() { # <work dir> <worktree> <branch> <plan dir> <days>
   case "$rc" in
     0) _CC_WJ_AB_WHY="$_CC_WJ_ACTIVE_REASON"; return 1 ;;
     1) ;;
-    2) _CC_WJ_AB_WHY="${_CC_WJ_ACTIVE_ERROR:-the live sessions could not be read}"; return 1 ;;
+    2) _CC_WJ_AB_WHY="${_CC_WJ_ACTIVE_ERROR:-the live sessions could not be read}"; _CC_WJ_AB_UNREAD=1; return 1 ;;
     *) _CC_WJ_AB_WHY="${_CC_WJ_RECENT_REASON:-a session lease applies}"; return 1 ;;
   esac
   f="$(_cc_wj_launchd_keep "$work" "$wt" "${LAUNCHD_OK:-no}")"
@@ -5744,14 +5745,18 @@ KEEP
   local pi_rule="" pi_hours="" pi_idle="" pi_note="" pi_ok pi_rc pi_cls pi_bytes pi_would=0
   local dp_rule="" dp_hours="" dp_normal="" dp_ok sv_active_ok sv_blind dp_used="" rule_use="" uk_freed="" ev_why="" tally_text="" line
   local st_path st_branch st_dirty st_ahead st_push st_pins
-  local abandon=no ab_days="" ab_plan="" ab_note="" ab_would=0 ab_reason ab_run=no ab_blind=0 ab_stamp ab_key
+  local abandon=no ab_days="" ab_plan="" ab_note="" ab_would=0 ab_reason ab_run=no ab_blind=0 ab_scoped=0 ab_stamp ab_key
   # The abandon pass is asked once per UTC day, per mode: trees abandoned for days do not change
   # between hourly sweeps. The stamp is written when a pass has run to its end, so a pass that was
-  # killed, ran out of budget or could not read its scans is asked again at the next sweep.
+  # killed, ran out of budget, yielded a repository to another sweep or could not read its scans is
+  # asked again at the next sweep. Only a sweep of the whole machine reads or writes it: one that names
+  # repositories (--repo, as SessionEnd does) or paths to keep always asks, and stamps nothing.
+  _CC_WJ_AB_UNREAD=0
+  { [ "${#explicit_repos[@]}" -gt 0 ] || [ -n "${CC_WJ_KEEP_PATH:-}" ]; } && ab_scoped=1
   ab_stamp="$(_cc_wj_state_dir)/abandon-pass"
   ab_key="$(date -u +%F) apply=$apply auto=$(_cc_wj_rule_auto abandon-archive && echo 1 || echo 0)"
   if [ "$trim" -eq 0 ] && _cc_wj_abandon_days >/dev/null; then
-    if [ "$(cat "$ab_stamp" 2>/dev/null)" = "$ab_key" ]; then
+    if [ "$ab_scoped" -eq 0 ] && [ "$(cat "$ab_stamp" 2>/dev/null)" = "$ab_key" ]; then
       echo "worktree-janitor: abandon-archive: already asked today (UTC), asked again tomorrow"
     else
       ab_run=yes
@@ -5795,6 +5800,7 @@ KEEP
       _cc_wj_lock "$lock" || lock_rc=$?
       if [ "$lock_rc" -ne 0 ]; then
         [ "$lock_rc" -eq 2 ] || skipped=1
+        [ "$lock_rc" -ne 2 ] || ab_blind=1
         continue
       fi
     fi
@@ -6669,7 +6675,7 @@ KEEP
     _cc_wj_log_write "$phase phase budget exhausted: budget=${sweep_budget}s elapsed=${elapsed}s unexamined=$unexamined"
     [ -n "$progress_common" ] && _cc_wj_cursor_write "$repo_cursor_file" "$progress_common"
   fi
-  if [ "$ab_run" = yes ] && [ "$budget_hit" -eq 0 ] && [ "$skipped" -eq 0 ] && [ "$ab_blind" -eq 0 ]; then
+  if [ "$ab_run" = yes ] && [ "$ab_scoped" -eq 0 ] && [ "$budget_hit" -eq 0 ] && [ "$_CC_WJ_AB_UNREAD" -eq 0 ] && [ "$skipped" -eq 0 ] && [ "$ab_blind" -eq 0 ]; then
     mkdir -p "$(_cc_wj_state_dir)" 2>/dev/null
     printf '%s\n' "$ab_key" > "$ab_stamp" 2>/dev/null
   fi

@@ -172,7 +172,7 @@ export CC_WJ_LAUNCHAGENTS_DIRS="$T/launchagents" CC_WJ_SPOTCHECK_LOG="$SPOT"
 export CC_WJ_ABANDON_ARCHIVE_MAX_BYTES=20000 CC_WJ_DENY_NAMES=denyme
 unset CC_WJ_NEW_RULES_MODE CC_WJ_PROMOTED_RULES CC_WJ_ABANDON_DAYS
 # Every call starts a new day for the abandon pass (its stamp is cleared) unless KEEP_STAMP is set.
-wj() { [ -n "${KEEP_STAMP:-}" ] || rm -f "$CC_WJ_STATE_DIR/abandon-pass"; PATH="$STUBS:$PATH" bash "${WJS:-$WJ}" --repo "$PRIMARY" "$@" 2>&1; }
+wj() { [ -n "${KEEP_STAMP:-}" ] || rm -f "$CC_WJ_STATE_DIR/abandon-pass"; local sa=(--repo "$PRIMARY"); [ -z "${UNSCOPED:-}" ] || sa=(); PATH="$STUBS:$PATH" bash "${WJS:-$WJ}" ${sa[@]+"${sa[@]}"} "$@" 2>&1; }
 
 block() { awk -v tail="/wt-$2" '/^  WORKTREE / { on = (substr($0, length($0) - length(tail) + 1) == tail) } on' "$1"; }
 says() { block "$1" "$2" | grep -qF -- "$3"; }
@@ -222,31 +222,59 @@ check "an eight-day-old tree is past the line (ab-edge-8)" bash -c 'grep -qF "WO
 
 STAMP="$T/state/abandon-pass"
 asked() { says "$1" ab-old "WOULD-ARCHIVE-RECLAIM $T/wt-ab-old "; }  # the report carries the line; the spot-check log tells a change once
-FAKE_DATE=2030-01-01 wj > "$T/report-day1.txt"
+UNSCOPED=1 FAKE_DATE=2030-01-01 wj > "$T/report-day1.txt"
 check "once a day: the first sweep of a day asks (ab-old is reported)" asked "$T/report-day1.txt"
 check "  and writes the day's stamp, with the mode it ran in" grep -qxF "2030-01-01 apply=0 auto=0" "$STAMP"
-KEEP_STAMP=1 FAKE_DATE=2030-01-01 wj > "$T/report-day1b.txt"
+KEEP_STAMP=1 UNSCOPED=1 FAKE_DATE=2030-01-01 wj > "$T/report-day1b.txt"
 refute "once a day: a second sweep the same day does not ask" asked "$T/report-day1b.txt"
 check "  and says so in the report" grep -qF "abandon-archive: already asked today" "$T/report-day1b.txt"
 check "  while the ordinary classification still runs (ab-old is still KEEP)" \
   bash -c 'grep -A2 -F "/wt-ab-old" "$1" | grep -qE "classification: KEEP\("' _ "$T/report-day1b.txt"
-KEEP_STAMP=1 FAKE_DATE=2030-01-02 wj > "$T/report-day2.txt"
+KEEP_STAMP=1 UNSCOPED=1 FAKE_DATE=2030-01-02 wj > "$T/report-day2.txt"
 check "once a day: the next UTC day asks again" asked "$T/report-day2.txt"
 check "  and moves the stamp to that day" grep -qxF "2030-01-02 apply=0 auto=0" "$STAMP"
-KEEP_STAMP=1 FAKE_DATE=2030-01-02 CC_WJ_PROMOTED_RULES=abandon-archive wj > "$T/report-day2-auto.txt"
+KEEP_STAMP=1 UNSCOPED=1 FAKE_DATE=2030-01-02 CC_WJ_PROMOTED_RULES=abandon-archive wj > "$T/report-day2-auto.txt"
 check "once a day: the same day in another rule mode asks (a promotion is not held back a day)" \
   judged "$T/report-day2-auto.txt" ab-old "REMOVABLE(abandoned)"
 rm -f "$STAMP"
-FAKE_DATE=2030-01-03 LSOF_FAIL=1 wj > "$T/report-blind.txt"
+UNSCOPED=1 FAKE_DATE=2030-01-03 LSOF_FAIL=1 wj > "$T/report-blind.txt"
 refute "interrupted: a pass that could not read the processes writes no stamp" test -e "$STAMP"
-KEEP_STAMP=1 FAKE_DATE=2030-01-03 wj > "$T/report-day3.txt"
+KEEP_STAMP=1 UNSCOPED=1 FAKE_DATE=2030-01-03 wj > "$T/report-day3.txt"
 check "  so the next sweep of that day asks" asked "$T/report-day3.txt"
 rm -f "$STAMP"
 G -C "$PRIMARY" remote set-url origin "$T/nowhere.git"
-FAKE_DATE=2030-01-04 wj > "$T/report-skipped.txt"
+UNSCOPED=1 FAKE_DATE=2030-01-04 wj > "$T/report-skipped.txt"
 G -C "$PRIMARY" remote set-url origin "$T/origin.git"
 check "interrupted: the repository's base could not be fetched (the sweep skipped it)" grep -qF "so no worktree in it can be shown landed" "$T/report-skipped.txt"
 refute "  and a skipped repository writes no stamp" test -e "$STAMP"
+rm -f "$STAMP"
+
+# Only a sweep of the whole machine stamps the day: a SessionEnd or manual sweep names one repository
+# (--repo), and its stamp would hold back every other repository's pass until tomorrow.
+G clone -q "$T/origin.git" "$T/other" 2>/dev/null
+G -C "$T/other" worktree add -q -b b-old "$T/wt-b-old" main
+commit b-old one.txt 30; age b-old 30
+FAKE_DATE=2030-03-01 wj > "$T/report-scoped.txt"
+refute "scoped: a sweep of one repository (--repo) writes no stamp" test -e "$STAMP"
+printf '%s\n' "2030-03-01 apply=0 auto=0" > "$STAMP"
+KEEP_STAMP=1 FAKE_DATE=2030-03-01 wj --repo "$T/other" > "$T/report-scoped2.txt"
+check "scoped: a sweep that names repositories asks although the whole-machine pass ran today" \
+  says "$T/report-scoped2.txt" b-old "WOULD-ARCHIVE-RECLAIM $T/wt-b-old "
+rm -f "$STAMP"
+# A live session whose transcript cannot be read keeps the tree and leaves the pass unfinished (the scope
+# in which the claim scan itself fails; in per-tree scope the record keeps nothing and the pass completes).
+chmod 000 "$PROJECTS/p/$LIVE_SID.jsonl"
+UNSCOPED=1 CC_WJ_UNKNOWN_SESSION_SCOPE=global FAKE_DATE=2030-03-03 wj > "$T/report-unread.txt"
+chmod 644 "$PROJECTS/p/$LIVE_SID.jsonl"
+refute "unread: a pass that could not read a live session's transcript writes no stamp" test -e "$STAMP"
+rm -f "$STAMP"
+# A repository whose lock another live sweep holds was not judged; the day is not stamped. A fresh lock
+# directory with no pid is read as a sweep between its mkdir and its writes.
+mkdir "$PRIMARY/.git/cc-reaper-worktree-janitor.lock"
+UNSCOPED=1 FAKE_DATE=2030-03-02 wj --apply > "$T/report-lock.txt"
+rmdir "$PRIMARY/.git/cc-reaper-worktree-janitor.lock"
+check "lock yield: the repository was left to another live sweep" grep -qF "deferred to it and removed nothing" "$T/report-lock.txt"
+refute "  and a repository that yielded writes no stamp" test -e "$STAMP"
 rm -f "$STAMP"
 
 # ─── off ─────────────────────────────────────────────────────────────────────
@@ -406,33 +434,53 @@ PY
   recreate clean old detached edge-8
   rm -f "$STAMP"
   case "$what" in
-    same-day) WJS="$f" FAKE_DATE=2030-02-01 wj > "$T/mutant-$name-1.txt"
-              KEEP_STAMP=1 WJS="$f" FAKE_DATE=2030-02-01 wj > "$T/mutant-$name.txt"
+    same-day) WJS="$f" UNSCOPED=1 FAKE_DATE=2030-02-01 wj > "$T/mutant-$name-1.txt"
+              KEEP_STAMP=1 WJS="$f" UNSCOPED=1 FAKE_DATE=2030-02-01 wj > "$T/mutant-$name.txt"
               if asked "$T/mutant-$name.txt"; then ok "mutant $name is killed: a second sweep the same day asks again"
               else nok "mutant $name survives: the second sweep of the day still skipped the pass"; fi ;;
-    next-day) WJS="$f" FAKE_DATE=2030-02-01 wj > "$T/mutant-$name-1.txt"
-              KEEP_STAMP=1 WJS="$f" FAKE_DATE=2030-02-02 wj > "$T/mutant-$name.txt"
+    next-day) WJS="$f" UNSCOPED=1 FAKE_DATE=2030-02-01 wj > "$T/mutant-$name-1.txt"
+              KEEP_STAMP=1 WJS="$f" UNSCOPED=1 FAKE_DATE=2030-02-02 wj > "$T/mutant-$name.txt"
               if ! asked "$T/mutant-$name.txt"; then ok "mutant $name is killed: the next day is still skipped"
               else nok "mutant $name survives: the next day asked"; fi ;;
-    blind)    WJS="$f" FAKE_DATE=2030-02-03 LSOF_FAIL=1 wj > "$T/mutant-$name.txt"
+    blind)    WJS="$f" UNSCOPED=1 FAKE_DATE=2030-02-03 LSOF_FAIL=1 wj > "$T/mutant-$name.txt"
               if [ -e "$STAMP" ]; then ok "mutant $name is killed: a pass that could not read the processes wrote its stamp"
               else nok "mutant $name survives: no stamp after a blind pass"; fi ;;
     skipped)  G -C "$PRIMARY" remote set-url origin "$T/nowhere.git"
-              WJS="$f" FAKE_DATE=2030-02-04 wj > "$T/mutant-$name.txt"
+              WJS="$f" UNSCOPED=1 FAKE_DATE=2030-02-04 wj > "$T/mutant-$name.txt"
               G -C "$PRIMARY" remote set-url origin "$T/origin.git"
               if [ -e "$STAMP" ]; then ok "mutant $name is killed: a skipped repository wrote the stamp"
               else nok "mutant $name survives: no stamp after a skipped repository"; fi ;;
+    scoped-write) WJS="$f" FAKE_DATE=2030-02-05 wj > "$T/mutant-$name.txt"
+              if [ -e "$STAMP" ]; then ok "mutant $name is killed: a sweep of one repository wrote the stamp"
+              else nok "mutant $name survives: no stamp after a scoped sweep"; fi ;;
+    scoped-read)  printf '%s\n' "2030-02-06 apply=0 auto=0" > "$STAMP"
+              KEEP_STAMP=1 WJS="$f" FAKE_DATE=2030-02-06 wj > "$T/mutant-$name.txt"
+              if ! asked "$T/mutant-$name.txt"; then ok "mutant $name is killed: a sweep of named repositories honoured the stamp"
+              else nok "mutant $name survives: a scoped sweep asked despite the stamp"; fi ;;
+    lock)     mkdir "$PRIMARY/.git/cc-reaper-worktree-janitor.lock"
+              UNSCOPED=1 WJS="$f" FAKE_DATE=2030-02-07 wj --apply > "$T/mutant-$name.txt"
+              rmdir "$PRIMARY/.git/cc-reaper-worktree-janitor.lock"
+              if [ -e "$STAMP" ]; then ok "mutant $name is killed: a repository that yielded to another sweep was stamped"
+              else nok "mutant $name survives: no stamp after a lock yield"; fi ;;
   esac
   rm -f "$STAMP"
 }
 stamp_mutant stamp-ignored same-day \
-  '    if [ "$(cat "$ab_stamp" 2>/dev/null)" = "$ab_key" ]; then' '    if false; then'
+  '    if [ "$ab_scoped" -eq 0 ] && [ "$(cat "$ab_stamp" 2>/dev/null)" = "$ab_key" ]; then' '    if false; then'
 stamp_mutant date-ignored next-day \
   'ab_key="$(date -u +%F) apply=' 'ab_key="day apply='
 stamp_mutant blind-ignored blind \
   ' && [ "$ab_blind" -eq 0 ]; then' '; then'
 stamp_mutant skipped-ignored skipped \
   ' && [ "$skipped" -eq 0 ] && [ "$ab_blind" -eq 0 ]; then' ' && [ "$ab_blind" -eq 0 ]; then'
+
+stamp_mutant scoped-write-allowed scoped-write \
+  ' && [ "$ab_scoped" -eq 0 ] && [ "$budget_hit" -eq 0 ]' ' && [ "$budget_hit" -eq 0 ]'
+stamp_mutant scoped-read-allowed scoped-read \
+  '    if [ "$ab_scoped" -eq 0 ] && [ "$(cat "$ab_stamp" 2>/dev/null)" = "$ab_key" ]; then' '    if [ "$(cat "$ab_stamp" 2>/dev/null)" = "$ab_key" ]; then'
+stamp_mutant lock-yield-ignored lock \
+  '        [ "$lock_rc" -ne 2 ] || ab_blind=1
+' ''
 
 # Guards that act at the removal: run --apply, and the victim tree must be gone.
 mutant_apply() { # <name> <victim> <what the mutant does> <run environment: NAME=value ...> <old> <new>
