@@ -10,7 +10,8 @@
   deny-listed is archived to `~/.cc-reaper/archive/<repo>/<tree>-<UTC>.<random>/` (commit bundle, tracked diff, untracked and
   ignored tars, read back before anything is removed) and then reclaimed; the branch stays. A failed archive keeps the tree.
   On probation: by default it only logs `WOULD-ARCHIVE-RECLAIM <path> reason=... idle_days=... archive_bytes=...`; name
-  `abandon-archive` in `CC_WJ_PROMOTED_RULES` to let it decide. Not asked: open GitHub issue claims (network per tree). Tests:
+  `abandon-archive` in `CC_WJ_PROMOTED_RULES` to let it decide. Not asked: open GitHub issue claims (network per tree). Asked once per UTC day, not
+  at every hourly sweep: `<state dir>/abandon-pass` is written only when a pass ran to its end. Tests:
   `tests/worktree-janitor-abandon-archive.sh`.
 
 ### Fixed

@@ -9,7 +9,8 @@
   credential-bearing or oversized tree is kept; an archive failure keeps the tree and logs it.
 - [x] 2.2 Mutants, each of which must turn a test red: holder, commit time, file idle, live session,
   launchd, credential, byte cap, archive failure ignored,
-  recheck skipped, read-back skipped.
+  recheck skipped, read-back skipped; once a day: stamp ignored, date ignored, blind pass stamped, skipped
+  repository stamped.
 
 ## 3. Verification and delivery
 

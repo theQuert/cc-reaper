@@ -33,6 +33,10 @@ archive_bytes=...`. `CC_WJ_ABANDON_DAYS=0` SHALL turn it off.
 - **WHEN** a process, a live session, a commit, a file or a deny-list name touches it
 - **THEN** it is kept
 
+#### Scenario: A second sweep the same day
+- **WHEN** a pass ran to its end earlier the same UTC day, in the same apply and rule mode
+- **THEN** the abandon pass is not asked again until the next UTC day; a pass that was killed, ran out of budget, skipped a repository or could not read its scans writes no stamp and is asked again at the next sweep
+
 #### Scenario: An archive that fails
 - **WHEN** the archive directory cannot be created, or a copy does not read back
 - **THEN** the tree is kept and `ARCHIVE-FAILED` is logged

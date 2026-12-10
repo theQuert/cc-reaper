@@ -438,6 +438,12 @@ config's list:
 
 `CC_WJ_ABANDON_DAYS=0` turns the rule off.
 
+The rule is asked once per UTC day (per apply and rule mode), not at every hourly sweep: trees idle for days do not
+change between sweeps, and asking costs a file walk and a git read per candidate. `<state dir>/abandon-pass` holds the
+day and mode of the last pass that ran to its end; a sweep that was killed, ran out of its budget, skipped a repository
+or could not read the processes or sessions leaves it unwritten, so the next sweep asks again. The rest of the sweep
+runs every hour as before.
+
 
 ## Where to run it
 

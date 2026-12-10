@@ -124,6 +124,7 @@ printf '#!/usr/bin/env bash\nexit 1\n' > "$STUBS/pgrep"
 printf '#!/usr/bin/env bash\nexit 1\n' > "$STUBS/gh"
 cat > "$STUBS/lsof" <<'STUB'
 #!/usr/bin/env bash
+[ -z "${LSOF_FAIL:-}" ] || exit 1
 if [ -n "${LSOF_TOUCH_AT:-}" ]; then
   n=$(( $(cat "$LSOF_COUNT" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$LSOF_COUNT"
   if [ "$n" -ge "$LSOF_TOUCH_AT" ]; then
@@ -140,6 +141,12 @@ cat > "$STUBS/tar" <<'STUB'
 #!/usr/bin/env bash
 if [ -n "${TAR_DROP:-}" ] && [ "$1" = -cf ]; then exec "$REAL_TAR" -cf "$2" -T /dev/null; fi
 exec "$REAL_TAR" "$@"
+STUB
+REAL_DATE="$(command -v date)"; export REAL_DATE
+cat > "$STUBS/date" <<'STUB'
+#!/usr/bin/env bash
+if [ -n "${FAKE_DATE:-}" ] && [ "$*" = "-u +%F" ]; then echo "$FAKE_DATE"; exit 0; fi
+exec "$REAL_DATE" "$@"
 STUB
 chmod +x "$STUBS"/*
 WT_ROOT="$T"; LSOF_COUNT="$T/lsof-count"; export WT_ROOT LSOF_COUNT
@@ -164,7 +171,8 @@ export CC_WJ_ARCHIVE_DIR="$T/archive" CC_WJ_RECLAIM_PUSHED=0
 export CC_WJ_LAUNCHAGENTS_DIRS="$T/launchagents" CC_WJ_SPOTCHECK_LOG="$SPOT"
 export CC_WJ_ABANDON_ARCHIVE_MAX_BYTES=20000 CC_WJ_DENY_NAMES=denyme
 unset CC_WJ_NEW_RULES_MODE CC_WJ_PROMOTED_RULES CC_WJ_ABANDON_DAYS
-wj() { PATH="$STUBS:$PATH" bash "${WJS:-$WJ}" --repo "$PRIMARY" "$@" 2>&1; }
+# Every call starts a new day for the abandon pass (its stamp is cleared) unless KEEP_STAMP is set.
+wj() { [ -n "${KEEP_STAMP:-}" ] || rm -f "$CC_WJ_STATE_DIR/abandon-pass"; PATH="$STUBS:$PATH" bash "${WJS:-$WJ}" --repo "$PRIMARY" "$@" 2>&1; }
 
 block() { awk -v tail="/wt-$2" '/^  WORKTREE / { on = (substr($0, length($0) - length(tail) + 1) == tail) } on' "$1"; }
 says() { block "$1" "$2" | grep -qF -- "$3"; }
@@ -208,6 +216,39 @@ check "kept: a live registered session in the tree keeps it (ab-livesess)" says 
 check "kept: a launchd job that runs from the tree keeps it (ab-launchd)" says "$T/report-shadow.txt" ab-launchd "launchd"
 check "kept: a locked tree keeps (ab-locked)" says "$T/report-shadow.txt" ab-locked "locked"
 check "an eight-day-old tree is past the line (ab-edge-8)" bash -c 'grep -qF "WOULD-ARCHIVE-RECLAIM $1/wt-ab-edge-8 " "$2"' _ "$T" "$SPOT"
+# ─── once a day: the abandon pass is asked once per UTC date ─────────────────
+# Abandoned trees are days idle, so an hourly re-judge repeats work. The stamp holds the date, and the
+# apply and rule mode, of the last pass that ran to its end.
+
+STAMP="$T/state/abandon-pass"
+asked() { says "$1" ab-old "WOULD-ARCHIVE-RECLAIM $T/wt-ab-old "; }  # the report carries the line; the spot-check log tells a change once
+FAKE_DATE=2030-01-01 wj > "$T/report-day1.txt"
+check "once a day: the first sweep of a day asks (ab-old is reported)" asked "$T/report-day1.txt"
+check "  and writes the day's stamp, with the mode it ran in" grep -qxF "2030-01-01 apply=0 auto=0" "$STAMP"
+KEEP_STAMP=1 FAKE_DATE=2030-01-01 wj > "$T/report-day1b.txt"
+refute "once a day: a second sweep the same day does not ask" asked "$T/report-day1b.txt"
+check "  and says so in the report" grep -qF "abandon-archive: already asked today" "$T/report-day1b.txt"
+check "  while the ordinary classification still runs (ab-old is still KEEP)" \
+  bash -c 'grep -A2 -F "/wt-ab-old" "$1" | grep -qE "classification: KEEP\("' _ "$T/report-day1b.txt"
+KEEP_STAMP=1 FAKE_DATE=2030-01-02 wj > "$T/report-day2.txt"
+check "once a day: the next UTC day asks again" asked "$T/report-day2.txt"
+check "  and moves the stamp to that day" grep -qxF "2030-01-02 apply=0 auto=0" "$STAMP"
+KEEP_STAMP=1 FAKE_DATE=2030-01-02 CC_WJ_PROMOTED_RULES=abandon-archive wj > "$T/report-day2-auto.txt"
+check "once a day: the same day in another rule mode asks (a promotion is not held back a day)" \
+  judged "$T/report-day2-auto.txt" ab-old "REMOVABLE(abandoned)"
+rm -f "$STAMP"
+FAKE_DATE=2030-01-03 LSOF_FAIL=1 wj > "$T/report-blind.txt"
+refute "interrupted: a pass that could not read the processes writes no stamp" test -e "$STAMP"
+KEEP_STAMP=1 FAKE_DATE=2030-01-03 wj > "$T/report-day3.txt"
+check "  so the next sweep of that day asks" asked "$T/report-day3.txt"
+rm -f "$STAMP"
+G -C "$PRIMARY" remote set-url origin "$T/nowhere.git"
+FAKE_DATE=2030-01-04 wj > "$T/report-skipped.txt"
+G -C "$PRIMARY" remote set-url origin "$T/origin.git"
+check "interrupted: the repository's base could not be fetched (the sweep skipped it)" grep -qF "so no worktree in it can be shown landed" "$T/report-skipped.txt"
+refute "  and a skipped repository writes no stamp" test -e "$STAMP"
+rm -f "$STAMP"
+
 # ─── off ─────────────────────────────────────────────────────────────────────
 
 : > "$SPOT"
@@ -345,6 +386,53 @@ mutant credential ab-cred \
   '    elif _cc_wj_sensitive_name "${p##*/}"; then' '    elif false; then'
 mutant byte-cap ab-big \
   '  if [ "$total" -gt "$maxb" ]; then' '  if false; then'
+
+# The once-a-day stamp: each rule of it, removed from a copy, must show in a sweep.
+stamp_mutant() { # <name> <what must happen> <old> <new> [...]
+  local name="$1" what="$2" f="$T/mutant-$1.sh"
+  shift 2
+  if ! python3 - "$WJ" "$f" "$@" <<'PY'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+s = open(src).read()
+pairs = sys.argv[3:]
+for old, new in zip(pairs[::2], pairs[1::2]):
+    if s.count(old) != 1:
+        sys.exit("mutation target not found exactly once: %r (%d)" % (old, s.count(old)))
+    s = s.replace(old, new)
+open(dst, "w").write(s)
+PY
+  then nok "mutant $name could not be built"; return 1; fi
+  recreate clean old detached edge-8
+  rm -f "$STAMP"
+  case "$what" in
+    same-day) WJS="$f" FAKE_DATE=2030-02-01 wj > "$T/mutant-$name-1.txt"
+              KEEP_STAMP=1 WJS="$f" FAKE_DATE=2030-02-01 wj > "$T/mutant-$name.txt"
+              if asked "$T/mutant-$name.txt"; then ok "mutant $name is killed: a second sweep the same day asks again"
+              else nok "mutant $name survives: the second sweep of the day still skipped the pass"; fi ;;
+    next-day) WJS="$f" FAKE_DATE=2030-02-01 wj > "$T/mutant-$name-1.txt"
+              KEEP_STAMP=1 WJS="$f" FAKE_DATE=2030-02-02 wj > "$T/mutant-$name.txt"
+              if ! asked "$T/mutant-$name.txt"; then ok "mutant $name is killed: the next day is still skipped"
+              else nok "mutant $name survives: the next day asked"; fi ;;
+    blind)    WJS="$f" FAKE_DATE=2030-02-03 LSOF_FAIL=1 wj > "$T/mutant-$name.txt"
+              if [ -e "$STAMP" ]; then ok "mutant $name is killed: a pass that could not read the processes wrote its stamp"
+              else nok "mutant $name survives: no stamp after a blind pass"; fi ;;
+    skipped)  G -C "$PRIMARY" remote set-url origin "$T/nowhere.git"
+              WJS="$f" FAKE_DATE=2030-02-04 wj > "$T/mutant-$name.txt"
+              G -C "$PRIMARY" remote set-url origin "$T/origin.git"
+              if [ -e "$STAMP" ]; then ok "mutant $name is killed: a skipped repository wrote the stamp"
+              else nok "mutant $name survives: no stamp after a skipped repository"; fi ;;
+  esac
+  rm -f "$STAMP"
+}
+stamp_mutant stamp-ignored same-day \
+  '    if [ "$(cat "$ab_stamp" 2>/dev/null)" = "$ab_key" ]; then' '    if false; then'
+stamp_mutant date-ignored next-day \
+  'ab_key="$(date -u +%F) apply=' 'ab_key="day apply='
+stamp_mutant blind-ignored blind \
+  ' && [ "$ab_blind" -eq 0 ]; then' '; then'
+stamp_mutant skipped-ignored skipped \
+  ' && [ "$skipped" -eq 0 ] && [ "$ab_blind" -eq 0 ]; then' ' && [ "$ab_blind" -eq 0 ]; then'
 
 # Guards that act at the removal: run --apply, and the victim tree must be gone.
 mutant_apply() { # <name> <victim> <what the mutant does> <run environment: NAME=value ...> <old> <new>

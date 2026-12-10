@@ -5744,7 +5744,19 @@ KEEP
   local pi_rule="" pi_hours="" pi_idle="" pi_note="" pi_ok pi_rc pi_cls pi_bytes pi_would=0
   local dp_rule="" dp_hours="" dp_normal="" dp_ok sv_active_ok sv_blind dp_used="" rule_use="" uk_freed="" ev_why="" tally_text="" line
   local st_path st_branch st_dirty st_ahead st_push st_pins
-  local abandon=no ab_days="" ab_plan="" ab_note="" ab_would=0 ab_reason
+  local abandon=no ab_days="" ab_plan="" ab_note="" ab_would=0 ab_reason ab_run=no ab_blind=0 ab_stamp ab_key
+  # The abandon pass is asked once per UTC day, per mode: trees abandoned for days do not change
+  # between hourly sweeps. The stamp is written when a pass has run to its end, so a pass that was
+  # killed, ran out of budget or could not read its scans is asked again at the next sweep.
+  ab_stamp="$(_cc_wj_state_dir)/abandon-pass"
+  ab_key="$(date -u +%F) apply=$apply auto=$(_cc_wj_rule_auto abandon-archive && echo 1 || echo 0)"
+  if [ "$trim" -eq 0 ] && _cc_wj_abandon_days >/dev/null; then
+    if [ "$(cat "$ab_stamp" 2>/dev/null)" = "$ab_key" ]; then
+      echo "worktree-janitor: abandon-archive: already asked today (UTC), asked again tomorrow"
+    else
+      ab_run=yes
+    fi
+  fi
   # Said once, because the absence is otherwise silent: every squash-merged worktree just
   # reads KEEP(unlanded). That is how the scheduled sweep went without landed=pr for weeks.
   if [ "$trim" -eq 0 ] && ! command -v gh >/dev/null 2>&1; then
@@ -6373,7 +6385,8 @@ KEEP
       # in it for CC_WJ_ABANDON_DAYS, is archived and reclaimed. Asked last, of a tree the rules above
       # kept for exactly that reason; shadow logs what it would do, and the classification stays.
       abandon=no; ab_note=""
-      if [ "$trim" -eq 0 ] && ab_days="$(_cc_wj_abandon_days)"; then
+      [ "$LSOF_OK/${ACTIVE_OK:-}" = yes/yes ] || ab_blind=1
+      if [ "$ab_run" = yes ] && ab_days="$(_cc_wj_abandon_days)"; then
         case "$classification" in
           'KEEP(unlanded)'|KEEP\(unrebuildable=*\))
             ab_plan="$work/abandon-plan"; rm -rf "${ab_plan:?}"; mkdir -p "$ab_plan"
@@ -6655,6 +6668,10 @@ KEEP
     echo "worktree-janitor: $phase phase budget exhausted: budget=${sweep_budget}s elapsed=${elapsed}s unexamined=$unexamined; kept them for the next sweep, which $([ "$_CC_WJ_ORDER" = largest ] && echo "starts with those not yet examined in this cycle, largest first" || echo "resumes after the last examined")"
     _cc_wj_log_write "$phase phase budget exhausted: budget=${sweep_budget}s elapsed=${elapsed}s unexamined=$unexamined"
     [ -n "$progress_common" ] && _cc_wj_cursor_write "$repo_cursor_file" "$progress_common"
+  fi
+  if [ "$ab_run" = yes ] && [ "$budget_hit" -eq 0 ] && [ "$skipped" -eq 0 ] && [ "$ab_blind" -eq 0 ]; then
+    mkdir -p "$(_cc_wj_state_dir)" 2>/dev/null
+    printf '%s\n' "$ab_key" > "$ab_stamp" 2>/dev/null
   fi
   # Every apply run says how many worktrees it left unexamined, 0 included, so "unexamined=0 at
   # least once a day" can be read off the log (stima-api#7106), and how far its rotation is from a
