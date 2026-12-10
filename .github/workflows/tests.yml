@@ -81,6 +81,8 @@ jobs:
         run: bash tests/worktree-janitor-unknown-session.sh
       - name: worktree-janitor-evidence-expiry
         run: bash tests/worktree-janitor-evidence-expiry.sh
+      - name: worktree-janitor-abandon-archive
+        run: bash tests/worktree-janitor-abandon-archive.sh
       - name: worktree-janitor-sweep-lock-first
         run: bash tests/worktree-janitor-sweep-lock-first.sh
       - name: worktree-janitor-log-changed
