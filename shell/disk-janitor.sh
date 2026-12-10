@@ -106,7 +106,11 @@ Environment:
                         issues quiet _DAYS, 7; ~/.codex/worktrees entries that are clean with every commit
                         on a remote and ~/.codex/archived_sessions entries, none held by a process; _CODEX_DAYS, 0,
                         is the age for ~/.codex paths), DEV (shadow; dev servers 168 h old in a merged
-                        or idle worktree with no live Claude owner). CC_DJ_RET_BUDGET_SECONDS bounds a run.
+                        or idle worktree with no live Claude owner), SUBAGENTS (always on, no mode; `--retention-report` is its dry run; subagent transcripts
+                        under CC_DJ_RET_SUBAGENTS_DIR, default ~/.claude/projects, older than the
+                        cleanupPeriodDays of CC_DJ_RET_SUBAGENTS_SETTINGS, default ~/.claude/settings.json,
+                        of a named, unprotected parent session and held by no process).
+                        CC_DJ_RET_BUDGET_SECONDS bounds a run.
   CC_DJ_GROWTH_TARGETS  Growth targets for --check (default: ~/.cc-reaper/growth-targets.tsv)
   CC_DJ_GROWTH_INTERVAL_HOURS / _BUDGET_SECONDS / _WINDOW_HOURS / _ALERT_GB / _KEY_TIMEOUT
                         Sampling interval per target (6), time budget per run (240),
@@ -182,6 +186,8 @@ CC_DJ_RET_PROJECTS_MODE="${CC_DJ_RET_PROJECTS_MODE:-shadow}"
 CC_DJ_RET_PROJECTS_DAYS="${CC_DJ_RET_PROJECTS_DAYS:-7}"
 CC_DJ_RET_PROJECTS_DIR="${CC_DJ_RET_PROJECTS_DIR:-$HOME/.claude/projects}"
 CC_DJ_RET_PROJECTS_MATCH="${CC_DJ_RET_PROJECTS_MATCH:--worktrees-}"
+CC_DJ_RET_SUBAGENTS_DIR="${CC_DJ_RET_SUBAGENTS_DIR:-$HOME/.claude/projects}"
+CC_DJ_RET_SUBAGENTS_SETTINGS="${CC_DJ_RET_SUBAGENTS_SETTINGS:-$HOME/.claude/settings.json}"
 CC_DJ_RET_GOCACHE_MODE="${CC_DJ_RET_GOCACHE_MODE:-apply}"
 CC_DJ_RET_GOCACHE_ACT_GB="${CC_DJ_RET_GOCACHE_ACT_GB:-${CC_RW_DISK_ACT_GB:-40}}"
 CC_DJ_RET_GOCACHE_INTERVAL_SECONDS="${CC_DJ_RET_GOCACHE_INTERVAL_SECONDS:-86400}"
@@ -1061,8 +1067,9 @@ _cc_dj_alert() {
 # Host retention (stima-api#7881): age-expired or regenerable artifacts of our own tooling
 # ---------------------------------------------------------------------------
 #
-# Seven rules, each with a mode knob (CC_DJ_RET_<RULE>_MODE: apply, shadow or off; anything else
-# reads as shadow) and one report line giving bytes. Shadow lists what apply would remove (item
+# Eight rules; all but subagent-transcripts have a mode knob (CC_DJ_RET_<RULE>_MODE: apply, shadow or off;
+# anything else reads as shadow); subagent-transcripts always applies, and its dry run is
+# `--retention-report`. One report line each, giving bytes. Shadow lists what apply would remove (item
 # lines to CC_DJ_SPOTCHECK_LOG) and removes nothing. `--retention-report` forces every rule to
 # shadow for one run. Run from --check each hour, and by hand.
 #
@@ -1073,6 +1080,10 @@ _cc_dj_alert() {
 #                    CC_DJ_RET_SCRATCH_DAYS (3) and no live session, holder or protected name
 #   projects         ~/.claude/projects/<encoded worktree path> whose worktree directory is gone and
 #                    that nothing under has changed for CC_DJ_RET_PROJECTS_DAYS (7)
+#   subagent-transcripts  <projects>/<project>/<session id>/subagents/* older than the cleanupPeriodDays of
+#                    ~/.claude/settings.json (absent or not a whole number of days: nothing) whose parent
+#                    session has a name that is not AnyFast, infra, anyfast-pricing or relay-sop-N (a name
+#                    nothing establishes keeps), held by no process (stima-api#12756)
 #   go-cache         `go clean -cache` when free space is under CC_DJ_RET_GOCACHE_ACT_GB (default
 #                    CC_RW_DISK_ACT_GB, 40) and no run in CC_DJ_RET_GOCACHE_INTERVAL_SECONDS (86400)
 #   evidence         ~/handoffs/i<N>* quiet for CC_DJ_RET_EVIDENCE_DAYS (7) and ~/.codex/helmway-evidence/*
@@ -1361,6 +1372,36 @@ _cc_dj_ret_projects() {
   rm -f "$list"
 }
 
+_cc_dj_ret_subagents() {
+  local mode root helper out line kind rest cand=0 bytes=0 removed=0 detail="" left b dry=() label=apply
+  mode="$(_cc_dj_ret_mode apply)"
+  [ "$mode" = apply ] || { dry=(--dry-run); label=dry-run; }
+  _cc_dj_ret_root subagent-transcripts "$CC_DJ_RET_SUBAGENTS_DIR" || return 0
+  root="$_CC_DJ_RET_ROOT"
+  helper="${CC_DJ_RET_HELPER:-$(dirname "${BASH_SOURCE[0]}")/retention-helper.py}"
+  if [ ! -r "$helper" ] || ! command -v python3 >/dev/null 2>&1; then
+    _cc_dj_log "retention: rule=subagent-transcripts skipped: $helper or python3 not found"; return 0
+  fi
+  left=$(( ${_CC_DJ_RET_DEADLINE:-0} - SECONDS )); [ "$left" -ge 1 ] || left=1
+  out="$(python3 -I "$helper" subagents ${dry[@]+"${dry[@]}"} --root "$root" --settings "$CC_DJ_RET_SUBAGENTS_SETTINGS" --home "$HOME" --seconds "$left" 2>&1)" || {
+    _cc_dj_log "retention: rule=subagent-transcripts skipped: helper failed: $(printf '%s' "$out" | tail -1)"; return 0; }
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    kind="${line%%$'\t'*}"; rest="${line#*$'\t'}"
+    case "$kind" in
+      WOULD-DELETE|DELETED)
+        b="$(printf '%s' "$rest" | sed -n 's/.*bytes=\([0-9][0-9]*\)$/\1/p')"; case "$b" in ''|*[!0-9]*) b=0 ;; esac
+        cand=$((cand + 1)); bytes=$((bytes + b)); [ "$kind" = DELETED ] && removed=$((removed + 1))
+        [ "$kind" = WOULD-DELETE ] && _cc_dj_log "retention: rule=subagent-transcripts $(printf '%s' "$line" | tr '\t' ' ')" ;;
+      SESSION) _cc_dj_log "retention: rule=subagent-transcripts $rest" ;;
+      SKIPPED) _cc_dj_log "retention: rule=subagent-transcripts skipped: $rest"; return 0 ;;
+      SUMMARY) detail="${rest#candidates=* bytes=* removed=* }" ;;
+      REFUSED|ERR) _cc_dj_log "retention: rule=subagent-transcripts $kind $(printf '%s' "$rest" | tr '\t' ' ')" ;;
+    esac
+  done <<< "$out"
+  _cc_dj_ret_report subagent-transcripts "$label" "$cand" "$bytes" "$removed" "$detail"
+}
+
 _cc_dj_ret_go_cache() {
   local mode act_gb interval dir stamp now last free_kb bytes=0 rc=0 detail
   mode="$(_cc_dj_ret_mode "$CC_DJ_RET_GOCACHE_MODE")"; [ "$mode" = off ] && return 0
@@ -1475,6 +1516,7 @@ _cc_dj_retention() {  # [--report]
   _cc_dj_ret_release_owner
   _cc_dj_ret_scratchpads
   _cc_dj_ret_projects
+  _cc_dj_ret_subagents
   _cc_dj_ret_go_cache
   _cc_dj_ret_evidence
   _cc_dj_ret_dev_processes
