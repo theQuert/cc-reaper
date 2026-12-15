@@ -4009,7 +4009,7 @@ def bg_idle_working(pid, worker, sid, table, cfg, now):
         bound = float(cfg.get("BG_IDLE_WORKING_MINUTES") or DEFAULTS["BG_IDLE_WORKING_MINUTES"])
     except ValueError:
         return "", "unknown:idle-bound"
-    if bound <= 0:
+    if not 0 < bound < float("inf"):
         return "", "unknown:idle-bound"
     repl = worker.get("replPid")
     kids = [p for p, _ in descendants(table, pid) if p != repl]

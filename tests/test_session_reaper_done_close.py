@@ -544,8 +544,9 @@ class BackgroundStop(unittest.TestCase):
         self.idle_cfg(BG_IDLE_WORKING="off")
         self.working("f0000001", 601)
         self.assertEqual(self.candidates()[0], [])
-        self.cfg = dict(self.cfg, BG_IDLE_WORKING="shadow", BG_IDLE_WORKING_MINUTES="soon")
-        self.assertEqual(self.candidates()[0], [])
+        for bad in ("soon", "nan", "inf", "0", "-5"):
+            self.cfg = dict(self.cfg, BG_IDLE_WORKING="shadow", BG_IDLE_WORKING_MINUTES=bad)
+            self.assertEqual(self.candidates()[0], [], bad)
 
     def test_the_idle_bound_is_the_conf_key(self):
         self.idle_cfg(BG_IDLE_WORKING_MINUTES="400")
