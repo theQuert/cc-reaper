@@ -57,6 +57,11 @@ Environment:
   CC_RW_SWAP_USED_GB   Test seam: used swap in GB, replacing the sysctl read; set but empty = unreadable
   CC_RW_VM_PRESSURE_LEVEL  Test seam: kern.memorystatus_vm_pressure_level; set but empty = unreadable
   CC_RW_SWAPOUTS       Test seam: vm_stat's Swapouts count; set but empty = unreadable
+  CC_RW_BG_STOP_PRESSURE   Memory pressure level at or above which the round starts, detached,
+                       `session-reaper.py --bg-stop-only` (finished background workers are stopped now, not at
+                       the reaper's next round; its BG_STOP mode and cap still decide). Unreadable pressure
+                       starts nothing. Output: resource-watch-bg-stop.log beside CC_RW_LOG (default: 2; 0 disables)
+  CC_RW_BG_STOP_SCRIPT     session-reaper.py to run (default: the one beside the state directory)
   CC_RW_WIRED_ALERT_GB Wired memory (vm_stat) at or above this many GB raises ALERT:wired; 0 disables
                        (default: 12). Every line also carries wired=<GB>, kzone=<in-use count of the
                        kalloc.1024 zone, from zprint> and kzone_rate=<elements/hour>; docs/host-memory.md
@@ -525,6 +530,29 @@ _cc_rw_act_lock() {
 
 _cc_rw_act_log() {
   echo "$(dirname "$(_cc_rw_log_path)")/resource-watch-act.log"
+}
+
+# stima-api#13464: a finished `claude --bg` worker keeps about 300 MiB until the session reaper's next round, up to
+# 30 minutes away (six of them held 1.8 GiB on 2026-12-15). At memory pressure level CC_RW_BG_STOP_PRESSURE or above
+# this starts the reaper's own narrow pass now: same judgement, same per-round cap, same single-run lock, and its
+# BG_STOP mode still decides whether anything is stopped. Detached like the disk act, so a slow `claude stop` never
+# holds the round. The default script is the one beside the state directory: a test's temporary state directory
+# has none there, so it can never reach the installed reaper.
+_cc_rw_bg_stop() {
+  local level=$1 state_dir=$2 want script log
+  want=$(_cc_rw_num CC_RW_BG_STOP_PRESSURE 2)
+  [[ "$want" =~ ^[0-9]+$ ]] && [ "$want" -gt 0 ] || return 0
+  [[ "$level" =~ ^[0-9]+$ ]] && [ "$level" -ge "$want" ] || return 0
+  script="${CC_RW_BG_STOP_SCRIPT:-$(dirname "$state_dir")/session-reaper.py}"
+  [ -f "$script" ] || return 0
+  log="$(dirname "$(_cc_rw_log_path)")/resource-watch-bg-stop.log"
+  _cc_rw_bound_log "$log"
+  printf '%s pressure=%s: %s --bg-stop-only\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$level" "$script" >> "$log" 2>/dev/null
+  (
+    set -m
+    nohup /usr/bin/env python3 "$script" --bg-stop-only >> "$log" 2>&1 < /dev/null &
+  )
+  return 0
 }
 
 # One line to the main log, so an ERROR is read where the snapshots are.
@@ -1008,6 +1036,7 @@ _cc_rw_snapshot() {
   elif [ "$swap_keep" != "true" ] && [[ "$swap_gb" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
     rm -f "${state_dir}/swap-high" 2>/dev/null
   fi
+  _cc_rw_bg_stop "$swap_pressure" "$state_dir"
   # --- wired memory and the kalloc.1024 zone: one vm_stat and one zprint per round ---
   local wired_gb kzone kzone_rate wired_alert wired_breach=false
   wired_gb=$(_cc_rw_collect_wired)

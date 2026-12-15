@@ -1160,6 +1160,38 @@ expect_yes "T23i: but its line still carries ALERT:wired" grep -q 'ALERT:wired' 
 expect_no  "T23i: a reading under the line notifies nothing" grep -q 'wired' "$t23i3"
 expect_yes "T23i: and the next breach notifies again" grep -q 'wired' "$t23i4"
 
+# --- T24: memory pressure starts the reaper's background-worker pass (stima-api#13464) ---
+cat > "$guard_dir/bgstop.py" <<'STUB'
+import os, sys
+open(os.environ["CC_RW_TEST_CALLS"], "a").write("bgstop " + " ".join(sys.argv[1:]) + "\n")
+STUB
+wait_call() {
+  local i=0
+  while ! grep -q '^bgstop' "$1/calls" 2>/dev/null && [ "$i" -lt 50 ]; do sleep 0.2; i=$((i + 1)); done
+}
+t24a=$(mktemp -d "$TMPDIR_ROOT/XXXXXX")
+guard_case "$t24a" 100 CC_RW_VM_PRESSURE_LEVEL=2 CC_RW_BG_STOP_SCRIPT="$guard_dir/bgstop.py"
+wait_call "$t24a"
+expect_yes "T24a: pressure 2 starts the reaper with --bg-stop-only, once" \
+  test "$(grep '^bgstop' "$t24a/calls")" = "bgstop --bg-stop-only"
+expect_yes "T24a: and records the start in resource-watch-bg-stop.log" \
+  grep -q 'pressure=2: .*bgstop.py --bg-stop-only' "$t24a/resource-watch-bg-stop.log"
+t24b=$(mktemp -d "$TMPDIR_ROOT/XXXXXX")
+guard_case "$t24b" 100 CC_RW_VM_PRESSURE_LEVEL=1 CC_RW_BG_STOP_SCRIPT="$guard_dir/bgstop.py"
+guard_case "$t24b" 100 CC_RW_VM_PRESSURE_LEVEL="" CC_RW_BG_STOP_SCRIPT="$guard_dir/bgstop.py"
+guard_case "$t24b" 100 CC_RW_VM_PRESSURE_LEVEL=4 CC_RW_BG_STOP_PRESSURE=0 CC_RW_BG_STOP_SCRIPT="$guard_dir/bgstop.py"
+guard_case "$t24b" 100 CC_RW_VM_PRESSURE_LEVEL=2 CC_RW_BG_STOP_PRESSURE=4 CC_RW_BG_STOP_SCRIPT="$guard_dir/bgstop.py"
+guard_case "$t24b" 100 CC_RW_VM_PRESSURE_LEVEL=4
+sleep 1
+expect_no "T24b: normal or unreadable pressure, a 0 threshold, a level under it, or no script beside the state directory start nothing" \
+  grep -q '^bgstop' "$t24b/calls"
+expect_no "T24b: and write no bg-stop log" test -e "$t24b/resource-watch-bg-stop.log"
+t24c=$(mktemp -d "$TMPDIR_ROOT/XXXXXX")
+cp "$guard_dir/bgstop.py" "$t24c/session-reaper.py"
+guard_case "$t24c" 100 CC_RW_VM_PRESSURE_LEVEL=4
+wait_call "$t24c"
+expect_yes "T24c: the default script is session-reaper.py beside the state directory" \
+  test "$(grep '^bgstop' "$t24c/calls")" = "bgstop --bg-stop-only"
 
 if [ "$failures" -gt 0 ]; then
   printf "%s test failure(s)\n" "$failures"
