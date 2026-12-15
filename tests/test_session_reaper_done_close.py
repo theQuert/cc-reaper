@@ -430,6 +430,66 @@ class BackgroundStop(unittest.TestCase):
         self.assertEqual(reaper.bg_judge("a0000001", self.workers["a0000001"], {"name": "loop #1", "state": "done"},
                                          self.table, set(), self.cfg, NOW), ("", "unknown:pid-or-start-changed"))
 
+    def bg_stop_only(self, live=True, **conf):
+        (self.d / "roster.json").write_text(json.dumps({"proto": 1, "workers": self.workers}))
+        path = self.d / "r.conf"
+        conf = {"JOBS_DIR": self.d / "jobs", "STATE_DIR": self.d / "state", "REPORT": self.d / "report.md",
+                "BG_STOP": "apply", "APPLY": "1", **conf}
+        path.write_text("".join(f"{k}={v}\n" for k, v in conf.items()))
+        out = []
+        with mock.patch.object(reaper, "CONFIG", path if live else self.d / "other.conf"), \
+             mock.patch.object(reaper, "ps_table", return_value=self.table), \
+             mock.patch.object(reaper.time, "time", return_value=NOW), \
+             mock.patch.object(reaper, "run", return_value=(0, "")) as run, \
+             mock.patch("builtins.print", side_effect=lambda *a, **k: out.append(" ".join(map(str, a)))):
+            rc = reaper.main(["--config", str(path), "--bg-stop-only"])
+            ran = [str(c.args[0]) for c in reaper.fcntl.flock.call_args_list] if isinstance(reaper.fcntl.flock, mock.Mock) else []
+        self.assertEqual(rc, 0)
+        self.assertEqual(ran, [])
+        return "\n".join(out), [c.args[0][1:] for c in run.call_args_list]
+
+    def test_bg_stop_only_stops_what_the_round_would_and_writes_no_report_or_round(self):
+        self.job("a0000001", 101, "loop #1 step", "done")
+        self.job("a0000002", 102, "loop #2 step", "working", updated=NOW - 600)
+        out, stops = self.bg_stop_only()
+        self.assertEqual(stops, [["stop", "a0000001"]])
+        self.assertIn("bg stop: stopped a0000001 loop #1 step (state done)", out)
+        self.assertIn("bg stop only: 1 candidates, 1 stopped", out)
+        self.assertEqual(sorted(x.name for x in (self.d / "state").iterdir()), ["session-reaper-bg-stop.lock"])
+        self.assertFalse((self.d / "report.md").exists())
+
+    def test_bg_stop_only_runs_beside_a_round_and_never_beside_itself(self):
+        import fcntl
+        self.job("a0000001", 101, "loop #1 step", "done")
+        (self.d / "state").mkdir()
+        with open(self.d / "state" / "session-reaper.lock", "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            out, stops = self.bg_stop_only()
+        self.assertEqual(stops, [["stop", "a0000001"]], "a round holding its lock does not hold this pass")
+        with open(self.d / "state" / "session-reaper-bg-stop.lock", "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            out, stops = self.bg_stop_only()
+        self.assertEqual((out, stops), ("session-reaper: another run holds the lock", []))
+
+    def test_bg_stop_only_keeps_the_rounds_gates(self):
+        self.job("a0000001", 101, "loop #1 step", "done")
+        for label, kwargs, line in (("BG_STOP=shadow", {"BG_STOP": "shadow"}, "would stop a0000001"),
+                                    ("APPLY=0", {"APPLY": "0"}, "would stop a0000001"),
+                                    ("not the live policy file", {"live": False}, "would stop a0000001"),
+                                    ("BG_STOP=off", {"BG_STOP": "off"}, "bg stop only: BG_STOP is off"),
+                                    ("cap 0", {"BG_STOP_MAX": "0"}, "deferred a0000001")):
+            out, stops = self.bg_stop_only(**kwargs)
+            self.assertEqual(stops, [], label)
+            self.assertIn(line, out, label)
+
+    def test_bg_stop_only_with_an_unreadable_roster_stops_nothing(self):
+        self.job("a0000001", 101, "loop #1 step", "done")
+        with mock.patch.object(reaper, "read_roster", return_value=None):
+            out, stops = self.bg_stop_only()
+        self.assertEqual(stops, [])
+        self.assertIn("daemon roster unreadable", out)
+        self.assertIn("bg stop only: 0 candidates, 0 stopped", out)
+
     def test_an_unreadable_roster_or_job_stops_nothing(self):
         self.assertEqual(reaper.bg_stop_candidates(self.cfg, NOW, self.table), (None, None))
         notes, n = reaper.stop_bg(dict(self.cfg, BG_STOP="apply"), NOW, True, None)

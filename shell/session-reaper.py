@@ -4326,6 +4326,10 @@ def main(argv=None):
     ap.add_argument("--dead-claims-only", action="store_true",
                     help="run only the dead-claim pass (stima-api#7527): list the claims it would release; post them "
                          "only with --apply (the config's APPLY is ignored here)")
+    ap.add_argument("--bg-stop-only", action="store_true",
+                    help="run only the background-worker stop (BG_STOP, stima-api#13464): what resource-watch.sh starts "
+                         "under memory pressure, so a finished worker does not hold memory until the next full round; "
+                         "no report, no shadow round, no alert")
     args = ap.parse_args(argv)
     cfg = load_config(args.config)
     cfg["_routes"] = read_routes(cfg) if cfg.get("DISPATCH_FILE") else {}
@@ -4337,13 +4341,27 @@ def main(argv=None):
     sdir = state_dir(cfg)
     sdir.mkdir(parents=True, exist_ok=True)
     cfg["_scan_cache"] = str(sdir / "transcript-scan-cache.json")  # what the transcript scan found, kept between runs
-    lock = open(sdir / "session-reaper.lock", "w")
+    # --bg-stop-only has a lock of its own: under the round's lock a pass started by resource-watch.sh would make the
+    # scheduled round, minutes long and the only one that writes the report, skip itself. Both judge a worker again
+    # right before its stop, so the worst overlap is a second `claude stop` that finds nothing to stop.
+    lock = open(sdir / ("session-reaper-bg-stop.lock" if args.bg_stop_only else "session-reaper.lock"), "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         print("session-reaper: another run holds the lock")
         return 0
     now = time.time()
+    if args.bg_stop_only:
+        # The full round owns the report, the "Close paths" rows, the shadow rounds and the transcript scan cache: this
+        # pass only stops what that round would stop, with the same judgement and the same cap, and writes none of them.
+        cfg.pop("_scan_cache", None)
+        if cfg.get("BG_STOP", DEFAULTS["BG_STOP"]) == "off":
+            print("bg stop only: BG_STOP is off")
+            return 0
+        found, _ = bg_stop_candidates(cfg, now)
+        got, stopped = stop_bg(cfg, now, apply and live_run, found)
+        print("\n".join([*got, f"bg stop only: {len(found or ())} candidates, {stopped} stopped"]))
+        return 0
     if args.dead_claims_only:
         na = None
         if cfg.get("NO_AGENT_RELEASE", DEFAULTS["NO_AGENT_RELEASE"]) != "off":
