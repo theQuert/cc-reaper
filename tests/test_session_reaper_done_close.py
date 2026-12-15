@@ -593,6 +593,47 @@ class BackgroundStop(unittest.TestCase):
             notes, n = reaper.stop_bg(dict(self.cfg, BG_STOP="apply"), NOW, True, found)
         self.assertEqual((n, notes), (0, ["bg stop: could not stop b0 loop #0 (rc 127)"]))
 
+    IDLE_WHY = reaper.BG_IDLE_PREFIX + "300 min, no child process, no transcript write for 120 min"
+
+    def test_a_listed_idle_working_candidate_takes_no_place_under_the_cap(self):
+        found = [("b0", "loop #0", self.IDLE_WHY), ("b1", "loop #1", "state done"), ("b2", "loop #2", "state done")]
+        rejudge = mock.patch.object(reaper, "bg_stop_candidates",
+                                    side_effect=lambda c, n, only=None: ([(only, "x", "state done")], {only: "x"}))
+        with rejudge, mock.patch.object(reaper, "run", return_value=(0, "")) as run:
+            notes, n = reaper.stop_bg(dict(self.cfg, BG_STOP="apply", BG_STOP_MAX="2"), NOW, True, found)
+        claude = reaper.claude_bin()
+        self.assertEqual([c.args[0] for c in run.call_args_list], [[claude, "stop", "b1"], [claude, "stop", "b2"]])
+        self.assertEqual((n, notes[0]), (2, f"bg stop: would stop b0 loop #0 ({self.IDLE_WHY})"))
+
+    def test_a_candidate_judged_idle_working_at_stop_time_is_kept_while_the_rule_is_in_shadow(self):
+        found = [("b0", "loop #0", "state done")]
+        rejudge = mock.patch.object(reaper, "bg_stop_candidates",
+                                    side_effect=lambda c, n, only=None: ([(only, "x", self.IDLE_WHY)], {only: "x"}))
+        with rejudge, mock.patch.object(reaper, "run", return_value=(0, "")) as run:
+            notes, n = reaper.stop_bg(dict(self.cfg, BG_STOP="apply"), NOW, True, found)
+            self.assertEqual((n, run.call_count), (0, 0))
+            self.assertIn("idle working at stop time", notes[0])
+            counts = {}
+            notes, n = reaper.stop_bg(dict(self.cfg, BG_STOP="apply", BG_IDLE_WORKING="apply"), NOW, True, found, counts)
+        self.assertEqual((n, run.call_count, counts), (1, 1, {"idle": 1}))
+
+    def test_idle_working_is_its_own_path_and_never_reads_as_an_acting_path_that_closed_nothing(self):
+        bg = [("b0", "loop #0", self.IDLE_WHY), ("b1", "loop #1", "state done")]
+        live = dict(self.cfg, BG_STOP="apply")
+        rows = reaper.path_rows(live, True, [], [], 0, bg, 1)
+        self.assertEqual((rows["BG_STOP"], rows["BG_IDLE_WORKING"]), (("apply", 1, 1), ("shadow", 1, 0)))
+        rows = reaper.path_rows(live, True, [], [], 0, bg[:1], 0)
+        self.assertEqual((rows["BG_STOP"], rows["BG_IDLE_WORKING"]), (("apply", 0, 0), ("shadow", 1, 0)))
+        self.assertEqual(sum(c for m, c, _ in rows.values() if m == "apply"), 0)
+        rows = reaper.path_rows(dict(live, BG_IDLE_WORKING="apply"), True, [], [], 0, bg, 2, 0, 1)
+        self.assertEqual((rows["BG_STOP"], rows["BG_IDLE_WORKING"]), (("apply", 1, 1), ("apply", 1, 1)))
+        rows = reaper.path_rows(dict(self.cfg, BG_STOP="shadow", BG_IDLE_WORKING="apply"), True, [], [], 0, bg, 0)
+        self.assertEqual(rows["BG_IDLE_WORKING"], ("shadow", 1, 0))
+
+    def test_idle_working_counts_its_own_shadow_rounds_and_only_a_pull_request_promotes_it(self):
+        for group in (reaper.SHADOW_SOURCES, reaper.EXTERNAL_SOURCES, reaper.PR_ONLY_SOURCES):
+            self.assertIn("BG_IDLE_WORKING", group)
+
 
 class ActAtCloseTime(unittest.TestCase):
     """Review of 5d1ab45: the bare-tmux list is read before the sweep's later passes; a close re-reads it first."""
