@@ -170,6 +170,10 @@ DEFAULTS = {
     # starts, and to which each read's own timeout is cut. A read that cannot run is unread: its session is kept. 0: off.
     # Nine rounds hit `Timeout (0:20:00)` inside _fetch_oracle_json at load 27-50: 60 s per read, unbounded per round.
     "ORACLE_DEADLINE_SECONDS": "900",
+    # one --json read of a card. The oracle reads the comment pages in turn and GitHub caps an issue at 2,500 comments
+    # (25 pages): measured 75.8 s at 2,468 comments and 63.8 s at 1,703 on a loaded host (stima-api #13464). At 60 s a
+    # session a long card names read "cannot say" every round and was never closed.
+    "ORACLE_JSON_TIMEOUT_SECONDS": "150",
     # stima-api#11279 alerts (alert(): a notification, a TRACKING_ISSUE comment, a log line and a report section), each
     # sent again at most every ALERT_REPEAT_HOURS while it holds: a session alive DONE_ALERT_HOURS after its own
     # SESSION-DONE with every claim closed; 2 rounds in a row in which the acting paths had candidates and closed
@@ -605,10 +609,19 @@ def oracle_timeout(cfg, per_call):
     return left
 
 
+def oracle_json_limit(cfg):
+    """Seconds one --json read may take (ORACLE_JSON_TIMEOUT_SECONDS); the default when the value is not a number."""
+    try:
+        limit = float(cfg.get("ORACLE_JSON_TIMEOUT_SECONDS") or 0)
+    except (TypeError, ValueError):
+        limit = 0
+    return limit if limit > 0 else float(DEFAULTS["ORACLE_JSON_TIMEOUT_SECONDS"])
+
+
 def _fetch_oracle_json(repo, num, cfg):
     """One `delivery_state.py N --json` call, shared with oracle_json(); None when it cannot say or for another repo."""
     d = None
-    timeout = oracle_timeout(cfg, 60) if repo == cfg["CHECKBY_REPO"] else 0
+    timeout = oracle_timeout(cfg, oracle_json_limit(cfg)) if repo == cfg["CHECKBY_REPO"] else 0
     if timeout:  # another repo: the oracle would read another repo's issue with this number
         oracle = os.path.expanduser(cfg["CHECKBY_ORACLE"])
         root = os.path.dirname(os.path.dirname(os.path.dirname(oracle)))
