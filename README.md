@@ -844,6 +844,8 @@ the deployed config sets `APPLY=1`.**
   a `TRACKING_ISSUE` comment at most every `ALERT_REPEAT_HOURS`.
 - **Oracle deadline:** no oracle read starts `ORACLE_DEADLINE_SECONDS` after the run began; the
   sessions it was for are kept and the round still writes its report.
+- **Oracle read limit:** one `--json` read of a card may take `ORACLE_JSON_TIMEOUT_SECONDS` (150). GitHub caps
+  an issue at 2,500 comments and the oracle reads the pages in turn, so the limit covers the longest card.
 - **Kept** when any gate holds; the report names it: `protected`, `status:<busy|shell>`,
   `idle:<n><threshold`, `shell-child`, `loop-pending`, `scheduled-task`, `waiting`,
   `claim-unknown`, `issue-open:#n`, `uncommitted:<worktree>`, `unpushed:<worktree>`,

@@ -276,6 +276,22 @@ class OracleDeadline(unittest.TestCase):
         self.assertEqual(got, [None, None, None])
         self.assertGreaterEqual(reaper.ORACLE_SKIPPED[0], 2)
 
+    def test_a_card_at_githubs_comment_cap_is_read_within_its_own_limit(self):
+        seen = []
+
+        def run(cmd, timeout, **kw):
+            seen.append(timeout)
+            return 0, '{"state": "parent", "pending_check_by": "", "due_check": ""}'
+        cfg = dict(CFG, CHECKBY_REPO="o/r", CHECKBY_ORACLE=str(self.oracle), ORACLE_DEADLINE_SECONDS="900")
+        with mock.patch.object(reaper, "run", run):
+            got = reaper._fetch_oracle_json("o/r", 8959, cfg)
+            reaper._fetch_oracle_json("o/r", 1, dict(cfg, ORACLE_JSON_TIMEOUT_SECONDS="200"))
+            reaper._fetch_oracle_json("o/r", 2, dict(cfg, ORACLE_JSON_TIMEOUT_SECONDS="soon"))
+        self.assertEqual(got["state"], "parent")
+        self.assertGreaterEqual(float(reaper.DEFAULTS["ORACLE_JSON_TIMEOUT_SECONDS"]), 150)
+        self.assertEqual(seen, [float(reaper.DEFAULTS["ORACLE_JSON_TIMEOUT_SECONDS"]), 200.0,
+                                float(reaper.DEFAULTS["ORACLE_JSON_TIMEOUT_SECONDS"])])
+
     def test_judge_all_past_the_deadline_keeps_every_unjudged_session(self):
         sessions = [{"kind": "interactive", "tmux": f"t{i}", "name": f"t{i}", "sid": f"s{i}", "status": "idle",
                      "idle_min": 90.0} for i in range(3)]
