@@ -181,13 +181,20 @@ DEFAULTS = {
     # whose pid and start time match ps, whose name matches BG_STOP_NAMES (comma-separated fnmatch) and none of
     # BG_STOP_NEVER, PROTECT or NEVER_CLOSE, that no `claude attach` holds and that is not pinned, and whose job state is
     # done or failed, or blocked on a usage limit, with nothing in flight (no background task, no queued prompt, tempo not
-    # active) and an idle session file. A `working` job is never stopped, however old its update. At most BG_STOP_MAX a
+    # active) and an idle session file. A `working` job is stopped only by BG_IDLE_WORKING below. At most BG_STOP_MAX a
     # round. Anything unreadable stops nothing.
     "BG_STOP": "shadow",
     # the stranded-step dispatcher's own names: PREFIX `loop #` and HELPERS (skills hooks/stranded-step-dispatcher.py)
     "BG_STOP_NAMES": "loop #*,hannah-pending *,ci-route *,tracker-*,cve-triage *,incident-sre *",
     "BG_STOP_NEVER": "release-owner*",
     "BG_STOP_MAX": "10",
+    # stima-api#13464: a `working` worker (same allowlist, never-list and gates as above, so a job with something in
+    # flight or a busy session file is already kept) with no process under it and no transcript write for
+    # BG_IDLE_WORKING_MINUTES is waiting on nothing: 4 such workers held 1.15 GiB. `shadow` lists `would stop ... idle
+    # working` and stops nothing, `apply` stops it like BG_STOP does (and only while BG_STOP is not off), `off` neither.
+    # Its own mode, never counted toward BG_STOP's promotion.
+    "BG_IDLE_WORKING": "shadow",
+    "BG_IDLE_WORKING_MINUTES": "120",
     # stima-api#12322: a tmux session is `no-agent` only when every pane is certainly empty (dead, or bare shells and
     # `sleep` alone: _pane_empty()), whatever its name. Its first sighting is a row in NO_AGENT_STATE (empty: STATE_DIR/
     # no-agent-sessions.tsv); NO_AGENT_GRACE_HOURS later its claims go through the dead-claim release with a comment
@@ -1792,12 +1799,13 @@ STATE_SOFT = ("claim-unknown", "issue-unknown:", "issue-open:", "check-by-", "op
 # Each shadow source has its own clean-round counter and flips only its own flag (stima-api #7061 review, finding 9).
 # stima-api#11279: DONE_GRACE, BARE_TMUX and BG_STOP had no counter, so nothing could ever promote them. The first three
 # are kept sessions (keyed by session id); BARE_TMUX (tmux session id) and BG_STOP (daemon short id) are passed in.
-SHADOW_SOURCES = ("STATE_DONE", "ORACLE_NOT_MINE", "DONE_GRACE", "DONE_RELEASE", "BARE_TMUX", "BG_STOP")
+SHADOW_SOURCES = ("STATE_DONE", "ORACLE_NOT_MINE", "DONE_GRACE", "DONE_RELEASE", "BARE_TMUX", "BG_STOP",
+                  "BG_IDLE_WORKING")
 # stima-api#12383: a not-mine candidate stays idle until its check-by by design, so a clean streak verifies nothing
 # stima-api#12453: DONE_RELEASE closes sessions whose check-by wakes them later, so a clean streak proves no more; both are
 # counted and reported, and promoted by a pull request only
-PR_ONLY_SOURCES = ("ORACLE_NOT_MINE", "DONE_RELEASE")
-EXTERNAL_SOURCES = ("BARE_TMUX", "BG_STOP")
+PR_ONLY_SOURCES = ("ORACLE_NOT_MINE", "DONE_RELEASE", "BG_IDLE_WORKING")
+EXTERNAL_SOURCES = ("BARE_TMUX", "BG_STOP", "BG_IDLE_WORKING")
 ROUND_MIN_SECONDS = 25 * 60  # a round counts only this long after the last counted one (launchd runs every 30 min)
 ROUND_MIN_SESSIONS = 3  # distinct candidate sessions a streak must have seen before its flag flips
 
@@ -3984,7 +3992,41 @@ def bg_judge(short, worker, job, table, attach, cfg, now):
         return f"state {state}", ""
     if state == "blocked" and BG_LIMIT_RE.search(f"{job.get('needs') or ''} {job.get('detail') or ''}"):
         return "blocked on a usage limit", ""
-    return "", f"state {state}"  # `working` is never stopped, however old its update (a wait looks the same)
+    if state == "working":
+        return bg_idle_working(pid, worker, sid, table, cfg, now)
+    return "", f"state {state}"
+
+
+BG_IDLE_PREFIX = "idle working "
+
+
+def bg_idle_working(pid, worker, sid, table, cfg, now):
+    """(why, "") for a `working` worker with no live child and no transcript write for BG_IDLE_WORKING_MINUTES, else
+    ("", why kept). Every doubt keeps it (stima-api#13464)."""
+    mode = cfg.get("BG_IDLE_WORKING", DEFAULTS["BG_IDLE_WORKING"])
+    if mode not in ("shadow", "apply"):
+        return "", "state working"
+    try:
+        bound = float(cfg.get("BG_IDLE_WORKING_MINUTES") or DEFAULTS["BG_IDLE_WORKING_MINUTES"])
+    except ValueError:
+        return "", "unknown:idle-bound"
+    if not 0 < bound < float("inf"):
+        return "", "unknown:idle-bound"
+    repl = worker.get("replPid")
+    kids = [p for p, _ in descendants(table, pid) if p != repl]
+    if kids:
+        return "", "working:child-process"
+    path = transcript_path(sid) if sid else None
+    try:
+        written = path.stat().st_mtime if path else None
+    except OSError:
+        written = None
+    if written is None:
+        return "", "unknown:transcript"
+    idle = (now - written) / 60
+    if idle < bound:
+        return "", "working:transcript-recent"
+    return f"{BG_IDLE_PREFIX}{idle:.0f} min, no child process, no transcript write for {bound:g} min", ""
 
 
 def read_roster():
@@ -4029,18 +4071,25 @@ def claude_bin():
     return shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
 
 
-def stop_bg(cfg, now, apply, found):
+def stop_bg(cfg, now, apply, found, counts=None):
     """Stop (BG_STOP=apply on an applying live run) or list the bg_stop_candidates() sessions, at most BG_STOP_MAX.
-    Returns (notes, number stopped)."""
+    An `idle working` candidate while BG_IDLE_WORKING is not apply is listed only: it takes no place under the cap and
+    is never stopped, also when the judgement at stop time is the one that calls it idle. Returns (notes, number
+    stopped); `counts["idle"]` gets how many of the stopped were `idle working`."""
     mode = cfg.get("BG_STOP", DEFAULTS["BG_STOP"])
     if mode == "off":
         return [], 0
     if found is None:
         return ["bg stop: daemon roster unreadable; stopped nothing"], 0
     cap = int(cfg.get("BG_STOP_MAX") or DEFAULTS["BG_STOP_MAX"])
-    notes, stopped = [], 0
-    for i, (short, name, why) in enumerate(found):
-        if i >= cap:
+    idle_listed = cfg.get("BG_IDLE_WORKING", DEFAULTS["BG_IDLE_WORKING"]) != "apply"
+    notes, stopped, taken = [], 0, 0
+    for short, name, why in found:
+        if idle_listed and why.startswith(BG_IDLE_PREFIX):
+            notes.append(f"bg stop: would stop {short} {name} ({why})")
+            continue
+        taken += 1
+        if taken > cap:
             notes.append(f"bg stop: deferred {short} {name} (per-round cap {cap})")
             continue
         if mode != "apply" or not apply:
@@ -4051,8 +4100,12 @@ def stop_bg(cfg, now, apply, found):
         again, _ = bg_stop_candidates(cfg, time.time(), only=short)
         if not again:
             notes.append(f"bg stop: kept {short} {name} (no longer a candidate at stop time)")
+        elif idle_listed and again[0][2].startswith(BG_IDLE_PREFIX):
+            notes.append(f"bg stop: kept {short} {name} (idle working at stop time, and BG_IDLE_WORKING is not apply)")
         elif (rc := run([claude_bin(), "stop", short], 60)[0]) == 0:
             stopped += 1
+            if counts is not None and again[0][2].startswith(BG_IDLE_PREFIX):
+                counts["idle"] = counts.get("idle", 0) + 1
             notes.append(f"bg stop: stopped {short} {name} ({again[0][2]})")
         else:
             notes.append(f"bg stop: could not stop {short} {name} (rc {rc})")
@@ -4065,13 +4118,16 @@ def stop_bg(cfg, now, apply, found):
 ALERTS_FILE = "session-reaper-alerts.json"
 
 
-def path_rows(cfg, apply, seen, bare, bare_closed, bg, bg_stopped, exiting_closed=0):
+def path_rows(cfg, apply, seen, bare, bare_closed, bg, bg_stopped, exiting_closed=0, bg_idle_stopped=0):
     """{path: (mode, candidates, acted)} for this round. IDLE is the base close (every gate passes: a reap);
     EXITING_SHELL is recover_exiting()'s close of the bare shell an unconfirmed `exiting` record left."""
     def mode(key):
         m = cfg.get(key, DEFAULTS.get(key, "off"))
         return m if m != "apply" or apply else "apply (report-only run)"
     closable = [o for s, keep, o in seen if not keep and o != "error"]
+    # BG_IDLE_WORKING stops only through BG_STOP's own stop, so it acts only while both are apply.
+    idle = sum(why.startswith(BG_IDLE_PREFIX) for _, _, why in bg or ())
+    idle_mode = mode("BG_IDLE_WORKING" if cfg.get("BG_STOP", DEFAULTS["BG_STOP"]) == "apply" else "BG_STOP")
     return {
         "IDLE": ("apply" if apply else "report-only", len(closable), sum(o.startswith("reaped") for o in closable)),
         "DONE_GRACE": (mode("DONE_GRACE"), sum(bool(s.get("done_grace_shadow")) for s, _, _ in seen), 0),
@@ -4082,7 +4138,8 @@ def path_rows(cfg, apply, seen, bare, bare_closed, bg, bg_stopped, exiting_close
                          sum(bool(s.get("done_release_close")) and o.startswith("reaped") for s, _, o in seen)),
         "SHADOW_VERDICT": ("report-only", sum(bool(s.get("would_close")) for s, _, _ in seen), 0),
         "BARE_TMUX": (mode("BARE_TMUX"), len(bare or ()), bare_closed),
-        "BG_STOP": (mode("BG_STOP"), len(bg or ()), bg_stopped),
+        "BG_STOP": (mode("BG_STOP"), len(bg or ()) - idle, bg_stopped - bg_idle_stopped),
+        "BG_IDLE_WORKING": (idle_mode, idle, bg_idle_stopped),
         "EXITING_SHELL": ("apply" if apply else "report-only", exiting_closed, exiting_closed),
     }
 
@@ -4387,6 +4444,7 @@ def main(argv=None):
     # counts them, and listed in previews too; only the live policy's own run acts on them, further down.
     bare = bg = bg_alive = tmux_ids = None
     bare_closed = bg_stopped = 0
+    bg_counts = {}
     exiting_closed = sum("bare shell closed" in n for n in stale)
     if not args.only:
         try:
@@ -4404,8 +4462,12 @@ def main(argv=None):
     try:
         if not args.only:  # one round per sweep; a path the sweep did not evaluate says so (evaluation_gaps)
             external = {"BARE_TMUX": (None if bare is None else {sid: name for name, sid, _ in bare}, tmux_ids),
-                        "BG_STOP": (None if bg is None else {short: name for short, name, _ in bg},
-                                    None if bg_alive is None else set(bg_alive))}
+                        "BG_STOP": (None if bg is None else {short: name for short, name, why in bg
+                                                         if not why.startswith(BG_IDLE_PREFIX)},
+                                    None if bg_alive is None else set(bg_alive)),
+                        "BG_IDLE_WORKING": (None if bg is None else {short: name for short, name, why in bg
+                                                                 if why.startswith(BG_IDLE_PREFIX)},
+                                            None if bg_alive is None else set(bg_alive))}
             rounds = shadow_rounds(cfg, args.config, seen, sdir, now, args.idle_minutes is not None, external,
                                    evaluation_gaps(swept, state_on, seen))
     except Exception as e:  # the counter must not stop the report
@@ -4447,7 +4509,7 @@ def main(argv=None):
         notes.append(f"bare tmux: {type(e).__name__}: {e}")
     try:
         if not args.only and cfg.get("BG_STOP", DEFAULTS["BG_STOP"]) != "off":
-            got, bg_stopped = stop_bg(cfg, now, apply and live_run, bg)
+            got, bg_stopped = stop_bg(cfg, now, apply and live_run, bg, bg_counts)
             notes += got
     except Exception as e:  # a background session left running is the state before this pass
         notes.append(f"bg stop: {type(e).__name__}: {e}")
@@ -4456,7 +4518,8 @@ def main(argv=None):
     paths, alerts, due = {}, [], []
     try:
         if not args.only:
-            paths = path_rows(cfg, apply and live_run, seen, bare, bare_closed, bg, bg_stopped, exiting_closed)
+            paths = path_rows(cfg, apply and live_run, seen, bare, bare_closed, bg, bg_stopped, exiting_closed,
+                              bg_counts.get("idle", 0))
             unknown = {}
             alerts, due = round_alerts(cfg, paths, done_alive(seen, cfg, now, unknown), sdir, now, live_run, unknown)
     except Exception as e:  # an alert that could not be judged is reported, never a reason to drop the report

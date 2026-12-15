@@ -832,7 +832,9 @@ the deployed config sets `APPLY=1`.**
   whose job state is done or failed or blocked on a usage limit, with nothing in flight (no
   background task, no queued prompt, tempo not `active`; no `inFlight` field is unknown) and an idle
   REPL session file whose pid and start time still match the roster. A `working`
-  job is never stopped. At `apply` each is judged again from a fresh roster, job state and `ps`, then
+  job is a candidate only under `BG_IDLE_WORKING` (shadow by default, promoted by a pull request only): no
+  process under it and no transcript write for `BG_IDLE_WORKING_MINUTES`; it has its own close-path row and
+  shadow rounds, and is stopped only while both modes are `apply`. At `apply` each is judged again from a fresh roster, job state and `ps`, then
   stopped with `claude stop <short>`, at most `BG_STOP_MAX` a round; a spare is never in the roster
   and never touched. `BARE_TMUX` likewise re-reads tmux right before each close.
 - **Alerts:** a session alive `DONE_ALERT_HOURS` after its `SESSION-DONE` with every claim closed
