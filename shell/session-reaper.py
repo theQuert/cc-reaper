@@ -181,13 +181,20 @@ DEFAULTS = {
     # whose pid and start time match ps, whose name matches BG_STOP_NAMES (comma-separated fnmatch) and none of
     # BG_STOP_NEVER, PROTECT or NEVER_CLOSE, that no `claude attach` holds and that is not pinned, and whose job state is
     # done or failed, or blocked on a usage limit, with nothing in flight (no background task, no queued prompt, tempo not
-    # active) and an idle session file. A `working` job is never stopped, however old its update. At most BG_STOP_MAX a
+    # active) and an idle session file. A `working` job is stopped only by BG_IDLE_WORKING below. At most BG_STOP_MAX a
     # round. Anything unreadable stops nothing.
     "BG_STOP": "shadow",
     # the stranded-step dispatcher's own names: PREFIX `loop #` and HELPERS (skills hooks/stranded-step-dispatcher.py)
     "BG_STOP_NAMES": "loop #*,hannah-pending *,ci-route *,tracker-*,cve-triage *,incident-sre *",
     "BG_STOP_NEVER": "release-owner*",
     "BG_STOP_MAX": "10",
+    # stima-api#13464: a `working` worker (same allowlist, never-list and gates as above, so a job with something in
+    # flight or a busy session file is already kept) with no process under it and no transcript write for
+    # BG_IDLE_WORKING_MINUTES is waiting on nothing: 4 such workers held 1.15 GiB. `shadow` lists `would stop ... idle
+    # working` and stops nothing, `apply` stops it like BG_STOP does (and only while BG_STOP is not off), `off` neither.
+    # Its own mode, never counted toward BG_STOP's promotion.
+    "BG_IDLE_WORKING": "shadow",
+    "BG_IDLE_WORKING_MINUTES": "120",
     # stima-api#12322: a tmux session is `no-agent` only when every pane is certainly empty (dead, or bare shells and
     # `sleep` alone: _pane_empty()), whatever its name. Its first sighting is a row in NO_AGENT_STATE (empty: STATE_DIR/
     # no-agent-sessions.tsv); NO_AGENT_GRACE_HOURS later its claims go through the dead-claim release with a comment
@@ -3984,7 +3991,41 @@ def bg_judge(short, worker, job, table, attach, cfg, now):
         return f"state {state}", ""
     if state == "blocked" and BG_LIMIT_RE.search(f"{job.get('needs') or ''} {job.get('detail') or ''}"):
         return "blocked on a usage limit", ""
-    return "", f"state {state}"  # `working` is never stopped, however old its update (a wait looks the same)
+    if state == "working":
+        return bg_idle_working(pid, worker, sid, table, cfg, now)
+    return "", f"state {state}"
+
+
+BG_IDLE_PREFIX = "idle working "
+
+
+def bg_idle_working(pid, worker, sid, table, cfg, now):
+    """(why, "") for a `working` worker with no live child and no transcript write for BG_IDLE_WORKING_MINUTES, else
+    ("", why kept). Every doubt keeps it (stima-api#13464)."""
+    mode = cfg.get("BG_IDLE_WORKING", DEFAULTS["BG_IDLE_WORKING"])
+    if mode not in ("shadow", "apply"):
+        return "", "state working"
+    try:
+        bound = float(cfg.get("BG_IDLE_WORKING_MINUTES") or DEFAULTS["BG_IDLE_WORKING_MINUTES"])
+    except ValueError:
+        return "", "unknown:idle-bound"
+    if bound <= 0:
+        return "", "unknown:idle-bound"
+    repl = worker.get("replPid")
+    kids = [p for p, _ in descendants(table, pid) if p != repl]
+    if kids:
+        return "", "working:child-process"
+    path = transcript_path(sid) if sid else None
+    try:
+        written = path.stat().st_mtime if path else None
+    except OSError:
+        written = None
+    if written is None:
+        return "", "unknown:transcript"
+    idle = (now - written) / 60
+    if idle < bound:
+        return "", "working:transcript-recent"
+    return f"{BG_IDLE_PREFIX}{idle:.0f} min, no child process, no transcript write for {bound:g} min", ""
 
 
 def read_roster():
@@ -4043,7 +4084,8 @@ def stop_bg(cfg, now, apply, found):
         if i >= cap:
             notes.append(f"bg stop: deferred {short} {name} (per-round cap {cap})")
             continue
-        if mode != "apply" or not apply:
+        idle_only = why.startswith(BG_IDLE_PREFIX) and cfg.get("BG_IDLE_WORKING", DEFAULTS["BG_IDLE_WORKING"]) != "apply"
+        if mode != "apply" or not apply or idle_only:
             notes.append(f"bg stop: would stop {short} {name} ({why})")
             continue
         # `found` was read minutes ago (the sweep and the dead-claim pass ran since): roster, job state and ps are read
@@ -4404,7 +4446,8 @@ def main(argv=None):
     try:
         if not args.only:  # one round per sweep; a path the sweep did not evaluate says so (evaluation_gaps)
             external = {"BARE_TMUX": (None if bare is None else {sid: name for name, sid, _ in bare}, tmux_ids),
-                        "BG_STOP": (None if bg is None else {short: name for short, name, _ in bg},
+                        "BG_STOP": (None if bg is None else {short: name for short, name, why in bg
+                                                         if not why.startswith(BG_IDLE_PREFIX)},
                                     None if bg_alive is None else set(bg_alive))}
             rounds = shadow_rounds(cfg, args.config, seen, sdir, now, args.idle_minutes is not None, external,
                                    evaluation_gaps(swept, state_on, seen))
