@@ -2796,11 +2796,14 @@ _cc_wj_scan_inbound() { # <inventory> <out> [quiet]
   return "$rc"
 }
 
-# Read the links again when the scan is older than CC_WJ_INBOUND_RESCAN_SECS (120): one can have
-# been made since (about 5 s over 117 worktrees warm); a fresher scan is not repeated.
+# Read the links again when the scan is older than CC_WJ_INBOUND_RESCAN_SECS (600): one can have
+# been made since; a fresher scan is not repeated. The scan took about 5 s over 117 worktrees when
+# 120 s was chosen; at 35 s over 168 (2026-12-15, stima-api#13464) the trim phase, which asks before
+# every tree it could trim, spent 73% of its samples in this find and ran out of its budget with 46
+# to 84 trees unexamined. A link made inside the window costs its holder a reinstall of node_modules.
 _cc_wj_inbound_refresh() { # <work dir>
-  local age="${CC_WJ_INBOUND_RESCAN_SECS:-120}"
-  case "$age" in ''|*[!0-9]*) age=120 ;; esac
+  local age="${CC_WJ_INBOUND_RESCAN_SECS:-600}"
+  case "$age" in ''|*[!0-9]*) age=600 ;; esac
   [ $(( $(date +%s) - ${_CC_WJ_INBOUND_AT:-0} )) -lt "$((10#$age))" ] ||
     _cc_wj_scan_inbound "$1/inventory" "$1/inbound" quiet
   return 0

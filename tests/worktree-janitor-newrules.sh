@@ -250,7 +250,7 @@ check "auto --apply keeps a link outside the primary checkout" test -L "$T/wt-li
 # ─── Fail-open gaps in the inbound scan ──────────────────────────────────────
 
 # A link made after the phase's scan protects its target when the trim applies: a scan older than
-# CC_WJ_INBOUND_RESCAN_SECS (120) is read again, as the removal path does.
+# CC_WJ_INBOUND_RESCAN_SECS (600) is read again, as the removal path does.
 mkwt midholder; mkwt midlonely; cache midlonely
 MID_LINK_HOLDER="$T/wt-midholder" MID_LINK_TARGET="$T/wt-midlonely/node_modules" CC_WJ_INBOUND_RESCAN_SECS=0 \
   wj --trim-regenerable --apply > "$T/trim-mid.txt"
