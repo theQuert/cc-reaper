@@ -10,11 +10,12 @@ then verifies the process tree, tmux session, session file and worktree locks ar
 Report-only unless the config sets APPLY=1 or --apply is passed.
 
 Oracle gate (stima-api #7001): a claimed issue whose `delivery_state.py N --brief` says the step is not the session's
-no longer keeps an idle session: reason `oracle:not-mine`, `would-close` in the report under ORACLE_NOT_MINE=shadow
-(the default), a real close under ORACLE_NOT_MINE=apply. Not the session's means one of two oracle shapes, and nothing
+no longer keeps an idle session: reason `oracle:not-mine`, `would-close` in the report under ORACLE_NOT_MINE=shadow,
+a real close under ORACLE_NOT_MINE=apply (the default, stima-api#12453). Not the session's means one of two oracle shapes, and nothing
 else: a stop the session already reported (`  stop: <reason> (reported)`, with a `wake:` line) while the issue has no
 pending or due check-by; or a wait whose check-by the session posted itself (the `--json` claimant is this session and
-the check-by comment is newer than its newest claim) and that is still ahead. Spot-check: the report row names each
+the check-by comment is newer than its newest claim) and that is still ahead. A reply that names `BLOCKED:#N` or asks
+the person a question (done_question()) never ends a claim this way. Spot-check: the report row names each
 claim and its waker; compare with `--brief` of the same issue.
 
 A not-mine close never releases the claim: its issue comment (notmine_comment) has no `Released by` first line, so the
@@ -31,7 +32,7 @@ bare shell of an `exiting` record whose comment never confirms is closed; a slow
 ORACLE_DEADLINE_SECONDS; background `loop #N` sessions have their own path (BG_STOP); every round reports each close
 path's mode and candidates, and alerts when finished sessions stay alive or a shadow path keeps finding candidates.
 
-stima-api#12453: DONE_RELEASE (off | shadow | apply, default shadow; DONE_RELEASE_MINUTES, default 30). A candidate is
+stima-api#12453: DONE_RELEASE (off | shadow | apply, default apply; DONE_RELEASE_MINUTES, default 30). A candidate is
 an interactive session that meets every one of these (done_release_keeps(), done_release_held()):
   1. idle at least DONE_RELEASE_MINUTES, its newest reply written after its last prompt and ending on a `SESSION-DONE:`
      line (`SESSION-STATE: IDLE_NO_WORK` is not one), with no `BLOCKED:#N` in it, and its transcript on disk;
@@ -51,8 +52,8 @@ an interactive session that meets every one of these (done_release_keeps(), done
      OPEN cards in every DONE_RELEASE mode; a due check is an owed step, `owed-step:#N`), and each CLEAR one ended by
      the judgement the conf's ORACLE_NOT_MINE gives it, as decide() itself judges it past IDLE_MINUTES.
 Shadow evaluates exactly what apply runs and records it; apply closes, and the held cards get a not-mine comment, never
-a release, so the dispatcher resumes the session at its check-by. Its clean rounds are counted and reported, and only a
-pull request promotes it (PR_ONLY_SOURCES). The names `anyfast*`, `infra` and `relay-sop-*` are never closed by any path
+a release, so the dispatcher resumes the session at its check-by. Under shadow its clean rounds are counted and reported,
+and only a pull request promotes it (PR_ONLY_SOURCES). The names `anyfast*`, `infra` and `relay-sop-*` are never closed by any path
 and their no-agent tmux sessions never make their cards dead claims (NAME_FLOOR, stima-api#12289). sessions.json carries
 a `done_held` list of the sessions alive past their SESSION-DONE (done_held_rows()).
 """
@@ -124,24 +125,26 @@ DEFAULTS = {
     # issues read closed or merged with no open pull request keeps it, once nothing of its own is open or unknown (the
     # module docstring lists every condition; a `waiting` keep always keeps). The card it holds by comment is
     # commented not-mine and never released, so the dispatcher resumes the session at its check-by. `shadow` reports
-    # `would-close: done release (shadow)`; `apply` closes; `off` neither. Promoted to `apply` by a pull request only.
-    "DONE_RELEASE": "shadow",
+    # `would-close: done release (shadow)`; `apply` (the default) closes; `off` neither. Promoted to `apply` by a pull
+    # request only.
+    "DONE_RELEASE": "apply",
     "DONE_RELEASE_MINUTES": "30",
     # Space- or comma-separated pids: a session whose process tree holds one is kept (`never-kill:<pid>`) and its
     # pane is never killed. The environment variable of the same name wins over this value.
     "CC_NEVER_KILL_PIDS": "70987 4565",
     # stima-api #7001: a claimed issue whose oracle brief says the step is not this session's (a stop it reported, or a
     # wait on a check-by it posted itself; module docstring) does not keep an idle session. `shadow` reports `would-close: oracle:not-mine`
-    # and closes nothing (SCRIPT-SAFE-RULE: run it for three reaper reports, then switch to `apply`); `off` neither.
-    "ORACLE_NOT_MINE": "shadow",
+    # and closes nothing; `apply` (the default, stima-api#12453) closes; `off` neither.
+    "ORACLE_NOT_MINE": "apply",
     # stima-api #7061: where the lock, sessions.json and the shadow round counter live; empty: ~/.cc-reaper/state.
     "STATE_DIR": "",
     # `on`: every sweep judges each session with session_state.py (WORKING, PUSH, WAITING_PERSON, DONE, UNKNOWN), writes
     # sessions.json and lets decide() read it; `off`: neither (the reaper then decides as before #7061).
     "SESSION_STATE": "on",
     # `apply`: a session the state calls DONE, kept only by STATE_SOFT reasons and passing every existing gate
-    # (state_gates()), closes; `shadow`: a `would-close: state DONE` row only; `off`: neither. Its own column and counter.
-    "STATE_DONE": "shadow",
+    # (state_gates()), closes (the default, stima-api#12453); `shadow`: a `would-close: state DONE` row only; `off`: neither.
+    # Its own column and counter.
+    "STATE_DONE": "apply",
     # Clean shadow rounds in a row (each evaluated without error, at least 3 distinct sessions over the streak, 25+ min
     # apart, counted only on the live config at APPLY=1) after which the sweep writes `<FLAG>=apply` for that one source
     # (STATE_DONE, DONE_GRACE, BARE_TMUX, BG_STOP) into the live policy, with a line in the report. ORACLE_NOT_MINE is
@@ -185,12 +188,16 @@ DEFAULTS = {
     # whose pid and start time match ps, whose name matches BG_STOP_NAMES (comma-separated fnmatch) and none of
     # BG_STOP_NEVER, PROTECT or NEVER_CLOSE, that no `claude attach` holds and that is not pinned, and whose job state is
     # done or failed, or blocked on a usage limit, with nothing in flight (no background task, no queued prompt, tempo not
-    # active) and an idle session file. A `working` job is stopped only by BG_IDLE_WORKING below. At most BG_STOP_MAX a
-    # round. Anything unreadable stops nothing.
+    # active) and an idle session file. A `working` job, or one with a queued prompt and no task whose transcript has
+    # not changed for BG_IDLE_WORKING_MINUTES, is stopped only by BG_IDLE_WORKING below. At most BG_STOP_MAX a round.
+    # Anything unreadable stops nothing.
     "BG_STOP": "shadow",
     # the stranded-step dispatcher's own names: PREFIX `loop #` and HELPERS (skills hooks/stranded-step-dispatcher.py)
     "BG_STOP_NAMES": "loop #*,hannah-pending *,ci-route *,tracker-*,cve-triage *,incident-sre *",
     "BG_STOP_NEVER": "release-owner*",
+    # stima-api#12453: names judged by BG_IDLE_WORKING alone (comma-separated fnmatch), never stopped for done, failed or a
+    # usage-limit block: a `mac-card #N` session is `done` and idle between turns while it waits for CI or a merge
+    "BG_IDLE_WORKING_NAMES": "mac-card *",
     "BG_STOP_MAX": "10",
     # stima-api#13464: a `working` worker (same allowlist, never-list and gates as above, so a job with something in
     # flight or a busy session file is already kept) with no process under it and no transcript write for
@@ -198,7 +205,7 @@ DEFAULTS = {
     # working` and stops nothing, `apply` stops it like BG_STOP does (and only while BG_STOP is not off), `off` neither.
     # Its own mode, never counted toward BG_STOP's promotion.
     "BG_IDLE_WORKING": "shadow",
-    "BG_IDLE_WORKING_MINUTES": "120",
+    "BG_IDLE_WORKING_MINUTES": "60",
     # stima-api#12322: a tmux session is `no-agent` only when every pane is certainly empty (dead, or bare shells and
     # `sleep` alone: _pane_empty()), whatever its name. Its first sighting is a row in NO_AGENT_STATE (empty: STATE_DIR/
     # no-agent-sessions.tsv); NO_AGENT_GRACE_HOURS later its claims go through the dead-claim release with a comment
@@ -918,7 +925,8 @@ def wait_bound(repo, num, s, mine, cfg, due):
 def claim_class(brief, repo, num, s, at, mine, cfg):
     """classify_claim() plus the not-mine rule: under ORACLE_NOT_MINE=apply an `unknown` claim whose brief names
     another waker is `ended`, recorded in s["oracle_not_mine"][num] for the report and the close log. Never for a
-    NEVER_CLOSE session (the exemption is a separate rule, #7001 non-goals).
+    NEVER_CLOSE session (the exemption is a separate rule, #7001 non-goals), nor for one whose reply names BLOCKED:#N,
+    asks the person a question, or cannot be read (empty, or no transcript).
 
     A stop still keeps the session while the issue has a pending or due check-by (checkby_state() not CLEAR): at a
     stop the dispatcher does not take a due check (delivery_state `_deferred` does not run), so the session is the
@@ -931,6 +939,13 @@ def claim_class(brief, repo, num, s, at, mine, cfg):
         names = [n for n in (s["tmux"], s.get("name")) if n]
         nm = oracle_not_mine(brief)
         if not nm or name_hit(never_patterns(cfg), names):
+            return cls, overdue
+        # stima-api#12453: a reply naming BLOCKED:#N (BLOCKED_RE, as shadow_verdict() reads it for state_gates()) or
+        # asking the person something (done_question(), DONE_RELEASE's `question:`) waits on a person in its own
+        # conversation: the claim stays unknown. So does one with no reply to read (an empty last_text, or no
+        # transcript: DONE_RELEASE's `no-transcript`), where neither check can see a BLOCKED:#N or a question.
+        text = s.get("last_text") or ""
+        if not text.strip() or not transcript_path(s["sid"]) or BLOCKED_RE.search(text) or done_question(s):
             return cls, overdue
         kind, why, due = nm
         if kind == "stop" and checkby_state(repo, num, cfg) != "CLEAR":
@@ -1869,7 +1884,7 @@ def state_keeps(s, cfg, keep, now=None):
     try:
         if not state_column(s) or not keep or any(not k.startswith(STATE_SOFT) for k in keep):
             return keep
-        mode = cfg.get("STATE_DONE", "shadow")
+        mode = cfg.get("STATE_DONE", DEFAULTS["STATE_DONE"])
         if mode not in ("apply", "shadow"):
             return keep
         held = state_gates(s, cfg, keep, now if now is not None else time.time())
@@ -3959,9 +3974,12 @@ def bg_judge(short, worker, job, table, attach, cfg, now):
     if not isinstance(pid, int) or pid not in table or table[pid][1] != start:
         return "", "unknown:pid-or-start-changed"
     name = str(job.get("name") or "")
-    allow = [p.strip() for p in cfg.get("BG_STOP_NAMES", DEFAULTS["BG_STOP_NAMES"]).split(",") if p.strip()]
-    never = [p.strip() for p in cfg.get("BG_STOP_NEVER", DEFAULTS["BG_STOP_NEVER"]).split(",") if p.strip()]
-    if not name or not any(fnmatch.fnmatch(name.lower(), p.lower()) for p in allow):
+    def names(key):
+        return [p.strip() for p in cfg.get(key, DEFAULTS[key]).split(",") if p.strip()]
+    allow, never = names("BG_STOP_NAMES"), names("BG_STOP_NEVER")
+    full = any(fnmatch.fnmatch(name.lower(), p.lower()) for p in allow)
+    # stima-api#12453: a name only BG_IDLE_WORKING_NAMES holds is judged by the idle-working rule alone
+    if not name or not (full or any(fnmatch.fnmatch(name.lower(), p.lower()) for p in names("BG_IDLE_WORKING_NAMES"))):
         return "", "not-allowlisted"
     if any(fnmatch.fnmatch(name.lower(), p.lower()) for p in never) or protected(cfg, name) \
             or never_close({"name": name}, cfg):
@@ -3983,7 +4001,10 @@ def bg_judge(short, worker, job, table, attach, cfg, now):
         busy += ["queued"] if int(job.get("queued") or 0) > 0 else []
     except (TypeError, ValueError):
         return "", "unknown:inFlight"
-    if busy:
+    # stima-api#12453: a queued prompt with no task keeps the job only while its transcript moves; past
+    # BG_IDLE_WORKING_MINUTES it is judged as idle working (2026-12-17 live: `loop #13287 new`, queued 1, 4135 min)
+    stale = bg_idle_working(pid, worker, sid, table, cfg, now)[0] if set(busy) == {"queued"} else ""
+    if busy and not stale:
         return "", "in-flight:" + ",".join(sorted(set(busy)))
     if job.get("tempo") == "active":
         return "", "tempo:active"
@@ -4001,6 +4022,10 @@ def bg_judge(short, worker, job, table, attach, cfg, now):
         if status != "idle":
             return "", f"session-status:{status}"
     state = job.get("state")
+    if stale:
+        return f"{stale}, prompt queued", ""
+    if not full and state != "working":  # between turns such a job is `done` and idle while it waits for CI or a merge
+        return "", f"idle-working-only:state {state}"
     if state in ("done", "failed"):
         return f"state {state}", ""
     if state == "blocked" and BG_LIMIT_RE.search(f"{job.get('needs') or ''} {job.get('detail') or ''}"):
@@ -4146,7 +4171,9 @@ def path_rows(cfg, apply, seen, bare, bare_closed, bg, bg_stopped, exiting_close
         "DONE_GRACE": (mode("DONE_GRACE"), sum(bool(s.get("done_grace_shadow")) for s, _, _ in seen), 0),
         "STATE_DONE": (mode("STATE_DONE"), sum(bool(s.get("state_shadow")) for s, _, _ in seen),
                        sum(bool(s.get("state_close")) and o.startswith("reaped") for s, _, o in seen)),
-        "ORACLE_NOT_MINE": (mode("ORACLE_NOT_MINE"), sum(bool(s.get("oracle_not_mine_shadow")) for s, _, _ in seen), 0),
+        "ORACLE_NOT_MINE": (mode("ORACLE_NOT_MINE"), sum(bool(s.get("oracle_not_mine_shadow")) for s, _, _ in seen),
+                            sum(bool(s.get("oracle_not_mine")) and not s.get("state_close") and not s.get("done_release_close")
+                                and o.startswith("reaped") for s, _, o in seen)),  # close_info()'s `not-mine`
         "DONE_RELEASE": (mode("DONE_RELEASE"), sum(bool(s.get("done_release_shadow")) for s, _, _ in seen),
                          sum(bool(s.get("done_release_close")) and o.startswith("reaped") for s, _, o in seen)),
         "SHADOW_VERDICT": ("report-only", sum(bool(s.get("would_close")) for s, _, _ in seen), 0),

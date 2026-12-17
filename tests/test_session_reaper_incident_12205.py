@@ -235,13 +235,13 @@ class CloseComment(unittest.TestCase):
 # A session with no branch claim that said SESSION-DONE and holds a card by claim comment, with a check-by it posted
 # itself, is not kept by that wait (the not-mine rule of stima-api#7001, applied by held_gate() as claim_class() applies
 # it to a branch claim). Live case: tmux kaka-10669 (b4833d08), done 2026-12-07T13:19Z, holding #11093, own check-by
-# 2026-12-08T06:00Z; the report read `keep | check-by-open, state DONE held: no-claim`. ORACLE_NOT_MINE=shadow reports
+# 2026-12-08T06:00Z; the report read `keep | check-by-open, state DONE held: no-claim`. With DONE_RELEASE=shadow too, ORACLE_NOT_MINE=shadow reports
 # `would-close: oracle:not-mine` and closes nothing; `apply` closes with a not-mine comment and never releases the card.
 HW_SID = "b4833d08-1111-2222-3333-444455556666"
 HW_OTHER = "9f8e7d6c-1111-2222-3333-444455556666"
 HW_NOW = reaper.calendar.timegm((2026, 12, 7, 15, 0, 0, 0, 0, 0))
 HW_CFG = dict(reaper.DEFAULTS, IDLE_MINUTES="60", CHECKBY_REPO=REPO, DISPATCH_FILE="", NEVER_CLOSE="", DONE_GRACE="shadow",
-              PROTECT="", STATE_DONE="shadow")
+              PROTECT="", STATE_DONE="shadow", DONE_RELEASE="shadow")
 HW_DUE = "2026-12-08T06:00:00Z"
 HW_PAST = "2026-12-07T08:00:00Z"
 
@@ -284,7 +284,8 @@ class HeldWait(unittest.TestCase):
              mock.patch.object(reaper, "checkby_state", side_effect=lambda r, n, c: self.fail(f"#{n}: no branch claim")), \
              mock.patch.object(reaper, "issue_state", return_value="OPEN"), \
              mock.patch.object(reaper, "shadow_verdict", return_value={"blocked": []}), \
-             mock.patch.object(reaper, "worktree_state", side_effect=lambda w, c: list(wt)):
+             mock.patch.object(reaper, "worktree_state", side_effect=lambda w, c: list(wt)), \
+             mock.patch.object(reaper, "transcript_path", return_value=Path("/x/t.jsonl")):  # a reply to read (#12453)
             keep = reaper.decide(s, cfg, HW_NOW)
         return keep, s
 
@@ -322,7 +323,7 @@ class HeldWait(unittest.TestCase):
         self.assertIn("session-reaper-notmine:" + HW_SID, body)
         self.assertNotRegex(body, r"(?im)^[ \t*_]*(released|claimed) by\b")
 
-    def test_the_default_mode_closes_nothing(self):
+    def test_shadow_for_both_paths_closes_nothing(self):
         keep, s = self.decide(mode="shadow")
         self.assertTrue(keep)
         self.assertFalse(s["held_cards"])  # nothing is commented on or closed

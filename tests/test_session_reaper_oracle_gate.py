@@ -82,7 +82,8 @@ class Gate(unittest.TestCase):
              mock.patch.object(reaper, "oracle_json", side_effect=js if callable(js) else None,
                                return_value=MINE_JSON if js is None else js), \
              mock.patch.object(reaper, "issue_comments", return_value=list(comments)), \
-             mock.patch.object(reaper, "worktree_state", side_effect=lambda w, c: list(wt)):
+             mock.patch.object(reaper, "worktree_state", side_effect=lambda w, c: list(wt)), \
+             mock.patch.object(reaper, "transcript_path", return_value=Path("/x/t.jsonl")):  # a reply to read (#12453)
             keep = reaper.decide(s, cfg, NOW)
         return keep, s
 

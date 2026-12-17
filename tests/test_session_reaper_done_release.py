@@ -3,7 +3,7 @@
 
 A session that ended its last reply on `SESSION-DONE:`, holds no open claim and has no unsaved or running work was kept
 by `waiting-keyword` or by `check-by-open` on a card it holds by comment, so every close path had no candidate and only
-the `done-alive` alert printed. DONE_RELEASE (off | shadow | apply, default shadow) closes it after DONE_RELEASE_MINUTES
+the `done-alive` alert printed. DONE_RELEASE (off | shadow | apply, default apply) closes it after DONE_RELEASE_MINUTES
 idle once every unknown is ruled out and each open held card is proven its own wait: the held card is commented
 not-mine, never released, so the dispatcher resumes the session at its check-by. Shadow evaluates exactly what apply
 runs, and only a pull request promotes it. The name floor (`anyfast*`, `infra`, `relay-sop-*`) is closed to every path,
@@ -41,7 +41,7 @@ NOW = 1_800_000_000.0  # 2027-01-15T08:00:00Z
 H = 3600
 # the live conf of 2026-12-08: NEVER_CLOSE empty, every other path in shadow
 LIVE = dict(reaper.DEFAULTS, IDLE_MINUTES="60", CHECKBY_REPO=REPO, DISPATCH_FILE="", NEVER_CLOSE="", PROTECT="",
-            DONE_GRACE="shadow", STATE_DONE="shadow", ORACLE_NOT_MINE="shadow")
+            DONE_GRACE="shadow", STATE_DONE="shadow", ORACLE_NOT_MINE="shadow", DONE_RELEASE="shadow")
 APPLY = dict(LIVE, DONE_RELEASE="apply")
 DONE = "SESSION-DONE: #11371 shipped; its check-by wakes a session"
 DUE = "2027-02-01T08:00:00Z"
@@ -222,14 +222,25 @@ class Candidates(unittest.TestCase):
             self.assertEqual(sorted(c[c.index("--search") + 1] for c in w.calls if "--search" in c),
                              ["12990 in:title,body", "7981 in:title,body"])
 
-    def test_the_default_mode_is_shadow_and_the_grace_is_thirty_minutes(self):
-        self.assertEqual(reaper.DEFAULTS["DONE_RELEASE"], "shadow")
+    def test_the_grace_is_thirty_minutes(self):
         self.assertEqual(reaper.DEFAULTS["DONE_RELEASE_MINUTES"], "30")
-        cfg = {k: v for k, v in LIVE.items() if k not in ("DONE_RELEASE", "DONE_RELEASE_MINUTES")}
-        s = session()
-        cfg = dict(reaper.DEFAULTS, **{k: v for k, v in cfg.items() if k not in reaper.DEFAULTS or v != reaper.DEFAULTS[k]})
-        self.assertEqual(decide(s, cfg), ["check-by-open"])
-        self.assertIn("done_release_shadow", s)
+        s = session(idle_min=29.0, text_at=NOW - 29 * 60)
+        self.assertEqual(decide(s, APPLY), ["idle:29<60min"])
+        self.assertEqual(s["done_release_held"], ["grace:29<30min"])
+
+    def test_with_no_conf_line_a_candidate_closes_and_a_held_name_is_kept(self):
+        # stima-api#12453: shadow by default, it never counted a round with a candidate, so it never closed one. Idle
+        # 45 min: past the release's 30, under IDLE_MINUTES, so the not-mine close (also apply by default) is not asked
+        cfg = dict(reaper.load_config(Path("/nonexistent/cc-reaper-test/session-reaper.conf")), DISPATCH_FILE="",
+                   PROTECT="keep-*")
+        s = session(idle_min=45.0, text_at=NOW - 45 * 60)
+        self.assertEqual(decide(s, cfg), [])
+        self.assertEqual((s["done_release_close"]["overrode"], "done_release_shadow" in s), (["idle:45<60min"], False))
+        for name, reason in (("keep-1", "protected"), ("uiux-1", "never-close:uiux-1"), ("infra", "never-close:infra")):
+            with self.subTest(name):
+                s = session(tmux=name, name=name, idle_min=45.0, text_at=NOW - 45 * 60)
+                self.assertIn(reason, decide(s, cfg))
+                self.assertFalse(candidate(s))
 
     def test_off_marks_nothing(self):
         s = session()
@@ -1099,6 +1110,7 @@ class Main(unittest.TestCase):
         self.base = (f"REPORT={self.tmp / 'report.md'}\nCC_NEVER_KILL_PIDS=\nDONE_INBOX=\n"
                      f"REAPED_DIR={self.tmp / 'reaped'}\nCLOSED_LOG={self.tmp / 'closed.md'}\n"
                      "DEAD_CLAIMS=off\nBARE_TMUX=off\nBG_STOP=off\nNEVER_CLOSE=\nPROTECT=\nSTATE_DONE=off\n"
+                     "ORACLE_NOT_MINE=shadow\n"  # idle 180 min: the not-mine close would take the session first
                      f"DISPATCH_FILE=\nCHECKBY_REPO={REPO}\nAPPLY=1\n")
 
     def sessions(self):

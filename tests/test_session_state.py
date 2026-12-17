@@ -592,20 +592,22 @@ class ReaperConsumes(unittest.TestCase):
     def dec(self, s, **cfg):
         return self.decide(s, {"6634": WAIT_AHEAD}, bound=True, **cfg)
 
-    def decide(self, s, briefs=None, checkby="UNKNOWN", bound=False, **cfg):
-        cfg = dict(CFG, **cfg)
+    def decide(self, s, briefs=None, checkby="UNKNOWN", bound=False, base=None, **cfg):
+        # the STATE_DONE column alone: the not-mine close (apply by default, stima-api#12453) would end the claim first
+        cfg = dict(dict(CFG, ORACLE_NOT_MINE="shadow") if base is None else base, **cfg)
         with mock.patch.object(reaper, "oracle_brief", side_effect=lambda r, n, c, now: (briefs or {}).get(str(n))), \
              mock.patch.object(reaper, "worktree_state", side_effect=lambda w, c: list(w.get("problems", []))), \
              mock.patch.object(reaper, "issue_state", return_value="OPEN"), \
              mock.patch.object(reaper, "checkby_state", return_value=checkby), \
              mock.patch.object(reaper, "oracle_claims", return_value=[]), \
-             mock.patch.object(reaper, "wait_bound", return_value=bound):
+             mock.patch.object(reaper, "wait_bound", return_value=bound), \
+             mock.patch.object(reaper, "transcript_path",
+                               side_effect=lambda sid: None if s.get("_no_transcript") else Path("/x/t.jsonl")):
             return reaper.decide(s, cfg, NOW)
 
-    def test_the_state_has_its_own_column_shadow_by_default(self):
-        self.assertEqual(reaper.DEFAULTS["STATE_DONE"], "shadow")
+    def test_the_state_has_its_own_column(self):
         s = self.done()
-        self.assertEqual(self.dec(s), ["issue-unknown:#6634"])
+        self.assertEqual(self.dec(s, STATE_DONE="shadow"), ["issue-unknown:#6634"])
         self.assertEqual(s["state_shadow"], "STATE_DONE")
         self.assertIn("would-close: state DONE (STATE_DONE shadow)", reaper.report_line(dict(s, descendants=0), [], "x"))
         # ORACLE_NOT_MINE=apply does not close on the state: only STATE_DONE does
@@ -618,6 +620,53 @@ class ReaperConsumes(unittest.TestCase):
         s = self.done()
         self.assertEqual(self.dec(s, STATE_DONE="off"), ["issue-unknown:#6634"])
         self.assertNotIn("state_shadow", s)
+
+    def test_with_no_conf_line_the_not_mine_and_the_state_done_paths_close(self):
+        # stima-api#12453: both were shadow by default and no round ever counted (no candidate), so neither ever closed
+        cfg = dict(reaper.load_config(self.tmp / "absent.conf"), PROTECT="keep-*", NEVER_CLOSE="uiux*", DISPATCH_FILE="")
+        s = self.done(state=None)  # ORACLE_NOT_MINE: the claim is a wait on this session's own check-by, still ahead
+        self.assertEqual(self.dec(s, base=cfg), [])
+        self.assertEqual((list(s["oracle_not_mine"]), "oracle_not_mine_shadow" in s), (["6634"], False))
+        # STATE_DONE: the state calls it DONE and an open pull request (a STATE_SOFT keep) is all that is left
+        s = self.done(owned=[wt("a", ["open-pr:theQuert/stima-api#1"])])
+        self.assertEqual(self.dec(s, base=cfg), [])
+        self.assertEqual((s.get("state_close"), "state_shadow" in s), ("STATE_DONE", False))
+        for kw, reason in ((dict(tmux="keep-me"), "protected"), (dict(tmux="uiux-work"), "never-close:uiux-work")):
+            for shape in (dict(state=None), dict(owned=[wt("a", ["open-pr:theQuert/stima-api#1"])])):
+                with self.subTest(reason=reason, shape=list(shape)):
+                    s = self.done(**kw, **shape)
+                    self.assertIn(reason, self.dec(s, base=cfg))
+                    self.assertNotIn("state_close", s)
+
+    def test_a_reply_that_asks_the_person_is_not_closed_as_not_mine(self):
+        # stima-api#12453 C.2: a plain English question carries no WAITING_RE keyword; the not-mine close must not end
+        # a session waiting on the person in its own conversation. A plain statement is still closed (control).
+        for text, keep in (("Leaning to option B over A.\nShould I go with B?", ["issue-unknown:#6634"]),
+                           ("Option B is in place; the check-by wakes me.", [])):
+            with self.subTest(text=text):
+                s = self.done(state=None, last_text=text)
+                self.assertEqual(self.dec(s, base=CFG), keep)
+                self.assertEqual(bool(s.get("oracle_not_mine")), not keep)
+
+    def test_a_session_with_no_readable_reply_is_not_closed_as_not_mine(self):
+        # stima-api#12453 N2: with no reply to read (empty last_text, or no transcript, DONE_RELEASE's `no-transcript`)
+        # neither the BLOCKED:#N nor the question gate can see it, so the claim stays unknown
+        for text, gone, keep in (("", False, ["issue-unknown:#6634"]), ("  \n", False, ["issue-unknown:#6634"]),
+                                 ("Option B is in place; the check-by wakes me.", True, ["issue-unknown:#6634"]),
+                                 ("Option B is in place; the check-by wakes me.", False, [])):
+            with self.subTest(text=text, gone=gone):
+                s = self.done(state=None, last_text=text, _no_transcript=gone)
+                self.assertEqual(self.dec(s, base=CFG), keep)
+                self.assertEqual(bool(s.get("oracle_not_mine")), not keep)
+
+    def test_a_not_mine_close_is_counted_as_acted(self):
+        # the Close paths row printed `acted 0` for ORACLE_NOT_MINE whatever it closed (stima-api#12453: apply by default)
+        s, state = self.done(state=None), self.done(owned=[wt("a", ["open-pr:theQuert/stima-api#1"])])
+        both = dict(ORACLE_NOT_MINE="apply", STATE_DONE="apply")
+        self.assertEqual((self.dec(s, **both), self.dec(state, **both)), ([], []))
+        seen = [(s, [], "reaped, verified"), (state, [], "reaped, verified")]
+        rows = reaper.path_rows(dict(CFG, ORACLE_NOT_MINE="apply", STATE_DONE="apply"), True, seen, [], 0, [], 0)
+        self.assertEqual((rows["ORACLE_NOT_MINE"], rows["STATE_DONE"]), (("apply", 0, 1), ("apply", 0, 1)))
 
     def test_a_claim_less_done_session_is_never_released_by_the_state(self):
         """stima-api #7079: the inbox DONE header was the only release for a claim-less session besides its own
@@ -632,8 +681,11 @@ class ReaperConsumes(unittest.TestCase):
         self.assertFalse(hasattr(reaper, "noclaim_done"))
 
     def test_a_claimed_done_session_closes_only_when_claim_class_ends_every_claim(self):
-        claimed = dict(session(claims=[(REPO, "6634")]), state=self.state(claims=["6634"]))
+        claimed = dict(session(claims=[(REPO, "6634")], last_text="all good"), state=self.state(claims=["6634"]))
         self.assertEqual(self.decide(dict(claimed, state=None), {"6634": WAIT_AHEAD}), ["issue-unknown:#6634"])
+        s = dict(claimed, last_text="")  # stima-api#12453 N2: no reply to read, the state does not release it either
+        self.assertEqual(self.decide(s, {"6634": WAIT_AHEAD}, bound=True, STATE_DONE="apply"), ["issue-unknown:#6634"])
+        self.assertEqual((s["state_held"], s.get("oracle_not_mine")), ("claim #6634: unknown", None))
         s = dict(claimed)  # the wait's check-by is not bound to this session: claim_class() keeps it
         self.assertEqual(self.decide(s, {"6634": WAIT_AHEAD}, STATE_DONE="apply"), ["issue-unknown:#6634"])
         self.assertEqual(s["state_held"], "claim #6634: unknown")
@@ -662,17 +714,25 @@ class ReaperConsumes(unittest.TestCase):
         self.assertTrue(any(k.startswith("waiting") for k in self.dec(s, STATE_DONE="apply")))
 
     def test_existing_gates_hold_under_state_done_apply(self):
-        # stima-api#12453 Q3: a NEVER_CLOSE name is a keep of decide() itself, so the state never reaches its gate
+        # stima-api#12453 Q3: a NEVER_CLOSE name is a keep of decide() itself, so the state never reaches its gate.
+        # Under the defaults (ORACLE_NOT_MINE=apply) a BLOCKED:#N reply keeps its claim unknown, so the state's claim
+        # gate holds it before its own blocked gate is reached.
         cases = {None: (dict(tmux="uiux-work"), ["never-close:uiux-work", "issue-unknown:#6634"]),
-                 "blocked:#7100": (dict(last_text="all good, BLOCKED:#7100 on Leo"), ["issue-unknown:#6634"])}
+                 "claim #6634: unknown": (dict(last_text="all good, BLOCKED:#7100 on Leo"), ["issue-unknown:#6634"])}
         for held, (kw, keep) in cases.items():
             with self.subTest(held):
                 s = self.done(**kw)
-                self.assertEqual(self.dec(s, STATE_DONE="apply", NEVER_CLOSE="uiux*"), keep)
+                self.assertEqual(self.dec(s, base=CFG, STATE_DONE="apply", NEVER_CLOSE="uiux*"), keep)
                 self.assertEqual((s.get("state_held"), "state_close" in s), (held, False))
+                self.assertFalse(s.get("oracle_not_mine"))
+        # a claim ended without the not-mine rule (its issue is closed) still reaches the state's own BLOCKED:#N gate
+        s = self.done(last_text="all good, BLOCKED:#7100 on Leo", owned=[wt("a", ["open-pr:theQuert/stima-api#1"])])
+        self.assertEqual(self.decide(s, {"6634": CLOSED}, base=CFG, STATE_DONE="apply"),
+                         ["open-pr:theQuert/stima-api#1"])
+        self.assertEqual((s.get("state_held"), "state_close" in s), ("blocked:#7100", False))
         # a claimed stop with a wake line closes only once its check-by is CLEAR
         stop = STOP_REPORTED + "\n  wake: a person answers on the issue"
-        claimed = dict(session(claims=[(REPO, "6842")]), state=self.state(claims=["6842"]))
+        claimed = dict(session(claims=[(REPO, "6842")], last_text="all good"), state=self.state(claims=["6842"]))
         s = dict(claimed)
         self.assertEqual(self.decide(s, {"6842": stop}, checkby="OPEN", STATE_DONE="apply"), ["issue-unknown:#6842"])
         self.assertEqual(s["state_held"], "claim #6842: unknown")
@@ -822,7 +882,8 @@ class Main(unittest.TestCase):
         self.live = self.tmp / "session-reaper.conf"
         base = (f"REPORT={self.tmp / 'report.md'}\nCC_NEVER_KILL_PIDS=\nDONE_INBOX=\n"
                 f"REAPED_DIR={self.tmp / 'reaped'}\nCLOSED_LOG={self.tmp / 'closed.md'}\n"
-                "DEAD_CLAIMS=off\nBARE_TMUX=off\n")  # a live config would post to GitHub (#7527) and close the host's tmux
+                "DEAD_CLAIMS=off\nBARE_TMUX=off\n"  # a live config would post to GitHub (#7527) and close the host's tmux
+                "STATE_DONE=shadow\n")  # a shadow path, so a live round has a counter to write (stima-api#12453)
         self.live.write_text(base + "APPLY=1\n")
         self.copy = self.tmp / "copy.conf"
         self.copy.write_text(base + f"APPLY=0\nSTATE_DIR={self.tmp / 'preview'}\n")

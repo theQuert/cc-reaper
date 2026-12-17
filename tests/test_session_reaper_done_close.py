@@ -551,9 +551,9 @@ class BackgroundStop(unittest.TestCase):
         self.assertEqual(judge, [("", "unknown:inFlight")] + [("", "unknown:repl-pid-or-start-changed")] * 2)
 
     # stima-api#13464: a `working` worker with no child process and no transcript write for the bound.
-    def working(self, short, pid, name="loop #50", age_min=300, child=False, **extra):
+    def working(self, short, pid, name="loop #50", age_min=300, child=False, state="working", **extra):
         """A `working` job whose transcript was last written age_min minutes before NOW."""
-        self.job(short, pid, name, "working", tempo="idle", **extra)
+        self.job(short, pid, name, state, tempo="idle", **extra)
         proj = self.d / "projects" / "p"
         proj.mkdir(parents=True, exist_ok=True)
         tr = proj / f"{short}-0000-sid.jsonl"
@@ -596,7 +596,7 @@ class BackgroundStop(unittest.TestCase):
         self.idle_cfg()
         self.working("f0000001", 601, child=True)  # a live child process
         self.working("f0000002", 602, age_min=5)  # a recent transcript write
-        self.working("f0000003", 603, age_min=119)  # under the bound
+        self.working("f0000003", 603, age_min=59)  # under the bound
         self.working("f0000004", 604, name="release-owner #11")  # BG_STOP_NEVER (and not allowlisted)
         self.working("f0000005", 605, name="loop #51")
         os.remove(self.d / "projects" / "p" / "f0000005-0000-sid.jsonl")  # no transcript: unknown
@@ -607,6 +607,89 @@ class BackgroundStop(unittest.TestCase):
         self.assertEqual(why, {"f0000001": "working:child-process", "f0000002": "working:transcript-recent",
                                "f0000003": "working:transcript-recent", "f0000004": "not-allowlisted",
                                "f0000005": "unknown:transcript"})
+
+    def test_the_default_idle_bound_is_sixty_minutes(self):
+        # stima-api#12453: at 120 minutes an idle worker held its memory two hours
+        self.idle_cfg()
+        self.assertEqual(self.cfg["BG_IDLE_WORKING_MINUTES"], reaper.DEFAULTS["BG_IDLE_WORKING_MINUTES"])
+        self.working("f0000001", 601, age_min=90)
+        self.working("f0000002", 602, age_min=50)
+        found, _ = self.candidates()
+        self.assertEqual([(s, w) for s, _, w in found],
+                         [("f0000001", "idle working 90 min, no child process, no transcript write for 60 min")])
+
+    def test_a_queued_prompt_keeps_a_job_only_while_its_transcript_moves(self):
+        # stima-api#12453, 2026-12-17 live: `loop #13287 new`, working, tempo idle, inFlight tasks 0 queued 1, its
+        # transcript 4135 min old, was kept for good by `in-flight:queued`
+        self.idle_cfg()
+        queued = dict(self.IDLE, queued=1)
+        self.working("f0000001", 601, name="loop #13287 new", age_min=4135, inFlight=queued)
+        self.working("f0000002", 602, name="loop #13288 new", age_min=10, inFlight=queued)  # the transcript moves
+        self.working("f0000003", 603, name="loop #13289 new", age_min=4135, inFlight=dict(queued, tasks=1))  # a task
+        self.working("f0000004", 604, name="loop #13290 new", age_min=4135, inFlight=queued, child=True)
+        self.working("f0000005", 605, name="release-owner #11", age_min=4135, inFlight=queued)
+        # a `done` job whose queued prompt went stale is idle working too, never a `state done` stop
+        self.working("f0000006", 606, name="loop #13291 new", age_min=4135, inFlight=queued, state="done")
+        why = {s: reaper.bg_judge(s, self.workers[s], reaper.read_job(self.cfg, s), self.table, set(), self.cfg, NOW)
+               for s in self.workers}
+        stale = ("idle working 4135 min, no child process, no transcript write for 60 min, prompt queued", "")
+        self.assertEqual(why, {"f0000001": stale, "f0000002": ("", "in-flight:queued"),
+                               "f0000003": ("", "in-flight:queued,tasks"), "f0000004": ("", "in-flight:queued"),
+                               "f0000005": ("", "not-allowlisted"), "f0000006": stale})
+        never = dict(self.cfg, BG_STOP_NAMES="*")  # BG_STOP_NEVER holds release-owner* whatever the allowlist says
+        self.assertEqual(reaper.bg_judge("f0000005", self.workers["f0000005"], reaper.read_job(never, "f0000005"),
+                                         self.table, set(), never, NOW), ("", "protected"))
+        found, _ = self.candidates()
+        self.assertEqual([s for s, _, _ in found], ["f0000001", "f0000006"])
+        claude = reaper.claude_bin()
+        with mock.patch.object(reaper, "run", return_value=(0, "")) as run, \
+             mock.patch.object(reaper, "ps_table", return_value=self.table), \
+             mock.patch.object(reaper.time, "time", return_value=NOW):  # re-judged at stop time
+            notes, n = reaper.stop_bg(dict(self.cfg, BG_STOP="apply"), NOW, True, found)  # BG_IDLE_WORKING=shadow
+            self.assertEqual((n, run.call_count), (0, 0))
+            self.assertEqual([x.split(" (")[0] for x in notes], ["bg stop: would stop f0000001 loop #13287 new",
+                                                                 "bg stop: would stop f0000006 loop #13291 new"])
+            notes, n = reaper.stop_bg(dict(self.cfg, BG_STOP="apply", BG_IDLE_WORKING="apply"), NOW, True, found)
+            run_never = reaper.stop_bg(dict(never, BG_STOP="apply", BG_IDLE_WORKING="apply"), NOW, True,
+                                       [("f0000005", "release-owner #11", stale[0])])
+        self.assertEqual(n, 2)
+        self.assertEqual([c.args[0] for c in run.call_args_list],
+                         [[claude, "stop", "f0000001"], [claude, "stop", "f0000006"]])
+        self.assertEqual(run_never, (["bg stop: kept f0000005 release-owner #11 (no longer a candidate at stop time)"], 0))
+
+    def test_a_mac_card_job_is_judged_only_by_the_idle_working_rule(self):
+        # stima-api#12453, 2026-12-17 live: `mac-card #2378`, working, tempo idle, tasks 0 queued 0, transcript 361 min,
+        # no child process, was `not-allowlisted`. Between turns a mac-card job is `done` and idle (it waits for CI or a
+        # merge), so done, failed and a usage-limit block never stop one.
+        self.idle_cfg()
+        limit = "rate limited — wait and retry · You've hit your weekly limit · resets 2am"
+        self.working("m0000001", 701, name="mac-card #2378", age_min=361)
+        self.working("m0000002", 702, name="mac-card #2379", age_min=361, state="done")
+        self.working("m0000003", 703, name="mac-card #2380", age_min=361, state="failed")
+        self.working("m0000004", 704, name="mac-card #2381", age_min=361, state="blocked", needs=limit)
+        self.working("m0000005", 705, name="mac-card #2382", age_min=361, child=True)
+        self.working("m0000006", 706, name="mac-card #2383", age_min=10)
+        self.working("m0000007", 707, name="fix the login page", age_min=361)  # neither list
+        why = {s: reaper.bg_judge(s, self.workers[s], reaper.read_job(self.cfg, s), self.table, set(), self.cfg, NOW)
+               for s in self.workers}
+        self.assertEqual(why, {
+            "m0000001": ("idle working 361 min, no child process, no transcript write for 60 min", ""),
+            "m0000002": ("", "idle-working-only:state done"), "m0000003": ("", "idle-working-only:state failed"),
+            "m0000004": ("", "idle-working-only:state blocked"), "m0000005": ("", "working:child-process"),
+            "m0000006": ("", "working:transcript-recent"), "m0000007": ("", "not-allowlisted")})
+        found, _ = self.candidates()
+        self.assertEqual([s for s, _, _ in found], ["m0000001"])
+        claude = reaper.claude_bin()
+        with mock.patch.object(reaper, "run", return_value=(0, "")) as run, \
+             mock.patch.object(reaper, "ps_table", return_value=self.table), \
+             mock.patch.object(reaper.time, "time", return_value=NOW):  # re-judged at stop time
+            notes, n = reaper.stop_bg(dict(self.cfg, BG_STOP="apply"), NOW, True, found)  # BG_IDLE_WORKING=shadow
+            self.assertEqual((n, run.call_count), (0, 0))
+            self.assertTrue(notes[0].startswith("bg stop: would stop m0000001 mac-card #2378 (idle working 361 min"), notes)
+            both = dict(self.cfg, BG_STOP="apply", BG_IDLE_WORKING="apply")
+            notes, n = reaper.stop_bg(both, NOW, True, reaper.bg_stop_candidates(both, NOW, self.table)[0])
+        self.assertEqual(n, 1)
+        self.assertEqual([c.args[0] for c in run.call_args_list], [[claude, "stop", "m0000001"]])
 
     def test_a_never_listed_name_is_kept_even_when_allowlisted(self):
         self.idle_cfg(BG_STOP_NAMES="*")

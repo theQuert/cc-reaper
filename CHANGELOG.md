@@ -29,6 +29,21 @@
   holder. The 7 day bound and the holder checks are unchanged.
 
 ### Changed
+- **`session-reaper.py`: `ORACLE_NOT_MINE`, `STATE_DONE` and `DONE_RELEASE` are `apply` by default (stima-api#12453).**
+  In shadow none of them ever closed a session: `ORACLE_NOT_MINE` and `DONE_RELEASE` are pull-request-only sources that
+  clean rounds never promote, and `STATE_DONE`'s live counter showed streaks of 273 to 470 rounds that verified none. A
+  conf line `<FLAG>=shadow` or `off` still wins. To stop the close of a done session whose only keep is its own check-by wait, set
+  both `ORACLE_NOT_MINE=shadow` and `DONE_RELEASE=shadow`: DONE_RELEASE judges an open held card by the not-mine rule
+  whatever ORACLE_NOT_MINE says. The Close paths row of `ORACLE_NOT_MINE` now counts its closes as
+  acted. A reply that names `BLOCKED:#N` or asks the person a question (a line ending on `?`, the `question:` gate of
+  `DONE_RELEASE`), and a session with no reply to read (empty, or no transcript), never has its claim ended as not-mine
+  or released by `STATE_DONE`. Known limit: uncommitted or unpushed work is checked only in the worktrees a session owns
+  (its marker or its cwd), never in a shared primary checkout it may have worked in.
+- **`session-reaper.py`: background workers that sit idle are judged (stima-api#12453).** `BG_IDLE_WORKING_MINUTES` is
+  60 (was 120); a job whose only work in flight is a queued prompt is kept while its transcript moves and is an
+  `idle working` candidate past the bound (`loop #13287 new` sat 4135 min on `in-flight:queued`); the new
+  `BG_IDLE_WORKING_NAMES` (default `mac-card *`) names jobs judged by `BG_IDLE_WORKING` alone, never stopped for done,
+  failed or a usage-limit block. `BG_IDLE_WORKING` stays `shadow`.
 - **`docs/host-memory.md`: the host is not restarted.** The "When to restart" section recommended a restart at wired
   12 GB or `kzone` 10 million; the founder ruled on 2026-11-20 that the Mac mini stays online, so the section now says
   what to do at that number instead (move work to InstaBox, stop the launch paths that grow the zone).
