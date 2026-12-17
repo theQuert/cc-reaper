@@ -241,7 +241,7 @@ HW_SID = "b4833d08-1111-2222-3333-444455556666"
 HW_OTHER = "9f8e7d6c-1111-2222-3333-444455556666"
 HW_NOW = reaper.calendar.timegm((2026, 12, 7, 15, 0, 0, 0, 0, 0))
 HW_CFG = dict(reaper.DEFAULTS, IDLE_MINUTES="60", CHECKBY_REPO=REPO, DISPATCH_FILE="", NEVER_CLOSE="", DONE_GRACE="shadow",
-              PROTECT="", STATE_DONE="shadow")
+              PROTECT="", STATE_DONE="shadow", DONE_RELEASE="shadow")
 HW_DUE = "2026-12-08T06:00:00Z"
 HW_PAST = "2026-12-07T08:00:00Z"
 
@@ -284,7 +284,8 @@ class HeldWait(unittest.TestCase):
              mock.patch.object(reaper, "checkby_state", side_effect=lambda r, n, c: self.fail(f"#{n}: no branch claim")), \
              mock.patch.object(reaper, "issue_state", return_value="OPEN"), \
              mock.patch.object(reaper, "shadow_verdict", return_value={"blocked": []}), \
-             mock.patch.object(reaper, "worktree_state", side_effect=lambda w, c: list(wt)):
+             mock.patch.object(reaper, "worktree_state", side_effect=lambda w, c: list(wt)), \
+             mock.patch.object(reaper, "transcript_path", return_value=Path("/x/t.jsonl")):  # a reply to read (#12453)
             keep = reaper.decide(s, cfg, HW_NOW)
         return keep, s
 

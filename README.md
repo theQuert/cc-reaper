@@ -817,8 +817,9 @@ the deployed config sets `APPLY=1`.**
   reports. Each shadow path is promoted to `apply` by its own clean-round counter
   (`SHADOW_CLEAN_ROUNDS`): a round counts for a path that was evaluated without error, with candidates or
   without, and a streak must have verified at least 3 distinct sessions, so quiet rounds alone never promote.
-  `ORACLE_NOT_MINE` is the exception: it is counted and reported the same way, and promoted by a pull request only,
-  because its candidate stays idle until its check-by by design, so a clean streak verifies nothing. A path
+  `ORACLE_NOT_MINE` is the exception: under `shadow` it is counted and reported the same way, and promoted by a pull
+  request only, because its candidate stays idle until its check-by by design, so a clean streak verifies nothing.
+  `ORACLE_NOT_MINE`, `STATE_DONE` and `DONE_RELEASE` are `apply` by default (stima-api#12453), so they count no round. A path
   the round did not evaluate (the sweep aborted, a session went unjudged, an error in that path) counts nothing and
   resets nothing; `BARE_TMUX` and `BG_STOP` read their own candidates and count even when the sweep aborted.
 - **A sweep stays inside its budget:** the transcript scan keeps, per transcript, what it found and where it stopped
@@ -832,8 +833,10 @@ the deployed config sets `APPLY=1`.**
   whose job state is done or failed or blocked on a usage limit, with nothing in flight (no
   background task, no queued prompt, tempo not `active`; no `inFlight` field is unknown) and an idle
   REPL session file whose pid and start time still match the roster. A `working`
-  job is a candidate only under `BG_IDLE_WORKING` (shadow by default, promoted by a pull request only): no
-  process under it and no transcript write for `BG_IDLE_WORKING_MINUTES`; it has its own close-path row and
+  job, or one whose only work in flight is a queued prompt, is a candidate only under `BG_IDLE_WORKING` (shadow by
+  default, promoted by a pull request only): no process under it and no transcript write for
+  `BG_IDLE_WORKING_MINUTES` (60); a name `BG_IDLE_WORKING_NAMES` holds (`mac-card *`) is judged by this rule alone,
+  never stopped for done, failed or a usage-limit block; it has its own close-path row and
   shadow rounds, and is stopped only while both modes are `apply`. At `apply` each is judged again from a fresh roster, job state and `ps`, then
   stopped with `claude stop <short>`, at most `BG_STOP_MAX` a round; a spare is never in the roster
   and never touched. `BARE_TMUX` likewise re-reads tmux right before each close.
