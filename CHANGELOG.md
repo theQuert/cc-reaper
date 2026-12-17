@@ -32,7 +32,9 @@
 - **`session-reaper.py`: `ORACLE_NOT_MINE`, `STATE_DONE` and `DONE_RELEASE` are `apply` by default (stima-api#12453).**
   In shadow none of them ever closed a session: `ORACLE_NOT_MINE` and `DONE_RELEASE` are pull-request-only sources that
   clean rounds never promote, and `STATE_DONE`'s live counter showed streaks of 273 to 470 rounds that verified none. A
-  conf line `<FLAG>=shadow` or `off` still wins. The Close paths row of `ORACLE_NOT_MINE` now counts its closes as
+  conf line `<FLAG>=shadow` or `off` still wins. To stop the close of a done session whose only keep is its own check-by wait, set
+  both `ORACLE_NOT_MINE=shadow` and `DONE_RELEASE=shadow`: DONE_RELEASE judges an open held card by the not-mine rule
+  whatever ORACLE_NOT_MINE says. The Close paths row of `ORACLE_NOT_MINE` now counts its closes as
   acted. A reply that names `BLOCKED:#N` or asks the person a question (a line ending on `?`, the `question:` gate of
   `DONE_RELEASE`), and a session with no reply to read (empty, or no transcript), never has its claim ended as not-mine
   or released by `STATE_DONE`. Known limit: uncommitted or unpushed work is checked only in the worktrees a session owns
