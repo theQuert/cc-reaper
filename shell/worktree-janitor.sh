@@ -5013,7 +5013,8 @@ _cc_wj_wip_fail_put() {
     if [ -r "$file" ]; then
       while IFS="$tab" read -r rp rh re rw; do
         [ "$rp" != "$1" ] || continue
-        case "$re" in ''|*[!0-9]*) continue ;; esac
+        case "$re" in ''|0*|*[!0-9]*) continue ;; esac
+        [ "${#re}" -le 12 ] || continue
         [ -n "$rh" ] && [ -n "$rw" ] && [ -d "$rp" ] || continue
         printf '%s\t%s\t%s\t%s\n' "$rp" "$rh" "$re" "$rw"
       done < "$file"
@@ -5027,7 +5028,7 @@ _cc_wj_wip_fail_put() {
 _cc_wj_wip_fail_get() { # <worktree> <HEAD>
   local row
   row="$(cat "$(_cc_wj_wip_fail_file)" 2>/dev/null | CC_WJ_P="$1" CC_WJ_H="$2" LC_ALL=C awk -F'\t' \
-    'NF == 4 && $3 ~ /^[0-9]+$/ && $1 == ENVIRON["CC_WJ_P"] && $2 == ENVIRON["CC_WJ_H"] { print $3 "\t" $4; exit }')"
+    'NF == 4 && $3 ~ /^[1-9][0-9]*$/ && length($3) <= 12 && $1 == ENVIRON["CC_WJ_P"] && $2 == ENVIRON["CC_WJ_H"] { print $3 "\t" $4; exit }')"
   [ -n "$row" ] || return 1
   printf '%s\n' "$row"
 }
@@ -5052,14 +5053,14 @@ _cc_wj_wip_send() { # <repo> <worktree> <ref>
   commit="$(GIT_AUTHOR_NAME=cc-reaper GIT_COMMITTER_NAME=cc-reaper \
             GIT_AUTHOR_EMAIL=cc-reaper@localhost GIT_COMMITTER_EMAIL=cc-reaper@localhost \
             git -C "$wt" commit-tree "$tree" -p "$head" -m "wip: $(basename "$wt") before reclaim" 2>/dev/null)" || return 1
-  errf="$(mktemp "${TMPDIR:-/tmp}/cc-wj-wip-push.XXXXXX" 2>/dev/null)" || errf=/dev/null
+  errf="$(mktemp "${work:-${TMPDIR:-/tmp}}/cc-wj-wip-push.XXXXXX" 2>/dev/null)" || errf=/dev/null
   GIT_TERMINAL_PROMPT=0 _cc_wj_with_timeout "$t" git -C "$repo" push -q --no-progress origin "$commit:$ref" >/dev/null 2>"$errf"
   rc=$?
   if [ "$rc" -ne 0 ]; then
     if [ "$rc" -eq 124 ]; then
       _CC_WJ_WIP_WHY="push: timeout after ${t}s"
     else
-      msg="$(head -n 1 "$errf" 2>/dev/null | tr '\t' ' ' | sed -E 's#[A-Za-z][A-Za-z0-9+.-]*://[^[:space:]]*#<url>#g; s/(token|Token|TOKEN|password|Password|PASSWORD|secret|Secret|SECRET|authorization|Authorization|bearer|Bearer|key|Key|KEY)[=: ]+[^[:space:]]+/\1=<removed>/g; s/(ghp|gho|ghs|github_pat|glpat|xox[abp])[-_A-Za-z0-9]{6,}/<removed>/g' | cut -c1-160)"
+      msg="$(head -n 1 "$errf" 2>/dev/null | tr '\t' ' ' | sed -E 's#[A-Za-z][A-Za-z0-9+.-]*://[^[:space:]]*#<url>#g; s/(Authorization|authorization|AUTHORIZATION)[=:] *[^[:space:]]+( +[^[:space:]]+)?/Authorization=<removed>/g; s/(Bearer|bearer) +[^[:space:]]+/Bearer <removed>/g; s/(token|Token|TOKEN|password|Password|PASSWORD|secret|Secret|SECRET|authorization|Authorization|bearer|Bearer|key|Key|KEY)[=: ]+[^[:space:]]+/\1=<removed>/g; s/(ghp|gho|ghs|ghu|ghr|github_pat|glpat|xox[abp])[-_A-Za-z0-9]{6,}/<removed>/g' | cut -c1-160)"
       _CC_WJ_WIP_WHY="push: refused: ${msg:-no message} (exit $rc)"
     fi
     [ "$errf" = /dev/null ] || rm -f "${errf:?}"
@@ -6241,7 +6242,7 @@ DEFERRED_LINE
                   wf_head=""; wf_row=""
                   if [ "$wip_retry" -gt 0 ] && wf_head="$(git -C "$wt_path" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null)" &&
                      wf_row="$(_cc_wj_wip_fail_get "$wt_path" "$wf_head")"; then
-                    wf_age=$(( $(date +%s) - ${wf_row%%$'\t'*} ))
+                    wf_age=$(( $(date +%s) - 10#${wf_row%%$'\t'*} ))
                     if [ "$wf_age" -ge 0 ] && [ "$wf_age" -lt $((wip_retry * 3600)) ]; then
                       wip_note="wip send failed $((wf_age / 3600)) h ago (${wf_row#*$'\t'}); retried after $wip_retry h or a new commit"
                     fi
@@ -6673,7 +6674,9 @@ KEEP
       # kept for exactly that reason; shadow logs what it would do, and the classification stays.
       abandon=no; ab_note=""
       [ "$LSOF_OK/${ACTIVE_OK:-}" = yes/yes ] || ab_blind=1
-      if [ "$ab_run" = yes ] && ab_days="$(_cc_wj_abandon_days)"; then
+      # Not asked of a tree held back only by a remembered wip failure: before the memory it was
+      # REMOVABLE(wip-pushed) and never reached this rule, and the memory must not hand it to it.
+      if [ "$ab_run" = yes ] && [ -z "$wip_note" ] && ab_days="$(_cc_wj_abandon_days)"; then
         case "$classification" in
           'KEEP(unlanded)'|KEEP\(unrebuildable=*\))
             ab_plan="$work/abandon-plan"; rm -rf "${ab_plan:?}"; mkdir -p "$ab_plan"

@@ -27,7 +27,7 @@
   and the failure is recorded (path, HEAD, epoch, why; one row per tree, `<state dir>/wip-send-failed.tsv`). A tree with a
   record for its current HEAD younger than `CC_WJ_WIP_RETRY_HOURS` (default 24; 0 turns it off) is not a wip candidate: it keeps as
   the dirty tree it is, prints `wip send failed N h ago (<why>); retried after M h or a new commit`, and skips the recheck. An
-  unreadable or malformed record file is no record (the send is tried). It can only keep a tree that would have been tried.
+  unreadable or malformed record file is no record (the send is tried). Such a tree is also not offered to `abandon-archive` (shadow or auto): it only skips the send, so it can never be removed or archived by this change; a record epoch that is not a canonical positive decimal is no record.
   Tests: `tests/worktree-janitor-wip-retry.sh`.
 - **`wip-backup.sh`: a vanished worktree or file during the snapshot counted as a failure (stima-api #6207).**
   The race between `ls-files` and `add` made a run log `add failed` / `FAIL snapshot` and exit 1 (seen 2026-11-20 and

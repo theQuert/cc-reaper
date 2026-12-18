@@ -80,7 +80,7 @@ mkwt uc                            # clean, never pushed: kept, but it pays the 
 mkwt wf push
 echo edited >> "$T/wt-wf/wf.txt"
 WFPATH="$(phys "$T/wt-wf")"; WIPFAIL="$T/state/wip-send-failed.tsv"; PUSHES="$T/wip-pushes"; : > "$PUSHES"
-printf '#!/bin/sh\nwhile read old new ref; do case "$ref" in refs/wip/*) echo x >> "%s"; echo "denied by https://user:s3cret@example.com/x?token=abc123 policy" >&2; exit 1 ;; esac; done\n' "$PUSHES" > "$ORIGIN/hooks/pre-receive"
+printf '#!/bin/sh\nwhile read old new ref; do case "$ref" in refs/wip/*) echo x >> "%s"; echo "denied by https://user:s3cret@example.com/x?token=abc123 policy Authorization: Bearer zzbearer99 ghu_AAAAAA1111 ghr_BBBBBB2222" >&2; exit 1 ;; esac; done\n' "$PUSHES" > "$ORIGIN/hooks/pre-receive"
 chmod +x "$ORIGIN/hooks/pre-receive"
 pushes() { wc -l < "$PUSHES" | tr -d ' '; }
 htrees() { grep 'removal phase steps' "$CC_WJ_LOG" | tail -1 | sed -n 's/.* holders_trees=\([0-9]*\)$/\1/p'; }
@@ -95,6 +95,7 @@ check "the kept line names the failed step" has "$T/wf-1.txt" "WIP-SEND-FAILED $
 check "the log carries it" has "$CC_WJ_LOG" "WIP-SEND-FAILED $WFPATH: push"
 check "a refusal says so and gives git's first line" has "$T/wf-1.txt" 'push: refused: .*denied by'
 refute "no URL credential or token reaches the line" grep -Eq 's3cret|abc123|user:' "$T/wf-1.txt"
+refute "nor an Authorization token or a ghu_/ghr_ token" grep -Eq 'zzbearer99|ghu_AAAAAA|ghr_BBBBBB' "$T/wf-1.txt"
 check "the record holds path, HEAD, epoch, why" \
   bash -c 'awk -F"\t" -v p="$1" -v h="$2" "NF == 4 && \$1 == p && \$2 == h && \$3 ~ /^[0-9]+\$/ && \$4 ~ /^push/ { ok = 1 } END { exit !ok }" "$3"' _ "$WFPATH" "$(G -C "$T/wt-wf" rev-parse HEAD)" "$WIPFAIL"
 check "one push was tried" test "$(pushes)" = 1
@@ -138,6 +139,42 @@ wf_run 7
 check "once origin accepts, the retry succeeds and removes the tree" test ! -d "$T/wt-wf"
 check "the wip ref exists" test "$(wip_of wf | grep -c .)" = 1
 check "the record is gone" bash -c '! grep -q "$2" "$1" 2>/dev/null' _ "$WIPFAIL" "$WFPATH"
+
+# ─── The abandon rule never frees a tree whose send is only being remembered ──
+# Before the memory this tree was REMOVABLE(wip-pushed) and so never asked of abandon-archive; as a
+# remembered failure it must stay out of the judge too, in shadow and in auto mode.
+mv "$T/pre-receive.off" "$ORIGIN/hooks/pre-receive"
+OLDSTAMP="$(python3 -c 'import time; print(time.strftime("%Y%m%d%H%M", time.localtime(time.time() - 864000)))')"
+OLDWHEN="@$(python3 -c 'import time; print(int(time.time() - 864000))') +0000"
+G -C "$PRIMARY" worktree add -q -b wa "$T/wt-wa" main
+echo wa > "$T/wt-wa/wa.txt"; G -C "$T/wt-wa" add wa.txt
+GIT_AUTHOR_DATE="$OLDWHEN" GIT_COMMITTER_DATE="$OLDWHEN" G -C "$T/wt-wa" commit -qm "work on wa"
+G -C "$T/wt-wa" push -q origin wa; echo edited >> "$T/wt-wa/wa.txt"
+find "$T/wt-wa" "$(git -C "$T/wt-wa" rev-parse --absolute-git-dir)" -exec touch -h -t "$OLDSTAMP" {} +
+WAPATH="$(phys "$T/wt-wa")"
+ab_run() { rm -f "${T:?}/state/abandon-pass"; PATH="$STUBS:$PATH" CC_WJ_ABANDON_DAYS=7 CC_WJ_ARCHIVE_DIR="$T/archive" "$@"; }
+P0="$(pushes)"
+ab_run wj --apply > "$T/wa-1.txt"
+check "abandon: the first run sends once and keeps the old tree" bash -c '[ "$(wc -l < "$1" | tr -d " ")" = "$2" ] && [ -d "$3" ]' _ "$PUSHES" "$((P0 + 1))" "$T/wt-wa"
+ab_run wj --apply > "$T/wa-2.txt"
+check "abandon, shadow: run 2 keeps it, remembered" bash -c '[ -d "$1" ] && grep -q "wip send failed" "$2"' _ "$T/wt-wa" "$T/wa-2.txt"
+refute "abandon, shadow: no WOULD-ARCHIVE-RECLAIM line for it" grep -q "WOULD-ARCHIVE-RECLAIM.*wt-wa" "$T/wa-2.txt" "$CC_WJ_LOG"
+
+# An epoch with a leading zero that holds an 8 or 9 is octal to $(( )): it is no record.
+awk -F'\t' -v OFS='\t' '{ $3 = "09"; print }' "$WIPFAIL" > "$WIPFAIL.new" && mv "$WIPFAIL.new" "$WIPFAIL"
+P1="$(pushes)"
+ab_run wj --apply > "$T/wa-3.txt"; wa3_rc=$?
+check "octal epoch: the run finishes and prints no base error" bash -c '[ "$1" = 0 ] && ! grep -q "value too great" "$2" && grep -q "^Summary" "$2"' _ "$wa3_rc" "$T/wa-3.txt"
+check "octal epoch: the send is tried again" test "$(pushes)" = "$((P1 + 1))"
+check "octal epoch: the row is replaced by a canonical one" \
+  bash -c 'awk -F"\t" -v p="$2" "\$1 == p && \$3 ~ /^[1-9][0-9]*\$/ { ok = 1 } END { exit !ok }" "$1"' _ "$WIPFAIL" "$WAPATH"
+
+ab_run env CC_WJ_PROMOTED_RULES=abandon-archive PATH="$STUBS:$PATH" bash "$WJ" --repo "$PRIMARY" --apply > "$T/wa-4.txt" 2>&1
+ab_run env CC_WJ_PROMOTED_RULES=abandon-archive PATH="$STUBS:$PATH" bash "$WJ" --repo "$PRIMARY" --apply > "$T/wa-5.txt" 2>&1
+check "abandon, auto: the tree is still there after two runs" test -d "$T/wt-wa"
+refute "abandon, auto: never REMOVABLE(abandoned) nor archived, then removed" grep -Eq 'REMOVABLE\(abandoned\)|archived, then removed' "$T/wa-4.txt" "$T/wa-5.txt"
+check "abandon, auto: the run said why it kept it" has "$T/wa-5.txt" 'wip send failed'
+refute "abandon, auto: no archive was written" bash -c '[ -n "$(find "$1" -mindepth 1 2>/dev/null | head -1)" ]' _ "$T/archive"
 
 echo
 if [ "$failures" -eq 0 ]; then echo "worktree-janitor-wip-retry: all passed"; else echo "worktree-janitor-wip-retry: $failures failed"; fi

@@ -145,8 +145,9 @@ Things that are easy to get wrong:
   tree's current HEAD is younger than `CC_WJ_WIP_RETRY_HOURS` (default 24; `0` turns it off) the tree is not a wip
   candidate: it stays the dirty `KEEP(unrebuildable=N)` tree, prints `wip send failed N h ago (<why>); retried after M h
   or a new commit`, and does not reach the pre-removal recheck. A new commit or the end of the window tries the send
-  again. An unreadable or malformed state file is no record: the send is tried, and nothing is removed that would
-  otherwise be kept.
+  again. An unreadable or malformed state file (or a row whose epoch is not a canonical positive decimal) is no
+  record: the send is tried. Such a tree is not offered to `abandon-archive` either, in shadow or auto mode, so the
+  memory only skips a send and never lets a tree be archived or removed that was kept before.
 - **A snapshot holds no ignored file.** An ignored file nothing rebuilds (`.env`, a local
   database) keeps the tree as before. A nested repository would be recorded as a bare commit
   id, so it fails the snapshot and keeps the tree.
