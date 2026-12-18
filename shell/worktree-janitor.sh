@@ -5327,11 +5327,21 @@ _cc_wj_lock_live() { # <lock dir>
   return 0
 }
 
-_cc_wj_lock_deferred_line() { # <lock dir> <holder> <scope>
-  echo "worktree-janitor: another worktree-janitor sweep${2:+ (pid $2)} holds $1; deferred to it and removed nothing $3"
+_cc_wj_lock_deferred_line() { # <lock dir> <holder> <scope> [seconds the holder has run]
+  echo "worktree-janitor: another worktree-janitor sweep${2:+ (pid $2${4:+, running ${4}s})} holds $1; deferred to it and removed nothing $3"
 }
 
-_cc_wj_lock() { # <lock dir> [scope, default "in this repository"]
+# Seconds process $1 has run, from ps's elapsed time ([[dd-]hh:]mm:ss); nothing when ps cannot say.
+_cc_wj_pid_age() { # <pid>
+  ps -o etime= -p "$1" 2>/dev/null | LC_ALL=C awk '
+    { gsub(/ /, ""); d = 0; t = $0
+      if (t ~ /^[0-9]+-/) { d = substr(t, 1, index(t, "-") - 1); t = substr(t, index(t, "-") + 1) }
+      n = split(t, p, ":"); s = 0
+      for (i = 1; i <= n; i++) { if (p[i] !~ /^[0-9]+$/) exit; s = s * 60 + p[i] }
+      if (n >= 1 && n <= 3) print d * 86400 + s; exit }'
+}
+
+_cc_wj_lock() { # <lock dir> [scope, default "in this repository"] [host: name how long the holder has run]
   local lock="$1" scope="${2:-in this repository}" live_rc=0
   if mkdir "$lock" 2>/dev/null; then
     _cc_wj_lock_write "$lock"
@@ -5345,7 +5355,11 @@ _cc_wj_lock() { # <lock dir> [scope, default "in this repository"]
   # leaves the repository to it and to the next sweep rather than failing. Counting the
   # deferral as a failure put 14 false `status=1` lines in one day's session log (2026-09-23).
   if [ "$live_rc" -eq 0 ]; then
-    _cc_wj_lock_deferred_line "$lock" "$_CC_WJ_LOCK_HOLDER" "$scope"
+    if [ "${3:-}" = host ] && [ -n "$_CC_WJ_LOCK_HOLDER" ]; then
+      _cc_wj_lock_deferred_line "$lock" "$_CC_WJ_LOCK_HOLDER" "$scope" "$(_cc_wj_pid_age "$_CC_WJ_LOCK_HOLDER")"
+    else
+      _cc_wj_lock_deferred_line "$lock" "$_CC_WJ_LOCK_HOLDER" "$scope"
+    fi
     return 2
   fi
   if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -d "$lock" ]; }; then
@@ -6967,30 +6981,33 @@ _cc_wj_run() {
     # Before the host sweep lock, so a round that yields to another sweep still reaps.
     _cc_wj_instabox_reap --expired
   fi
-  # One applying sweep on the host at a time, decided before any scan. The launchd hour, every
+  # One applying run on the host at a time, decided before any scan. The launchd hour, every
   # SessionEnd, resource-watch's act and disk-janitor's trim each start one; each paid the
   # machine-wide lsof and the session scan (52 s and 360 s at load 46 on 2026-10-29), then
   # most deferred at the repository lock anyway, and up to 8 ran at once. A live holder means
-  # this run would only repeat its work, so it ends here with status 0, as the repository
-  # lock's deferral does. The repository lock still stands behind this one; a lock that cannot
-  # be taken (an unwritable state directory) only loses the de-duplication, so the run goes on.
-  # The lock is per scope: a run given --repo yields only to another run over the same
-  # repositories, and a run over every repository only to another such run. One machine-wide
-  # lock let the per-repository SessionEnd sweeps hold it about 79% of the day, so the hourly
-  # sweep, its pressure trim and disk-janitor's trim all ended without running.
+  # this run would only repeat its work, so it ends here with status 0 and one line naming the
+  # holder's pid and how long it has run. The repository lock still stands behind this one; a
+  # lock that cannot be taken (an unwritable state directory) only loses the de-duplication, so
+  # the run goes on. A dead holder's lock is taken over (`_cc_wj_lock`: the pid must still run
+  # the command it recorded, and a holder silent for 60 minutes is taken over too).
+  #
+  # One lock for every scope (stima-api#13464). It was per scope - a run given --repo yielded only
+  # to a run over the same repositories - because one machine-wide lock let the SessionEnd sweeps
+  # hold it about 79% of the day and the hourly sweep rarely ran. But the scopes overlap: the
+  # hourly sweep covers the repository a SessionEnd sweep covers, the two met only at the
+  # repository lock, after both had paid the machine-wide scans, and in other repositories they
+  # ran side by side. On 2026-12-18 a scheduled sweep ran beside two SessionEnd sweeps and took
+  # 1,804 s where each of them took 389 s; four applying runs began inside 45 minutes. A
+  # scheduled start that finds a SessionEnd sweep running now ends, and the next start (the next
+  # hour, or the next SessionEnd) runs; kept trees no longer pay the status and holder reads,
+  # which is what made a sweep hold the lock for most of the day.
   _CC_WJ_SWEEP_LOCK=""
   if [ "$applying" -eq 1 ]; then
-    local scope="" prev=""
-    for arg in "$@"; do
-      [ "$prev" = --repo ] && scope="$scope $arg"
-      prev="$arg"
-    done
     sweep_lock="$(_cc_wj_state_dir)/worktree-janitor-sweep.lock"
-    [ -z "$scope" ] || sweep_lock="$(_cc_wj_state_dir)/worktree-janitor-sweep-$(printf '%s' "$scope" | cksum | cut -d' ' -f1).lock"
     mkdir -p "$(_cc_wj_state_dir)" 2>/dev/null
     _cc_wj_capture_run_pid || _CC_WJ_RUN_PID=""
     lock_rc=0
-    _cc_wj_lock "$sweep_lock" "on this host" || lock_rc=$?
+    _cc_wj_lock "$sweep_lock" "on this host" host || lock_rc=$?
     case "$lock_rc" in
       0) _CC_WJ_SWEEP_LOCK="$sweep_lock" ;;
       2)
