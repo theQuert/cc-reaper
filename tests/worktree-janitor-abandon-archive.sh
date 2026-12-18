@@ -402,10 +402,15 @@ mutant holder ab-live \
   '  if _cc_wj_held "$work" "$wt"; then _CC_WJ_AB_WHY="a process holds it"; return 1; fi' ':'
 mutant commit-time ab-newcommit \
   '  [ $((now - ct)) -ge $((hours * 3600)) ] || { _CC_WJ_AB_WHY="its last commit is newer than $days days"; return 1; }' ':'
+# The idle question is also asked before a tree's status is read (stima-api#13464), at a window no
+# longer than this rule's, and keeps these two trees there first; the mutant removes both.
+PREGATE_IDLE=('              pg_idle="$(_cc_wj_idle "$wt_path" "$pg_short")"' '              pg_idle=yes')
 mutant file-idle ab-recent \
-  '  [ "$(_cc_wj_idle "$wt" "$hours")" = yes ] || { _CC_WJ_AB_WHY="a file or git'"'"'s HEAD or index changed within $days days, or the tree could not be read"; return 1; }' ':'
+  '  [ "$(_cc_wj_idle "$wt" "$hours")" = yes ] || { _CC_WJ_AB_WHY="a file or git'"'"'s HEAD or index changed within $days days, or the tree could not be read"; return 1; }' ':' \
+  "${PREGATE_IDLE[@]}"
 mutant file-idle-edge ab-edge-6 \
-  '  [ "$(_cc_wj_idle "$wt" "$hours")" = yes ] || { _CC_WJ_AB_WHY="a file or git'"'"'s HEAD or index changed within $days days, or the tree could not be read"; return 1; }' ':'
+  '  [ "$(_cc_wj_idle "$wt" "$hours")" = yes ] || { _CC_WJ_AB_WHY="a file or git'"'"'s HEAD or index changed within $days days, or the tree could not be read"; return 1; }' ':' \
+  "${PREGATE_IDLE[@]}"
 mutant live-session ab-livesess \
   '    0) _CC_WJ_AB_WHY="$_CC_WJ_ACTIVE_REASON"; return 1 ;;' '    0) ;;'
 mutant launchd ab-launchd \

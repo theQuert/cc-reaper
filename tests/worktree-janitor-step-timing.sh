@@ -3,7 +3,12 @@
 #   An apply phase logs one `<phase> phase steps:` line, on the normal end and on the budget-exhausted
 #   end, whose step seconds add up to the phase's elapsed and whose trees= is the examined count. A
 #   tree at or over CC_WJ_SLOW_TREE_SECS gets one `slow tree:` line naming its basename only. The
-#   existing phase lines keep their exact format.
+#   existing phase lines keep their exact format. The steps line ends with status_trees= and
+#   holders_trees=, the trees the status read and any holder step ran for.
+#   (e) A tree the cheaper questions keep (the deny list, the session's own checkout, not idle at the
+#   shortest window any removal asks) is kept before the status and holder reads; the removed and kept
+#   sets are the base's, and the recheck still runs for every removal candidate.
+#   (f) With CC_WJ_ABANDON_DAYS below the idle window, that shorter window is the one asked.
 # Real git repositories and a local bare "origin"; lsof and gh are stubs.
 # TAP-style; set WJ_SCRIPT to test another copy of the janitor.
 set -uo pipefail
@@ -77,7 +82,7 @@ stepsum() { # <steps line>: the sum of its step seconds
 }
 EXAMINED_RE='^removal phase examined=[0-9]+ unexamined=[0-9]+ cycle_left=([0-9]+|\?) cycle_runs=([0-9]+|\?)$'
 BUDGET_RE='^removal phase budget exhausted: budget=1s elapsed=[0-9]+s unexamined=[0-9]+$'
-STEPS_RE='^(removal|trim) phase steps: status=[0-9]+s fetch=[0-9]+s landed=[0-9]+s holders=[0-9]+s idle=[0-9]+s size=[0-9]+s abandon=[0-9]+s recheck=[0-9]+s action=[0-9]+s other=[0-9]+s trees=[0-9]+ elapsed=[0-9]+s$'
+STEPS_RE='^(removal|trim) phase steps: status=[0-9]+s fetch=[0-9]+s landed=[0-9]+s holders=[0-9]+s idle=[0-9]+s size=[0-9]+s abandon=[0-9]+s recheck=[0-9]+s action=[0-9]+s other=[0-9]+s trees=[0-9]+ elapsed=[0-9]+s status_trees=[0-9]+ holders_trees=[0-9]+$'
 
 # ─── (a) a whole phase ───────────────────────────────────────────────────────
 
@@ -145,6 +150,155 @@ CC_WJ_ORDER=path wj "$LOG_T" --trim-regenerable --apply > "$T/t.out"
 check "(d) a trim phase writes its own steps line" bash -c 'sed "s/^\[[^]]*\] //" "$1" | grep -E "^trim phase steps: " | grep -Eq "$2"' _ "$LOG_T" "$STEPS_RE"
 check "(d) and its examined line keeps its format" \
   bash -c 'sed "s/^\[[^]]*\] //" "$1" | grep -Eq "^trim phase examined=[0-9]+ unexamined=[0-9]+ cycle_left=\? cycle_runs=\?$"' _ "$LOG_T"
+
+# ─── (e) kept before the status and holder reads (stima-api#13464) ──────────
+#
+# One repository with a tree of each kind, judged under real windows (idle 48 h, abandoned 168 h,
+# abandon-archive 7 days, pushed-idle 72 h), on a fresh fixture per run. Pinned from the base's
+# behaviour (WJ_SCRIPT=<the script at 0e347a8> passes every set assertion here): which trees are
+# removed, which are kept and by which recheck. `between` is landed, clean and unheld, older than
+# the idle window and younger than the abandoned one: removed at base, so the window the early
+# question asks can be no longer than the idle window. New: the status read runs only for the trees
+# that question did not keep, and the steps line counts it.
+E_OLD=202001010000
+E_MID="$(date -v-3d '+%Y%m%d%H%M' 2>/dev/null || date -d '3 days ago' '+%Y%m%d%H%M')"
+e_age() { # <tree> <touch stamp>: the tree, its git HEAD and index, last changed then
+  find "$1" "$(git -C "$1" rev-parse --absolute-git-dir)" -exec touch -t "$2" {} + 2>/dev/null
+}
+e_fixture() { # <dir>: build the repository and its trees under <dir>
+  local d="$1" o="$1/origin.git" p="$1/primary" w="$1/wts" old_date
+  old_date="$(date -v-10d '+%Y-%m-%dT%H:%M:%S' 2>/dev/null || date -d '10 days ago' '+%Y-%m-%dT%H:%M:%S')"
+  mkdir -p "$w"
+  G init -q --bare "$o" -b main
+  G clone -q "$o" "$p" 2>/dev/null
+  printf '*.dat\nnode_modules/\n' > "$p/.gitignore"; echo init > "$p/README.md"
+  G -C "$p" add README.md .gitignore; G -C "$p" commit -qm init; G -C "$p" push -q origin main
+  # landed on the base
+  for n in between clean aa-late-held held locked pinned wip fresh done-fresh deny-me; do
+    G -C "$p" worktree add -q -b "e-$n" "$w/$n" main
+  done
+  echo scratch > "$w/wip/notes.txt"          # untracked: a wip snapshot can carry it
+  echo trace > "$w/pinned/cache.dat"          # ignored and not rebuildable: pins the tree
+  G -C "$p" worktree lock "$w/locked" --reason fixture
+  printf 'head=%s\n' "$(git -C "$w/done-fresh" rev-parse HEAD)" > "$(git -C "$w/done-fresh" rev-parse --absolute-git-dir)/claude-task-done"
+  # not landed
+  for n in new mid mid-dirty pushed nopr; do
+    G -C "$p" worktree add -q -b "e-$n" "$w/$n" main
+    echo "$n" > "$w/$n/$n.txt"; G -C "$w/$n" add "$n.txt"
+    GIT_COMMITTER_DATE="$old_date" G -C "$w/$n" commit -qm "work on $n" --date "$old_date"
+  done
+  echo half > "$w/mid-dirty/half.txt"
+  G -C "$w/pushed" push -q origin e-pushed 2>/dev/null
+  for n in clean aa-late-held held locked pinned wip deny-me pushed nopr; do e_age "$w/$n" "$E_OLD"; done
+  for n in between mid mid-dirty; do e_age "$w/$n" "$E_MID"; done
+  : # fresh, done-fresh and new keep the mtimes of now
+}
+ESTUBS="$T/stubs-e"; mkdir -p "$ESTUBS"
+# lsof: `held` always has a process in it; `aa-late-held` only from the second machine-wide scan on,
+# which is the recheck right before a removal. Every cwd scan is counted.
+cat > "$ESTUBS/lsof" <<'STUB'
+#!/usr/bin/env bash
+case " $* " in
+  *" -d cwd "*)
+    echo x >> "$E_LSOF_CALLS"
+    printf 'p1\nn/\np2\nn%s\n' "$E_HELD"
+    [ "$(grep -c . "$E_LSOF_CALLS")" -lt 2 ] || printf 'p3\nn%s\n' "$E_LATE" ;;
+  *) printf 'p1\nn/dev/null\n' ;;
+esac
+STUB
+# git: each `status --porcelain --ignored` (the status read) is logged with the tree it reads.
+cat > "$ESTUBS/git" <<STUB
+#!/usr/bin/env bash
+case " \$* " in *" status --porcelain --ignored "*)
+  prev=""; for a in "\$@"; do [ "\$prev" = -C ] && printf '%s\n' "\${a##*/}" >> "\$E_STATUS_LOG"; prev="\$a"; done ;;
+esac
+exec "$(command -v git)" "\$@"
+STUB
+chmod +x "$ESTUBS"/*
+e_run() { # <dir>: one apply run over the fixture in <dir>; stdout to <dir>/out, log to <dir>/log
+  local d="$1"
+  E_LSOF_CALLS="$d/lsof-calls" E_STATUS_LOG="$d/status-reads" E_HELD="$d/wts/held" E_LATE="$d/wts/aa-late-held" \
+  CC_WJ_LOG="$d/log" CC_WJ_STATE_DIR="$d/state" CC_WJ_ARCHIVE_DIR="$d/archive" CC_WJ_SPOTCHECK_LOG="$d/spot.log" \
+  CC_WJ_IDLE_HOURS=48 CC_WJ_ABANDON_HOURS=168 CC_WJ_ABANDON_DAYS=7 CC_WJ_PUSHED_IDLE_HOURS=72 \
+  CC_WJ_RECLAIM_PUSHED=1 CC_WJ_DENY_NAMES=deny-me CC_WJ_ORDER=path \
+    PATH="$ESTUBS:$STUBS:$PATH" bash "$WJ" --repo "$d/primary" --apply > "$d/out" 2>&1
+}
+e_class() { # <dir> <tree>: the classification printed for it
+  awk -v w="  WORKTREE  $1/wts/$2" '$0 == w { f = 1; next } f && /^    classification: / { sub(/^    classification: /, ""); print; exit }' "$1/out"
+}
+E="$T/e"; mkdir -p "$E"
+e_fixture "$E"
+: > "$E/lsof-calls"; : > "$E/status-reads"
+e_rc=0; e_run "$E" || e_rc=$?
+check "(e) the apply run exits 0" test "$e_rc" -eq 0
+e_removed=""; e_kept=""
+for n in aa-late-held between clean deny-me done-fresh fresh held locked mid mid-dirty new nopr pinned pushed wip; do
+  if [ -e "$E/wts/$n" ]; then e_kept="$e_kept $n"; else e_removed="$e_removed $n"; fi
+done
+same "(e) the removed set is the base's" "$e_removed" " between clean done-fresh pushed wip"
+same "(e) a landed tree idle past 48 h but not 168 h is removed" "$(e_class "$E" between)" "REMOVABLE"
+same "(e) the kept set is the base's" "$e_kept" " aa-late-held deny-me fresh held locked mid mid-dirty new nopr pinned"
+same "(e) an accepted task is removed though changed just now (its window is none)" "$(e_class "$E" done-fresh)" "REMOVABLE"
+same "(e) the deny list keeps with the same reason" "$(e_class "$E" deny-me)" "KEEP(deny-listed:deny-me)"
+same "(e) a held tree is still kept as active" "$(e_class "$E" held)" "KEEP(active-session)"
+same "(e) a locked tree is still kept as locked" "$(e_class "$E" locked)" "KEEP(locked)"
+same "(e) an ignored file that is not rebuildable still keeps its tree" "$(e_class "$E" pinned)" "KEEP(unrebuildable=1)"
+same "(e) an unlanded tree idle past 168 h, with no pull request known, is kept as before" "$(e_class "$E" nopr)" "KEEP(unlanded)"
+# abandon-archive (shadow) still judges it, and only it: what the rule on probation logs is unchanged.
+same "(e) abandon-archive's shadow logs the same one tree" \
+  "$(grep -o 'WOULD-ARCHIVE-RECLAIM [^ ]*' "$E/spot.log" 2>/dev/null | sed 's|.*/||' | tr '\n' ' ')" "nopr "
+# The recheck right before a removal: `aa-late-held` passed every gate on the sweep's scans and is
+# held only on the fresh scan the recheck takes, so it is kept by the recheck.
+check "(e) the recheck kept the tree entered between the scan and the removal" \
+  bash -c 'awk -v w="  WORKTREE  $2" '"'"'$0 == w { f = 1; next } f && /^  WORKTREE  / { exit } f'"'"' "$1" |
+    grep -q "→ kept: it was entered or changed between the scan and the removal"' _ "$E/out" "$E/wts/aa-late-held"
+same "(e) a fresh machine-wide holder scan for every removal candidate (1 + 5 removed + 1 kept by the recheck)" \
+  "$(grep -c . "$E/lsof-calls")" 7
+# What is new: the status read only where it can change the decision.
+e_status="$(sort -u "$E/status-reads" | tr '\n' ' ')"
+same "(e) the status was read only for the trees the idle question did not keep" \
+  "$e_status" "aa-late-held between clean done-fresh held locked mid mid-dirty nopr pinned pushed wip "
+for n in fresh new deny-me; do
+  refute "(e) no status read for $n" grep -qx "$n" "$E/status-reads"
+done
+same "(e) a tree changed just now is kept before the reads" "$(e_class "$E" fresh)" "KEEP(recent-activity)"
+same "(e) an unlanded tree changed just now likewise" "$(e_class "$E" new)" "KEEP(recent-activity)"
+same "(e) an unlanded tree changed 3 days ago is idle there, read, and kept as unlanded as before" "$(e_class "$E" mid)" "KEEP(unlanded)"
+same "(e) and so is a dirty one" "$(e_class "$E" mid-dirty)" "KEEP(unlanded)"
+steps_e="$(lines "$E/log" | grep '^removal phase steps: ' | head -n 1)"
+same "(e) the steps line counts the trees whose status was read" "$(sed -n 's/.* status_trees=\([0-9]*\) .*/\1/p' <<<"$steps_e")" 12
+# Every tree read reaches a holder step but pinned, whose unrebuildable file keeps it first.
+same "(e) and the trees any holder step ran for" "$(sed -n 's/.* holders_trees=\([0-9]*\)$/\1/p' <<<"$steps_e")" 11
+same "(e) of 15 examined" "$(sed -n 's/.* trees=\([0-9]*\) .*/\1/p' <<<"$steps_e")" 15
+
+# ─── (f) abandon-archive's window below the idle window ─────────────────────
+#
+# CC_WJ_ABANDON_DAYS=1 is a valid configuration (any whole number of days from 1) and puts the
+# abandon-archive window (24 h) below the idle window (48 h). With the rule promoted, an unlanded
+# tree whose files are 30 h old is removed by it at base; one changed 12 h ago is kept.
+F="$T/f"; mkdir -p "$F/wts"
+f_old_date="$(date -v-10d '+%Y-%m-%dT%H:%M:%S' 2>/dev/null || date -d '10 days ago' '+%Y-%m-%dT%H:%M:%S')"
+G init -q --bare "$F/origin.git" -b main
+G clone -q "$F/origin.git" "$F/primary" 2>/dev/null
+echo init > "$F/primary/README.md"; G -C "$F/primary" add README.md; G -C "$F/primary" commit -qm init
+G -C "$F/primary" push -q origin main
+for n in aban30 aban12; do
+  G -C "$F/primary" worktree add -q -b "f-$n" "$F/wts/$n" main
+  echo "$n" > "$F/wts/$n/$n.txt"; G -C "$F/wts/$n" add "$n.txt"
+  GIT_COMMITTER_DATE="$f_old_date" G -C "$F/wts/$n" commit -qm "work on $n" --date "$f_old_date"
+done
+e_age "$F/wts/aban30" "$(date -v-30H '+%Y%m%d%H%M' 2>/dev/null || date -d '30 hours ago' '+%Y%m%d%H%M')"
+e_age "$F/wts/aban12" "$(date -v-12H '+%Y%m%d%H%M' 2>/dev/null || date -d '12 hours ago' '+%Y%m%d%H%M')"
+: > "$F/lsof-calls"; : > "$F/status-reads"
+f_rc=0
+E_LSOF_CALLS="$F/lsof-calls" E_STATUS_LOG="$F/status-reads" E_HELD="$F/none" E_LATE="$F/none" \
+CC_WJ_LOG="$F/log" CC_WJ_STATE_DIR="$F/state" CC_WJ_ARCHIVE_DIR="$F/archive" CC_WJ_SPOTCHECK_LOG="$F/spot.log" \
+CC_WJ_IDLE_HOURS=48 CC_WJ_ABANDON_HOURS=168 CC_WJ_ABANDON_DAYS=1 CC_WJ_PROMOTED_RULES=abandon-archive \
+CC_WJ_ORDER=path PATH="$ESTUBS:$STUBS:$PATH" bash "$WJ" --repo "$F/primary" --apply > "$F/out" 2>&1 || f_rc=$?
+check "(f) the apply run exits 0" test "$f_rc" -eq 0
+check "(f) the tree idle past the 24 h abandon window, not the 48 h idle window, is removed" test ! -e "$F/wts/aban30"
+check "(f) the tree changed within 24 h is kept" test -d "$F/wts/aban12"
+same "(f) and kept before its status read" "$(awk -v w="  WORKTREE  $F/wts/aban12" '$0 == w { f = 1; next } f && /^    classification: / { sub(/^    classification: /, ""); print; exit }' "$F/out")" "KEEP(recent-activity)"
 
 if [ "$failures" -eq 0 ]; then echo "# all passed"; else echo "# $failures failed"; fi
 [ "$failures" -eq 0 ]

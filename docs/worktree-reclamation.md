@@ -524,6 +524,21 @@ runs every hour as before.
   later cache directory of the same worktree the trim reuses a holder and session snapshot younger than
   `CC_WJ_RECHECK_FRESH_SECONDS` (120) instead of rescanning the machine; every claim, holder
   and content check is still asked against it. Removal always rescans.
+- **Keeping a tree before its status and holder reads** (removal phase of an apply run, stima-api
+  #13464; a report still reads every tree). Those two were most of every sweep on 2026-12-18 (status
+  143-386 s, holders 119-877 s) and were paid for every tree, while 75 to 93 trees a run were kept.
+  Every way a tree is removed needs the idle walk to answer yes for some window, and the walk is
+  monotone in the window, so before reading its status the sweep asks, after the deny list and the
+  session's own checkout: is the tree idle at the shortest window any removal path asks (the idle
+  window, the abandoned window, and abandon-archive's days when its pass runs; not asked of an
+  accepted task, whose window is none)? If not, `KEEP(recent-activity)`, or `KEEP(idle-unknown)`
+  when the walk could not finish. It asks nothing base does not ask of a clean inactive tree, and
+  makes no network call. Nothing here removes: a tree that passes is judged as before, and the
+  recheck before a removal is unchanged. A kept tree's reason can read differently: one that was
+  `KEEP(active-session)`, `KEEP(recent-session)`, `KEEP(unrebuildable=N)`, `KEEP(locked)`,
+  `KEEP(unlanded)` and the like now reads `KEEP(recent-activity)` or `KEEP(idle-unknown)` when the
+  idle question decided it. The steps line ends with `status_trees=N holders_trees=N`, the trees
+  each read ran for.
 - **Answering "nothing to trim" first.** The holder scan is machine-wide and taken once per
   phase (two `lsof` calls, about 4 s on 2026-10-24), plus once more before each removal or
   trimmed worktree; it does not grow with the number of worktrees. What does is the rest:
