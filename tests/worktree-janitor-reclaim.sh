@@ -160,7 +160,8 @@ refute "the clean pushed worktree was still removed by that run" test -d "$T/wt-
 
 # ─── Apply ────────────────────────────────────────────────────────────────────
 
-wj --apply > "$T/apply.txt"; lsof_default
+# The refused run above is remembered for CC_WJ_WIP_RETRY_HOURS; this run is the retry (own suite: worktree-janitor-wip-retry.sh).
+CC_WJ_WIP_RETRY_HOURS=0 wj --apply > "$T/apply.txt"; lsof_default
 check "apply removes the edited worktree once its snapshot is on origin" test ! -d "$T/wt-dp"
 WIPREF="$(wip_of dp)"
 check "exactly one wip ref was made for it" test "$(printf '%s\n' "$WIPREF" | grep -c .)" = 1
