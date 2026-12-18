@@ -5,10 +5,10 @@
 #   tree at or over CC_WJ_SLOW_TREE_SECS gets one `slow tree:` line naming its basename only. The
 #   existing phase lines keep their exact format. The steps line ends with status_trees= and
 #   holders_trees=, the trees the status read and any holder step ran for.
-#   (e) A tree the cheaper questions keep (not idle at the shortest window any removal asks; unlanded,
-#   not on origin and not idle at the shortest window its removal paths ask) is kept before the status
-#   and holder reads; the removed and kept sets are the base's, and the recheck still runs for every
-#   removal candidate.
+#   (e) A tree the cheaper questions keep (the deny list, the session's own checkout, not idle at the
+#   shortest window any removal asks) is kept before the status and holder reads; the removed and kept
+#   sets are the base's, and the recheck still runs for every removal candidate.
+#   (f) With CC_WJ_ABANDON_DAYS below the idle window, that shorter window is the one asked.
 # Real git repositories and a local bare "origin"; lsof and gh are stubs.
 # TAP-style; set WJ_SCRIPT to test another copy of the janitor.
 set -uo pipefail
