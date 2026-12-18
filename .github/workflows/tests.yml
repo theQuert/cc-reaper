@@ -77,6 +77,8 @@ jobs:
         run: bash tests/worktree-janitor-pushed-idle.sh
       - name: worktree-janitor-order
         run: bash tests/worktree-janitor-order.sh
+      - name: worktree-janitor-step-timing
+        run: bash tests/worktree-janitor-step-timing.sh
       - name: worktree-janitor-unknown-session
         run: bash tests/worktree-janitor-unknown-session.sh
       - name: worktree-janitor-evidence-expiry
