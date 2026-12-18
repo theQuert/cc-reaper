@@ -7080,33 +7080,43 @@ _cc_wj_run() {
     # Before the host sweep lock, so a round that yields to another sweep still reaps.
     _cc_wj_instabox_reap --expired
   fi
-  # One applying run on the host at a time, decided before any scan. The launchd hour, every
+  # One applying sweep on the host at a time, decided before any scan. The launchd hour, every
   # SessionEnd, resource-watch's act and disk-janitor's trim each start one; each paid the
   # machine-wide lsof and the session scan (52 s and 360 s at load 46 on 2026-10-29), then
   # most deferred at the repository lock anyway, and up to 8 ran at once. A live holder means
-  # this run would only repeat its work, so it ends here with status 0 and one line naming the
-  # holder's pid and how long it has run. The repository lock still stands behind this one; a
-  # lock that cannot be taken (an unwritable state directory) only loses the de-duplication, so
-  # the run goes on. A dead holder's lock is taken over (`_cc_wj_lock`: the pid must still run
-  # the command it recorded, and a holder silent for 60 minutes is taken over too).
+  # this run would only repeat its work, so it ends here with status 0, as the repository
+  # lock's deferral does. The repository lock still stands behind this one; a lock that cannot
+  # be taken (an unwritable state directory) only loses the de-duplication, so the run goes on.
+  # The lock is per scope: a run given --repo yields only to another run over the same
+  # repositories, and a run over every repository only to another such run. One machine-wide
+  # lock let the per-repository SessionEnd sweeps hold it about 79% of the day, so the hourly
+  # sweep, its pressure trim and disk-janitor's trim all ended without running.
   #
-  # One lock for every scope (stima-api#13464). It was per scope - a run given --repo yielded only
-  # to a run over the same repositories - because one machine-wide lock let the SessionEnd sweeps
-  # hold it about 79% of the day and the hourly sweep rarely ran. But the scopes overlap: the
-  # hourly sweep covers the repository a SessionEnd sweep covers, the two met only at the
-  # repository lock, after both had paid the machine-wide scans, and in other repositories they
-  # ran side by side. On 2026-12-18 a scheduled sweep ran beside two SessionEnd sweeps and took
-  # 1,804 s where each of them took 389 s; four applying runs began inside 45 minutes. A
-  # scheduled start that finds a SessionEnd sweep running now ends, and the next start (the next
-  # hour, or the next SessionEnd) runs; kept trees no longer pay the status and holder reads,
-  # which is what made a sweep hold the lock for most of the day.
+  # The yield is asymmetric (stima-api#13464): a run given --repo also ends when a live run over
+  # every repository holds its lock, which it only reads, since that run covers its repositories.
+  # On 2026-12-18 a scheduled sweep ran beside two SessionEnd sweeps and took 1,804 s where each
+  # took 389 s. A run over every repository never yields to a --repo run, so it is never starved.
   _CC_WJ_SWEEP_LOCK=""
   if [ "$applying" -eq 1 ]; then
-    sweep_lock="$(_cc_wj_state_dir)/worktree-janitor-sweep.lock"
+    local scope="" prev="" all_lock
+    for arg in "$@"; do
+      [ "$prev" = --repo ] && scope="$scope $arg"
+      prev="$arg"
+    done
+    all_lock="$(_cc_wj_state_dir)/worktree-janitor-sweep.lock"
+    sweep_lock="$all_lock"
+    [ -z "$scope" ] || sweep_lock="$(_cc_wj_state_dir)/worktree-janitor-sweep-$(printf '%s' "$scope" | cksum | cut -d' ' -f1).lock"
     mkdir -p "$(_cc_wj_state_dir)" 2>/dev/null
     _cc_wj_capture_run_pid || _CC_WJ_RUN_PID=""
     lock_rc=0
-    _cc_wj_lock "$sweep_lock" "on this host" host || lock_rc=$?
+    if [ -n "$scope" ] && _cc_wj_lock_live "$all_lock"; then
+      _cc_wj_lock_deferred_line "$all_lock" "$_CC_WJ_LOCK_HOLDER" \
+        "on this host: a run over every repository covers these" \
+        "$( [ -z "$_CC_WJ_LOCK_HOLDER" ] || _cc_wj_pid_age "$_CC_WJ_LOCK_HOLDER")"
+      lock_rc=2
+    else
+      _cc_wj_lock "$sweep_lock" "on this host" host || lock_rc=$?
+    fi
     case "$lock_rc" in
       0) _CC_WJ_SWEEP_LOCK="$sweep_lock" ;;
       2)

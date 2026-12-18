@@ -40,13 +40,14 @@
   an accepted task is not decided here), and whether an unlanded tree origin does not hold is idle at the shortest window
   of the paths that remove one (`KEEP(unlanded)` if not). The set removed is the same; some kept trees name an earlier
   reason. The steps line ends with `status_trees=N holders_trees=N`.
-- **`worktree-janitor.sh`: one applying run on the host at a time, whatever its scope (stima-api #13464).**
-  The host sweep lock was per scope, so a SessionEnd sweep (`--repo`) and the hourly sweep over every
+- **`worktree-janitor.sh`: a `--repo` run yields to a live run over every repository (stima-api #13464).**
+  The host sweep lock is per scope, so a SessionEnd sweep (`--repo`) and the hourly sweep over every
   repository each took their own and ran side by side: on 2026-12-18 a scheduled sweep ran beside two
-  SessionEnd sweeps and took 1,804 s where they took 389 s each, and four applying runs began inside 45
-  minutes. Every applying run now takes `worktree-janitor-sweep.lock`; a second start while one runs ends
-  at once with status 0 and `another worktree-janitor sweep (pid N, running Ns) holds ...`. A dead holder's
-  lock is taken over as before; report runs take no lock.
+  SessionEnd sweeps and took 1,804 s where they took 389 s each. A run given `--repo` now also ends at once,
+  with status 0 and `another worktree-janitor sweep (pid N, running Ns) holds ...`, when a live run over
+  every repository holds `worktree-janitor-sweep.lock`, which it only reads. A run over every repository
+  still yields only to another such run, so a SessionEnd sweep never stops it or its pressure trim; a dead
+  holder stops neither; report runs take no lock.
 - **`session-reaper.py`: `ORACLE_NOT_MINE`, `STATE_DONE` and `DONE_RELEASE` are `apply` by default (stima-api#12453).**
   In shadow none of them ever closed a session: `ORACLE_NOT_MINE` and `DONE_RELEASE` are pull-request-only sources that
   clean rounds never promote, and `STATE_DONE`'s live counter showed streaks of 273 to 470 rounds that verified none. A

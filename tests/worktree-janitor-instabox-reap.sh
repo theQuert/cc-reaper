@@ -82,7 +82,7 @@ sleep 600 </dev/null >/dev/null 2>&1 &
 holder=$!; pids="$holder"
 trap 'kill $pids 2>/dev/null; cleanup' EXIT
 i=0; while [ "$i" -lt 200 ] && ! ps -o command= -p "$holder" 2>/dev/null | grep -q '^sleep 600'; do i=$((i + 1)); sleep 0.05; done
-SWEEP_LOCK="$T/state/worktree-janitor-sweep.lock"
+SWEEP_LOCK="$T/state/worktree-janitor-sweep-$(printf '%s' " $PRIMARY" | cksum | cut -d' ' -f1).lock"
 mkdir -p "$T/state" "$SWEEP_LOCK"; echo "$holder" > "$SWEEP_LOCK/pid"; ps -o command= -p "$holder" > "$SWEEP_LOCK/cmd"
 : > "$CALLS"
 CC_WJ_SCHEDULE_APPLY=1 scheduled "$T/yield.txt"; rc=$?

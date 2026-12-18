@@ -5,10 +5,10 @@
 #      lock free it scans as before.
 #   B  a Claude session record that cannot be parsed is read once more after a second, at most five
 #      times per sweep; one that stays broken is still an unknown record.
-#   C  one applying run on the host at a time, whatever repositories each was given (stima-api#13464):
-#      a second start while one runs ends at once, status 0, with one line naming the running one's
-#      pid and seconds, and touches no tree; after the first ends a new start runs; a dead holder's
-#      lock is taken over; a report run is not held by it.
+#   C  the host lock yields one way (stima-api#13464): a --repo run started while a run over every
+#      repository is live ends at once, status 0, with one line naming that run's pid and seconds,
+#      and touches no tree; a run over every repository started beside a --repo run runs; --repo runs
+#      of other scopes both run, of one scope the second yields; a dead holder stops neither kind.
 # Real git repositories; lsof and jq are counting stubs. TAP-style; set WJ_SCRIPT to test another
 # copy of the janitor.
 set -uo pipefail
@@ -348,12 +348,15 @@ printf '#!/usr/bin/env bash\nexit 1\n' > "$FSTUBS/find"
 check "find failed with no output: the registry could not be listed, as before" \
   bash -c 'case "$1" in "1 [the recent Claude transcript registry"*"could not be listed]") exit 0;; *) exit 1;; esac' _ "$(recent 1)"
 
-# ─── C: one applying run on the host at a time (stima-api#13464) ────────────
+# ─── C: the host lock yields one way (stima-api#13464) ──────────────────────
 #
+# A run over every repository takes worktree-janitor-sweep.lock and yields only to another such run,
+# so a SessionEnd sweep never starves the hourly sweep or its pressure trim. A run given --repo takes
+# the lock of its own scope and yields to a run of that scope, as before; and it also ends when a live
+# run over every repository holds that run's lock, which covers its repositories (on 2026-12-18 a
+# scheduled sweep ran beside two SessionEnd sweeps and took 1,804 s where each took 389 s).
 # The first run is a real janitor, parked inside its machine-wide process scan by an lsof that waits
-# while $C_GATE exists, so it holds the host lock for as long as the test needs. Until #13464 the
-# lock was per scope: a SessionEnd sweep (--repo) and the hourly sweep (every repository) each took
-# their own and ran side by side.
+# while $C_GATE exists, so it holds its lock for as long as the test needs.
 # Its own state and empty session registries: section B leaves records that cannot be parsed.
 C_STATE="$T/c-state"; mkdir -p "$C_STATE" "$T/c-sessions" "$T/c-projects"
 C_GATE="$T/c-gate"; C_PARKED="$T/c-parked"; C_CALLS="$T/c-lsof-calls"; export C_GATE C_PARKED C_CALLS
@@ -372,8 +375,13 @@ case " $* " in
 esac
 STUB
 chmod +x "$CSTUBS/lsof"
-G -C "$PRIMARY" worktree add -q -b C1 "$T/wt-C1" main
-C_LOCK="$C_STATE/worktree-janitor-sweep.lock"
+# A second repository, for a --repo run of another scope.
+G init -q --bare "$T/origin2.git" -b main
+G clone -q "$T/origin2.git" "$T/primary2" 2>/dev/null
+echo init > "$T/primary2/README.md"; G -C "$T/primary2" add README.md
+G -C "$T/primary2" commit -qm init; G -C "$T/primary2" push -q origin main
+C_ALL="$C_STATE/worktree-janitor-sweep.lock"
+C_ONE="$C_STATE/worktree-janitor-sweep-$(printf '%s' " $PRIMARY" | cksum | cut -d' ' -f1).lock"
 cj() { # <stdout file> <args...>: one janitor run against this fixture
   local out="$1"; shift
   CC_WJ_STATE_DIR="$C_STATE" CC_WJ_CLAUDE_SESSIONS="$T/c-sessions" CC_WJ_CLAUDE_PROJECTS="$T/c-projects" \
@@ -387,58 +395,83 @@ c_park() { # <args...>: start a parked first run in the background; sets C_FIRST
   while [ "$i" -lt 300 ] && [ ! -e "$C_PARKED" ]; do i=$((i + 1)); /bin/sleep 0.05; done
 }
 c_release() { rm -f "${C_GATE:?}"; wait "$C_FIRST" 2>/dev/null; }
-c_defer_ok() { # <name> <stdout file> <rc>: ended at once, status 0, one line naming the holder, no tree touched
-  local name="$1" out="$2" rc="$3" holder
-  holder="$(cat "$C_LOCK/pid" 2>/dev/null)"
+c_tree() { G -C "$1" worktree add -q -b "$2" "$T/wt-$2" main; } # <primary> <name>: a landed clean tree
+c_defer_ok() { # <name> <stdout file> <rc> <lock> <scope words>: ended at once, status 0, one line, no tree touched
+  local name="$1" out="$2" rc="$3" lock="$4" words="$5" holder
+  holder="$(cat "$lock/pid" 2>/dev/null)"
   check "$name: status 0" test "$rc" -eq 0
   check "$name: exactly one line names the running sweep's pid and how long it has run" \
-    test "$(grep -cE "^worktree-janitor: another worktree-janitor sweep \(pid ${holder:-none}, running [0-9]+s\) holds $C_LOCK; deferred to it and removed nothing on this host$" "$out")" -eq 1
+    test "$(grep -cE "^worktree-janitor: another worktree-janitor sweep \(pid ${holder:-none}, running [0-9]+s\) holds $lock; deferred to it and removed nothing $words$" "$out")" -eq 1
   check "$name: no process scan ran" test ! -s "$C_CALLS"
   refute "$name: no tree was examined" grep -q 'WORKTREE\|Summary:' "$out"
-  check "$name: the tree is still there" test -d "$T/wt-C1"
+}
+c_ran() { # <name> <stdout file> <rc> <removed tree>: not stopped by the host lock; scanned and removed
+  check "$1: status 0, scanned, no host-lock defer line, and removed $4" \
+    bash -c '[ "$1" -eq 0 ] && [ -s "$2" ] && ! grep -q "deferred to it and removed nothing on this host" "$3" && [ ! -e "$4" ]' \
+      _ "$3" "$C_CALLS" "$2" "$T/wt-$4"
 }
 
-# 1. A SessionEnd-scoped run (--repo) holds the lock; the hourly sweep over every repository starts.
-c_park --repo "$PRIMARY" --apply
-check "C setup: the first run is parked in its scan, holding the host lock" test -e "$C_PARKED" -a -d "$C_LOCK"
+# (a) A run over every repository is live; a --repo run and a SessionEnd sweep of its repository end.
+c_tree "$PRIMARY" Ca
+CC_WJ_SCHEDULE_APPLY=1 c_park --scheduled
+check "C(a) setup: the run over every repository is parked in its scan, holding its lock" test -e "$C_PARKED" -a -d "$C_ALL"
 : > "$C_CALLS"; rc=0; t0=$SECONDS
-CC_WJ_SCHEDULE_APPLY=1 cj "$T/c-sched.txt" --scheduled || rc=$?
-c_defer_ok "C hourly beside a --repo run" "$T/c-sched.txt" "$rc"
-check "C hourly beside a --repo run: it ended at once (under 10 s)" test $((SECONDS - t0)) -lt 10
-check "C hourly beside a --repo run: its record still ends with status=0" grep -q 'scheduled sweep ended .* status=0$' "$T/c-sched.txt"
-# 2. The other order of scopes: a --repo run starts while the first applying run holds it.
-: > "$C_CALLS"; rc=0
-cj "$T/c-repo.txt" --repo "$PRIMARY" --apply || rc=$?
-c_defer_ok "C --repo run beside a running applying run" "$T/c-repo.txt" "$rc"
-# 3. A SessionEnd sweep of the same repository.
+cj "$T/c-a.txt" --repo "$PRIMARY" --apply || rc=$?
+c_defer_ok "C(a) --repo beside a run over every repository" "$T/c-a.txt" "$rc" "$C_ALL" \
+  "on this host: a run over every repository covers these"
+check "C(a) it ended at once (under 10 s)" test $((SECONDS - t0)) -lt 10
+check "C(a) and left the tree" test -d "$T/wt-Ca"
+check "C(a) and took no lock of its own scope" test ! -e "$C_ONE"
 : > "$C_CALLS"
 CC_WJ_DETACHED=1 CC_WJ_SESSION_DIR="$PRIMARY" CC_WJ_SESSION_APPLY=1 CC_WJ_HARNESS=claude \
-  cj "$T/c-session.txt" --session; rc=$?
-c_defer_ok "C SessionEnd sweep beside a running applying run" "$T/c-session.txt" "$rc"
-# 4. A report run is not held by it.
+  cj "$T/c-a-session.txt" --session; rc=$?
+c_defer_ok "C(a) SessionEnd sweep beside a run over every repository" "$T/c-a-session.txt" "$rc" "$C_ALL" \
+  "on this host: a run over every repository covers these"
 : > "$C_CALLS"
-cj "$T/c-report.txt" --repo "$PRIMARY"
-check "C a report run beside it still scans and judges" \
-  bash -c '[ -s "$1" ] && grep -q "WORKTREE  $3" "$2"' _ "$C_CALLS" "$T/c-report.txt" "$T/wt-C1"
+cj "$T/c-a-report.txt" --repo "$PRIMARY"
+check "C(a) a report run beside it still scans and judges" \
+  bash -c '[ -s "$1" ] && grep -q "WORKTREE  $3" "$2"' _ "$C_CALLS" "$T/c-a-report.txt" "$T/wt-Ca"
 c_release
-check "C the first run released the lock when it ended" test ! -e "$C_LOCK"
-# 5. After the first ends, a new start runs.
+check "C(a) the run over every repository released its lock when it ended" test ! -e "$C_ALL"
+
+# (b) A --repo run is live; a run over every repository starts and runs (it is never starved).
+c_tree "$T/primary2" Cb
+c_park --repo "$PRIMARY" --apply
+check "C(b) setup: the --repo run is parked in its scan, holding its scope's lock" test -e "$C_PARKED" -a -d "$C_ONE"
 : > "$C_CALLS"; rc=0
-cj "$T/c-after.txt" --repo "$PRIMARY" --apply || rc=$?
-check "C after the first ended: a new start runs (status 0, scanned, no defer line)" \
-  bash -c '[ "$1" -eq 0 ] && [ -s "$2" ] && ! grep -q "deferred to it" "$3"' _ "$rc" "$C_CALLS" "$T/c-after.txt"
-# 6. A lock left by a dead process is taken over.
+CC_WJ_SCHEDULE_APPLY=1 cj "$T/c-b.txt" --scheduled || rc=$?
+c_ran "C(b) the hourly sweep beside a --repo run" "$T/c-b.txt" "$rc" Cb
+check "C(b) its record ends with status=0" grep -q 'scheduled sweep ended .* status=0$' "$T/c-b.txt"
+check "C(b) and it released its lock" test ! -e "$C_ALL"
+
+# (c) Beside that --repo run: a --repo run of another scope runs; one of the same scope yields.
+c_tree "$T/primary2" Cc
+: > "$C_CALLS"; rc=0
+cj "$T/c-c-other.txt" --repo "$T/primary2" --apply || rc=$?
+c_ran "C(c) a --repo run of another scope" "$T/c-c-other.txt" "$rc" Cc
+: > "$C_CALLS"; rc=0
+cj "$T/c-c-same.txt" --repo "$PRIMARY" --apply || rc=$?
+c_defer_ok "C(c) a --repo run of the same scope" "$T/c-c-same.txt" "$rc" "$C_ONE" "on this host"
+c_release
+check "C(c) the --repo run released its lock when it ended" test ! -e "$C_ONE"
+
+# (d) A run over every repository died holding its lock: a --repo run is not stopped, and the next
+# run over every repository is not stopped either.
 /bin/sleep 600 </dev/null >/dev/null 2>&1 &
 c_dead=$!; pids="$pids $c_dead"
 i=0; while [ "$i" -lt 200 ] && ! ps -o command= -p "$c_dead" 2>/dev/null | grep -q 'sleep 600'; do i=$((i + 1)); /bin/sleep 0.05; done
-mkdir "$C_LOCK"; echo "$c_dead" > "$C_LOCK/pid"; ps -o command= -p "$c_dead" > "$C_LOCK/cmd"
+mkdir "$C_ALL"; echo "$c_dead" > "$C_ALL/pid"; ps -o command= -p "$c_dead" > "$C_ALL/cmd"
 kill "$c_dead" 2>/dev/null; wait "$c_dead" 2>/dev/null
-G -C "$PRIMARY" worktree add -q -b C2 "$T/wt-C2" main
+c_tree "$PRIMARY" Cd1
 : > "$C_CALLS"; rc=0
-CC_WJ_SCHEDULE_APPLY=1 cj "$T/c-dead.txt" --scheduled || rc=$?
-check "C dead holder: its lock is taken over, the run scans and removes (status 0)" \
-  bash -c '[ "$1" -eq 0 ] && [ -s "$2" ] && ! grep -q "deferred to it" "$3" && [ ! -e "$4" ]' _ "$rc" "$C_CALLS" "$T/c-dead.txt" "$T/wt-C2"
-check "C dead holder: and the lock is released afterwards" test ! -e "$C_LOCK"
+cj "$T/c-d-repo.txt" --repo "$PRIMARY" --apply || rc=$?
+c_ran "C(d) a --repo run beside a dead holder of the all-repository lock" "$T/c-d-repo.txt" "$rc" Cd1
+check "C(d) and released its own lock" test ! -e "$C_ONE"
+c_tree "$PRIMARY" Cd2
+: > "$C_CALLS"; rc=0
+CC_WJ_SCHEDULE_APPLY=1 cj "$T/c-d-all.txt" --scheduled || rc=$?
+c_ran "C(d) the next run over every repository" "$T/c-d-all.txt" "$rc" Cd2
+check "C(d) and the all-repository lock is released afterwards" test ! -e "$C_ALL"
 
 if [ "$failures" -eq 0 ]; then echo "# all passed"; else echo "# $failures failed"; fi
 [ "$failures" -eq 0 ]
