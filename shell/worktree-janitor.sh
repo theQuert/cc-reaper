@@ -5333,21 +5333,11 @@ _cc_wj_lock_live() { # <lock dir>
   return 0
 }
 
-_cc_wj_lock_deferred_line() { # <lock dir> <holder> <scope> [seconds the holder has run]
-  echo "worktree-janitor: another worktree-janitor sweep${2:+ (pid $2${4:+, running ${4}s})} holds $1; deferred to it and removed nothing $3"
+_cc_wj_lock_deferred_line() { # <lock dir> <holder> <scope>
+  echo "worktree-janitor: another worktree-janitor sweep${2:+ (pid $2)} holds $1; deferred to it and removed nothing $3"
 }
 
-# Seconds process $1 has run, from ps's elapsed time ([[dd-]hh:]mm:ss); nothing when ps cannot say.
-_cc_wj_pid_age() { # <pid>
-  ps -o etime= -p "$1" 2>/dev/null | LC_ALL=C awk '
-    { gsub(/ /, ""); d = 0; t = $0
-      if (t ~ /^[0-9]+-/) { d = substr(t, 1, index(t, "-") - 1); t = substr(t, index(t, "-") + 1) }
-      n = split(t, p, ":"); s = 0
-      for (i = 1; i <= n; i++) { if (p[i] !~ /^[0-9]+$/) exit; s = s * 60 + p[i] }
-      if (n >= 1 && n <= 3) print d * 86400 + s; exit }'
-}
-
-_cc_wj_lock() { # <lock dir> [scope, default "in this repository"] [host: name how long the holder has run]
+_cc_wj_lock() { # <lock dir> [scope, default "in this repository"]
   local lock="$1" scope="${2:-in this repository}" live_rc=0
   if mkdir "$lock" 2>/dev/null; then
     _cc_wj_lock_write "$lock"
@@ -5361,11 +5351,7 @@ _cc_wj_lock() { # <lock dir> [scope, default "in this repository"] [host: name h
   # leaves the repository to it and to the next sweep rather than failing. Counting the
   # deferral as a failure put 14 false `status=1` lines in one day's session log (2026-09-23).
   if [ "$live_rc" -eq 0 ]; then
-    if [ "${3:-}" = host ] && [ -n "$_CC_WJ_LOCK_HOLDER" ]; then
-      _cc_wj_lock_deferred_line "$lock" "$_CC_WJ_LOCK_HOLDER" "$scope" "$(_cc_wj_pid_age "$_CC_WJ_LOCK_HOLDER")"
-    else
-      _cc_wj_lock_deferred_line "$lock" "$_CC_WJ_LOCK_HOLDER" "$scope"
-    fi
+    _cc_wj_lock_deferred_line "$lock" "$_CC_WJ_LOCK_HOLDER" "$scope"
     return 2
   fi
   if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -d "$lock" ]; }; then
@@ -5875,20 +5861,18 @@ KEEP
   # some window, and the predicate is monotone (a file newer than N hours is newer than any larger
   # window; a walk that cannot finish at N cannot at a larger one), so a tree that is not idle at
   # the smallest window any removal path asks is kept whatever its status or holders say:
-  #   - the idle window, or none at all for an accepted task (`_cc_wj_done`; such a tree is not
-  #     decided here), or the longer pushed-idle window;
+  #   - the idle window (the pushed-idle window is never shorter), or none at all for an accepted
+  #     task (`_cc_wj_done`; such a tree is not decided here);
   #   - the abandoned window (CC_WJ_ABANDON_HOURS) of an unlanded tree;
   #   - abandon-archive's CC_WJ_ABANDON_DAYS, when its pass runs (shadow too, so what it logs stays).
-  # An unlanded tree that origin does not hold is removed only through the last three, so it is
-  # kept when it is not idle at the smallest of those. Nothing here removes: a tree that passes is
-  # judged below exactly as before, and the recheck before a removal is unchanged.
-  local pg_short pg_pi_min="" pg_keep pg_done pg_idle pg_long pg_landed pg_head0 pg_note
+  # It asks nothing base does not ask of a clean inactive tree, and no network. Nothing here
+  # removes: a tree that passes is judged below exactly as before, and so is the recheck.
+  local pg_short pg_keep pg_done pg_idle pg_note
   pg_short="$idle_hours"
   [ "$abandon_hours" -lt "$pg_short" ] && pg_short="$abandon_hours"
   if [ "$ab_run" = yes ] && ab_days="$(_cc_wj_abandon_days)" && [ $((ab_days * 24)) -lt "$pg_short" ]; then
     pg_short=$((ab_days * 24))
   fi
-  if [ "$reclaim" = 1 ]; then pg_pi_min="$(_cc_wj_pushed_idle_window 0)" || pg_pi_min=""; fi
   for repo in "${repos[@]}"; do
     if [ ! -d "$repo" ]; then
       continue
@@ -6037,10 +6021,10 @@ KEEP
       _cc_wj_tm_tree "$wt_path"
       # Kept before the status and holder reads (see above the repository loop). In the order the
       # keep reasons below are asked: the deny list and the session's own checkout first, as they
-      # are below, then the idle and landed questions. Only a tree whose status is still to be read:
-      # a path the listing marked unsafe or missing goes on to its own keep. Only in an apply run,
-      # which is where the seconds go; a report still reads and shows every tree's pins and claims.
-      pg_landed=""; pg_head0=""; pg_keep=""; pg_note=""
+      # are below, then the idle question. Only a tree whose status is still to be read: a path the
+      # listing marked unsafe or missing goes on to its own keep. Only in an apply run, which is
+      # where the seconds go; a report still reads and shows every tree's pins and claims.
+      pg_keep=""; pg_note=""
       if [ "$trim" -eq 0 ] && [ "$apply" -eq 1 ] && [ "$dirty" = DEFERRED ]; then
         if _cc_wj_denied "$wt_path" "$branch"; then
           pg_keep="$_CC_WJ_DENY_REASON"
@@ -6062,42 +6046,21 @@ PG_KEEP
               pg_idle="$(_cc_wj_idle "$wt_path" "$pg_short")"
               case "$pg_idle" in
                 yes) ;;
-                no) pg_keep=recent-activity; pg_note="changed within ${pg_short}h, the shortest window any removal asks" ;;
-                *) pg_keep=idle-unknown; pg_note="the idle test could not read the whole tree" ;;
+                no) pg_keep="recent-activity"; pg_note="changed within ${pg_short}h, the shortest window any removal asks" ;;
+                *) pg_keep="idle-unknown"; pg_note="the idle test could not read the whole tree" ;;
               esac
-            fi
-            if [ -z "$pg_keep" ]; then
-              # Its HEAD before its landing, as below: the recheck before a removal compares the HEAD
-              # it finds with this one, and the landing found here is the one judged below.
-              _cc_wj_tm landed
-              pg_head0="$(git -C "$wt_path" rev-parse HEAD 2>/dev/null)"
-              pg_landed="$(_cc_wj_landed "$wt_path")"
-              if [ "$pg_landed" = no ] && [ "$(_cc_wj_pushed "$wt_path" "$work/tips")" != yes ]; then
-                pg_long="$abandon_hours"
-                if [ "$ab_run" = yes ] && [ -n "$ab_days" ] && [ $((ab_days * 24)) -lt "$pg_long" ]; then
-                  pg_long=$((ab_days * 24))
-                fi
-                if [ -n "$pg_pi_min" ] && [ "$pg_pi_min" -lt "$pg_long" ] &&
-                   [ "$(_cc_wj_pushed_fetched "$wt_path")" = yes ]; then
-                  pg_long="$pg_pi_min"
-                fi
-                _cc_wj_tm idle
-                if [ "$(_cc_wj_idle "$wt_path" "$pg_long")" != yes ]; then
-                  pg_keep=unlanded; pg_note="not on the base or on origin, and changed within ${pg_long}h"
-                fi
-              fi
             fi
             _cc_wj_tm other
           fi
         fi
         if [ -n "$pg_keep" ]; then
           printf "  WORKTREE  %s\n" "$wt_path"
-          printf "    branch=%s  dirty=-  active=n/a  landed=%s\n" "$branch" "${pg_landed:--}"
+          printf "    branch=%s  dirty=-  active=n/a  landed=-\n" "$branch"
           printf "    classification: KEEP(%s)\n" "$pg_keep"
           [ -z "$pg_note" ] || printf "    kept before the status and holder reads: %s\n" "$pg_note"
           # The abandon pass would have turned it down for the same reason: its window is no shorter.
           case "$pg_keep" in
-            recent-activity|idle-unknown|unlanded)
+            recent-activity|idle-unknown)
               [ "$ab_run" != yes ] || [ -z "$ab_days" ] ||
                 printf "    abandon-archive: kept: a file or git's HEAD or index changed within %s days, or the tree could not be read\n" "$ab_days" ;;
           esac
@@ -6410,10 +6373,10 @@ NR_TRIM
       referenced="no"
       pushed="no"
       _cc_wj_tm landed
-      if [ -n "$pg_landed" ]; then head0="$pg_head0"; else head0="$(git -C "$wt_path" rev-parse HEAD 2>/dev/null)"; fi
+      head0="$(git -C "$wt_path" rev-parse HEAD 2>/dev/null)"
       if [ "$dirty" = "0" ] && [ "$active" = "no" ] && [ "$lease" = "no" ]; then
         [ "$branch" = "(detached)" ] && referenced="$(_cc_wj_referenced "$wt_path")"
-        if [ -n "$pg_landed" ]; then landed="$pg_landed"; else landed="$(_cc_wj_landed "$wt_path")"; fi
+        landed="$(_cc_wj_landed "$wt_path")"
         [ "$landed" = no ] && pushed="$(_cc_wj_pushed "$wt_path" "$work/tips")"
         case "$landed" in
           ancestor|content|pr) _cc_wj_tm idle; idle="$(_cc_wj_idle "$wt_path" "$wt_idle_hours")" ;;
@@ -7091,32 +7054,19 @@ _cc_wj_run() {
   # repositories, and a run over every repository only to another such run. One machine-wide
   # lock let the per-repository SessionEnd sweeps hold it about 79% of the day, so the hourly
   # sweep, its pressure trim and disk-janitor's trim all ended without running.
-  #
-  # The yield is asymmetric (stima-api#13464): a run given --repo also ends when a live run over
-  # every repository holds its lock, which it only reads, since that run covers its repositories.
-  # On 2026-12-18 a scheduled sweep ran beside two SessionEnd sweeps and took 1,804 s where each
-  # took 389 s. A run over every repository never yields to a --repo run, so it is never starved.
   _CC_WJ_SWEEP_LOCK=""
   if [ "$applying" -eq 1 ]; then
-    local scope="" prev="" all_lock
+    local scope="" prev=""
     for arg in "$@"; do
       [ "$prev" = --repo ] && scope="$scope $arg"
       prev="$arg"
     done
-    all_lock="$(_cc_wj_state_dir)/worktree-janitor-sweep.lock"
-    sweep_lock="$all_lock"
+    sweep_lock="$(_cc_wj_state_dir)/worktree-janitor-sweep.lock"
     [ -z "$scope" ] || sweep_lock="$(_cc_wj_state_dir)/worktree-janitor-sweep-$(printf '%s' "$scope" | cksum | cut -d' ' -f1).lock"
     mkdir -p "$(_cc_wj_state_dir)" 2>/dev/null
     _cc_wj_capture_run_pid || _CC_WJ_RUN_PID=""
     lock_rc=0
-    if [ -n "$scope" ] && _cc_wj_lock_live "$all_lock"; then
-      _cc_wj_lock_deferred_line "$all_lock" "$_CC_WJ_LOCK_HOLDER" \
-        "on this host: a run over every repository covers these" \
-        "$( [ -z "$_CC_WJ_LOCK_HOLDER" ] || _cc_wj_pid_age "$_CC_WJ_LOCK_HOLDER")"
-      lock_rc=2
-    else
-      _cc_wj_lock "$sweep_lock" "on this host" host || lock_rc=$?
-    fi
+    _cc_wj_lock "$sweep_lock" "on this host" || lock_rc=$?
     case "$lock_rc" in
       0) _CC_WJ_SWEEP_LOCK="$sweep_lock" ;;
       2)

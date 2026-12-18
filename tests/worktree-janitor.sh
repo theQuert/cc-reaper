@@ -2837,14 +2837,11 @@ chmod +x "$STATUS_STUBS/git"
 OUT_B_LAZY="$TMPDIR_ROOT/out-budget-lazy.txt"
 CC_WJ_STATE_DIR="$B_STATE" CC_WJ_SWEEP_BUDGET_SECONDS=1 \
   PATH="$STATUS_STUBS:$BUDGET_STUBS:$STUBS_IDLE:$PATH" bash "$WJ" --repo "$B_ROOT/primary" --apply > "$OUT_B_LAZY" 2>&1
-# That tree (a commit of its own, changed just now) is kept as unlanded before its status is read
-# at all (stima-api#13464): an unlanded tree is removed only once idle for the abandoned window.
-expect_yes "budget: a run that examined one worktree read no status of the three it did not examine, nor of that one" \
-  test "$(examined "$OUT_B_LAZY" | wc -w | tr -d ' '):$(wc -l < "$STATUS_LOG" | tr -d ' ')" = "1:0"
-expect_yes "budget: and kept it as unlanded before its status read" \
-  bash -c 'b="$(grep -A3 "^  WORKTREE  " "$1")"; printf "%s\n" "$b" | grep -q " dirty=- " &&
-    printf "%s\n" "$b" | grep -q "classification: KEEP(unlanded)$" &&
-    printf "%s\n" "$b" | grep -q "kept before the status and holder reads: "' _ "$OUT_B_LAZY"
+expect_yes "budget: a run that examined one worktree read one status, not all four" \
+  test "$(examined "$OUT_B_LAZY" | wc -w | tr -d ' '):$(wc -l < "$STATUS_LOG" | tr -d ' ')" = "1:1"
+expect_yes "budget: and judged it by that status (clean, a commit of its own: KEEP(unlanded))" \
+  bash -c 'b="$(grep -A2 "^  WORKTREE  " "$1")"; printf "%s\n" "$b" | grep -q " dirty=0 " &&
+    printf "%s\n" "$b" | grep -q "classification: KEEP(unlanded)$"' _ "$OUT_B_LAZY"
 
 # One applying sweep on the host: a live holder of the state directory's sweep lock means
 # this run ends before any scan, with status 0, and removes nothing.
@@ -2891,15 +2888,20 @@ expect_yes "sweep lock: a report run is not held by it" \
   bash -c 'CC_WJ_STATE_DIR="$1" PATH="$2" bash "$3" --repo "$4" | grep -q "classification: REMOVABLE"' \
     _ "$SW_STATE" "$SW_STUBS:$STUBS_IDLE:$PATH" "$WJ" "$SW_ROOT/primary"
 kill "$SW_HOLDER" 2>/dev/null; wait "$SW_HOLDER" 2>/dev/null
-# The holder above is dead now; its lock is taken over and the sweep removes, then releases it.
-# (A live sweep over every repository would stop this run: stima-api#13464, pinned in
-# tests/worktree-janitor-sweep-lock-first.sh; the all-repository lock is left alone here.)
+# A live sweep over every repository holds its own lock; a run over one repository does not
+# yield to it (the repository lock orders the two), so the hourly sweep and a SessionEnd
+# sweep never starve each other.
+bash -c 'exec -a worktree-janitor-sweep-holder sleep 30' &
+SW_ALL_HOLDER=$!
+sleep 0.3
+mkdir -p "$SW_ALL_LOCK"; echo "$SW_ALL_HOLDER" > "$SW_ALL_LOCK/pid"; ps -o command= -p "$SW_ALL_HOLDER" > "$SW_ALL_LOCK/cmd"
 OUT_SW2="$TMPDIR_ROOT/out-sweep-lock2.txt"
 CC_WJ_STATE_DIR="$SW_STATE" PATH="$SW_STUBS:$STUBS_IDLE:$PATH" \
   bash "$WJ" --repo "$SW_ROOT/primary" --apply > "$OUT_SW2" 2>&1
-expect_no "sweep lock: a dead holder's lock is taken over and the sweep removes" test -d "$SW_ROOT/wt-landed"
+expect_no "sweep lock: a dead holder's lock is taken over and the sweep removes, beside a live all-repository sweep" test -d "$SW_ROOT/wt-landed"
 expect_no "sweep lock: and released afterwards" test -e "$SW_LOCK"
-expect_no "sweep lock: and the all-repository lock is not made" test -e "$SW_ALL_LOCK"
+expect_yes "sweep lock: the all-repository holder's lock is left alone" test -e "$SW_ALL_LOCK/pid"
+kill "$SW_ALL_HOLDER" 2>/dev/null; wait "$SW_ALL_HOLDER" 2>/dev/null
 
 # Removal is not starved by a slow scan. Four landed worktrees and a 1 s budget that the
 # 1.2 s lsof stub always outruns, so the run examines exactly one: the progress floor. Each

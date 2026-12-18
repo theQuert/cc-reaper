@@ -33,21 +33,13 @@
   holder. The 7 day bound and the holder checks are unchanged.
 
 ### Changed
-- **`worktree-janitor.sh`: a tree the cheaper questions keep is kept before its status and holder reads (stima-api #13464).**
+- **`worktree-janitor.sh`: an apply run keeps a tree that is not idle before its status and holder reads (stima-api #13464).**
   On 2026-12-18 `status` (143-386 s) and `holders` (119-877 s) were most of every apply run and were paid for every
-  tree, while 75 to 93 trees a run were kept. The removal phase of an apply run now asks first (a report still reads every tree), after the deny list and the session's
-  own checkout, whether the tree is idle at the shortest window any removal path asks (`KEEP(recent-activity)` if not;
-  an accepted task is not decided here), and whether an unlanded tree origin does not hold is idle at the shortest window
-  of the paths that remove one (`KEEP(unlanded)` if not). The set removed is the same; some kept trees name an earlier
-  reason. The steps line ends with `status_trees=N holders_trees=N`.
-- **`worktree-janitor.sh`: a `--repo` run yields to a live run over every repository (stima-api #13464).**
-  The host sweep lock is per scope, so a SessionEnd sweep (`--repo`) and the hourly sweep over every
-  repository each took their own and ran side by side: on 2026-12-18 a scheduled sweep ran beside two
-  SessionEnd sweeps and took 1,804 s where they took 389 s each. A run given `--repo` now also ends at once,
-  with status 0 and `another worktree-janitor sweep (pid N, running Ns) holds ...`, when a live run over
-  every repository holds `worktree-janitor-sweep.lock`, which it only reads. A run over every repository
-  still yields only to another such run, so a SessionEnd sweep never stops it or its pressure trim; a dead
-  holder stops neither; report runs take no lock.
+  tree, while 75 to 93 trees a run were kept. The removal phase of an apply run now asks first, after the deny list
+  and the session's own checkout, whether the tree is idle at the shortest window any removal path asks
+  (`KEEP(recent-activity)`, or `KEEP(idle-unknown)`, if not; an accepted task is not decided here). A report still
+  reads every tree. The set removed is the same; some kept trees name an earlier reason. The steps line ends with
+  `status_trees=N holders_trees=N`.
 - **`session-reaper.py`: `ORACLE_NOT_MINE`, `STATE_DONE` and `DONE_RELEASE` are `apply` by default (stima-api#12453).**
   In shadow none of them ever closed a session: `ORACLE_NOT_MINE` and `DONE_RELEASE` are pull-request-only sources that
   clean rounds never promote, and `STATE_DONE`'s live counter showed streaks of 273 to 470 rounds that verified none. A
