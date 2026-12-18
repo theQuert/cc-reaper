@@ -19,6 +19,16 @@
   `tests/worktree-janitor-abandon-archive.sh`.
 
 ### Fixed
+- **`worktree-janitor.sh`: a wip send that failed is named and remembered, so the next sweep does not pay for it again (stima-api #13464).**
+  On the live host four trees of one repository failed `_cc_wj_wip_send` every hourly sweep, each after 98 to 214 s in the
+  pre-removal `holders` step, and the sweep ran out of its budget with 33 trees unexamined; the send discarded every error.
+  Now the kept line and the log carry `WIP-SEND-FAILED <worktree>: <why>` (`ref-format`, `head`, `tree`, `commit`,
+  `push: timeout` or `push: refused: <git's first line, URLs and tokens removed, 160 characters>`, `read-back`, `changed`),
+  and the failure is recorded (path, HEAD, epoch, why; one row per tree, `<state dir>/wip-send-failed.tsv`). A tree with a
+  record for its current HEAD younger than `CC_WJ_WIP_RETRY_HOURS` (default 24; 0 turns it off) is not a wip candidate: it keeps as
+  the dirty tree it is, prints `wip send failed N h ago (<why>); retried after M h or a new commit`, and skips the recheck. An
+  unreadable or malformed record file is no record (the send is tried). Such a tree is also not offered to `abandon-archive` (shadow or auto): it only skips the send, so it can never be removed or archived by this change; a record epoch that is not a canonical positive decimal is no record.
+  Tests: `tests/worktree-janitor-wip-retry.sh`.
 - **`wip-backup.sh`: a vanished worktree or file during the snapshot counted as a failure (stima-api #6207).**
   The race between `ls-files` and `add` made a run log `add failed` / `FAIL snapshot` and exit 1 (seen 2026-11-20 and
   2026-11-24). A checkout that is gone when the snapshot fails is now skipped with a `skip` line; a vanished file gets

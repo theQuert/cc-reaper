@@ -61,6 +61,8 @@ Environment:
                           tracked edits and untracked files are first pushed to
                           refs/wip/$CC_WJ_WIP_LABEL/<name>-<UTC stamp> (only with --apply)
                           and read back. 0: landed on the base branch only
+  CC_WJ_WIP_RETRY_HOURS   A tree whose wip send failed is not sent again at the same HEAD for this
+                          many hours; it stays a dirty keep meanwhile (default: 24; 0 = always try)
   CC_WJ_WIP_LABEL         Namespace under refs/wip/ for those snapshots (default: macmini)
   CC_WJ_NOTIFY_MIN_GB     Disk savings threshold in GB to trigger notification (default: 1)
   CC_WJ_COOLDOWN_SECS     Notification cooldown in seconds (default: 3600)
@@ -4986,23 +4988,92 @@ _cc_wj_wip_tree() { # <worktree>
   printf '%s\n' "$tree"
 }
 
+# How long a failed wip send is remembered (CC_WJ_WIP_RETRY_HOURS, default 24; 0 = not at all).
+_cc_wj_wip_retry_hours() {
+  local v="${CC_WJ_WIP_RETRY_HOURS:-24}"
+  case "$v" in
+    ''|*[!0-9]*|??????*) return 1 ;;
+  esac
+  echo $((10#$v))
+}
+
+# One row per worktree: path<TAB>HEAD<TAB>epoch<TAB>why, in <state>/wip-send-failed.tsv. A row is
+# replaced by the next failure of its tree and dropped by a success or when the tree is gone. An
+# unreadable or malformed file is no record: the send is tried, which only costs the send.
+_cc_wj_wip_fail_file() { printf '%s\n' "$(_cc_wj_state_dir)/wip-send-failed.tsv"; }
+
+# Record a failure: <worktree> <HEAD> <why>. Forget the tree: <worktree> -.
+_cc_wj_wip_fail_put() {
+  local file tmp rp rh re rw tab
+  tab="$(printf '\t')"
+  file="$(_cc_wj_wip_fail_file)"; tmp="$file.tmp.${_CC_WJ_RUN_PID:-$$}"
+  [ "$2" != - ] || [ -e "$file" ] || return 0
+  mkdir -p "$(dirname "$file")" 2>/dev/null
+  {
+    if [ -r "$file" ]; then
+      while IFS="$tab" read -r rp rh re rw; do
+        [ "$rp" != "$1" ] || continue
+        case "$re" in ''|0*|*[!0-9]*) continue ;; esac
+        [ "${#re}" -le 12 ] || continue
+        [ -n "$rh" ] && [ -n "$rw" ] && [ -d "$rp" ] || continue
+        printf '%s\t%s\t%s\t%s\n' "$rp" "$rh" "$re" "$rw"
+      done < "$file"
+    fi
+    [ "$2" = - ] || printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$(date +%s)" "$(printf '%s' "$3" | tr '\t\n' '  ')"
+  } > "$tmp" 2>/dev/null && mv -f "$tmp" "$file" 2>/dev/null || rm -f "${tmp:?}" 2>/dev/null
+  return 0
+}
+
+# Prints "<epoch><TAB><why>" and succeeds when a row for <worktree> at <HEAD> exists.
+_cc_wj_wip_fail_get() { # <worktree> <HEAD>
+  local row
+  row="$(cat "$(_cc_wj_wip_fail_file)" 2>/dev/null | CC_WJ_P="$1" CC_WJ_H="$2" LC_ALL=C awk -F'\t' \
+    'NF == 4 && $3 ~ /^[1-9][0-9]*$/ && length($3) <= 12 && $1 == ENVIRON["CC_WJ_P"] && $2 == ENVIRON["CC_WJ_H"] { print $3 "\t" $4; exit }')"
+  [ -n "$row" ] || return 1
+  printf '%s\n' "$row"
+}
+
 # Send a snapshot of worktree $2 (repo $1) to $3 on origin and prove it arrived: origin
 # must list that ref at the commit made here, and the worktree must still hold exactly the
-# tree that was sent. Anything less returns 1 and the worktree stays.
+# tree that was sent. Anything less returns 1 and the worktree stays, with _CC_WJ_WIP_WHY set to
+# the step that failed: ref-format, head, tree, commit, push (timeout, or refused: git's first
+# line, URLs and tokens removed, cut to 160), read-back, changed.
+_CC_WJ_WIP_WHY=""
 _cc_wj_wip_send() { # <repo> <worktree> <ref>
-  local repo="$1" wt="$2" ref="$3" head tree commit t again
+  local repo="$1" wt="$2" ref="$3" head tree commit t again errf rc msg
+  _CC_WJ_WIP_WHY="push: no valid timeout setting"
   t="$(_cc_wj_fetch_timeout_seconds)" || return 1
+  _CC_WJ_WIP_WHY="ref-format"
   git check-ref-format "$ref" 2>/dev/null || return 1
+  _CC_WJ_WIP_WHY="head"
   head="$(git -C "$wt" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null)" || return 1
+  _CC_WJ_WIP_WHY="tree"
   tree="$(_cc_wj_wip_tree "$wt")" || return 1
+  _CC_WJ_WIP_WHY="commit"
   commit="$(GIT_AUTHOR_NAME=cc-reaper GIT_COMMITTER_NAME=cc-reaper \
             GIT_AUTHOR_EMAIL=cc-reaper@localhost GIT_COMMITTER_EMAIL=cc-reaper@localhost \
             git -C "$wt" commit-tree "$tree" -p "$head" -m "wip: $(basename "$wt") before reclaim" 2>/dev/null)" || return 1
-  GIT_TERMINAL_PROMPT=0 _cc_wj_with_timeout "$t" git -C "$repo" push -q --no-progress origin "$commit:$ref" >/dev/null 2>&1 || return 1
+  errf="$(mktemp "${work:-${TMPDIR:-/tmp}}/cc-wj-wip-push.XXXXXX" 2>/dev/null)" || errf=/dev/null
+  GIT_TERMINAL_PROMPT=0 _cc_wj_with_timeout "$t" git -C "$repo" push -q --no-progress origin "$commit:$ref" >/dev/null 2>"$errf"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ "$rc" -eq 124 ]; then
+      _CC_WJ_WIP_WHY="push: timeout after ${t}s"
+    else
+      msg="$(head -n 1 "$errf" 2>/dev/null | tr '\t' ' ' | sed -E 's#[A-Za-z][A-Za-z0-9+.-]*://[^[:space:]]*#<url>#g; s/(Authorization|authorization|AUTHORIZATION)[=:] *[^[:space:]]+( +[^[:space:]]+)?/Authorization=<removed>/g; s/(Bearer|bearer) +[^[:space:]]+/Bearer <removed>/g; s/(token|Token|TOKEN|password|Password|PASSWORD|secret|Secret|SECRET|authorization|Authorization|bearer|Bearer|key|Key|KEY)[=: ]+[^[:space:]]+/\1=<removed>/g; s/(ghp|gho|ghs|ghu|ghr|github_pat|glpat|xox[abp])[-_A-Za-z0-9]{6,}/<removed>/g' | cut -c1-160)"
+      _CC_WJ_WIP_WHY="push: refused: ${msg:-no message} (exit $rc)"
+    fi
+    [ "$errf" = /dev/null ] || rm -f "${errf:?}"
+    return 1
+  fi
+  [ "$errf" = /dev/null ] || rm -f "${errf:?}"
+  _CC_WJ_WIP_WHY="read-back"
   [ "$(_cc_wj_with_timeout "$t" git -C "$repo" ls-remote origin "$ref" 2>/dev/null | awk '{ print $1 }')" = "$commit" ] ||
     return 1
+  _CC_WJ_WIP_WHY="changed"
   again="$(_cc_wj_wip_tree "$wt")" || return 1
   [ "$again" = "$tree" ] || return 1
+  _CC_WJ_WIP_WHY=""
   _CC_WJ_WIP_COMMIT="$commit"
 }
 
@@ -5582,7 +5653,7 @@ _cc_wj_run_inner() {
     return 2
   fi
 
-  local idle_hours session_grace_hours abandon_hours status_timeout fetch_timeout sweep_budget phase_start knob
+  local idle_hours session_grace_hours abandon_hours wip_retry wf_head wf_row wf_age wip_note status_timeout fetch_timeout sweep_budget phase_start knob
   phase_start="$(date +%s)"
   _cc_wj_tm_reset "$apply"
   if ! idle_hours="$(_cc_wj_idle_hours)"; then
@@ -5595,6 +5666,10 @@ _cc_wj_run_inner() {
   fi
   if ! abandon_hours="$(_cc_wj_abandon_hours)"; then
     echo "worktree-janitor: CC_WJ_ABANDON_HOURS=${CC_WJ_ABANDON_HOURS:-} is not a whole number of hours below 100000; scanned and removed nothing" >&2
+    return 2
+  fi
+  if ! wip_retry="$(_cc_wj_wip_retry_hours)"; then
+    echo "worktree-janitor: CC_WJ_WIP_RETRY_HOURS=${CC_WJ_WIP_RETRY_HOURS:-} is not a whole number of hours below 100000; scanned and removed nothing" >&2
     return 2
   fi
   if ! status_timeout="$(_cc_wj_git_status_timeout_seconds)"; then
@@ -6152,7 +6227,7 @@ DEFERRED_LINE
       # Only tracked edits and untracked files stand in the way: a snapshot of them reaches
       # refs/wip on origin before removal, so every gate below is asked as of a clean tree.
       # An ignored file that is not regenerable is not in a snapshot and keeps the tree.
-      wip="no"; wip_dirty=""; wip_ref=""
+      wip="no"; wip_dirty=""; wip_ref=""; wip_note=""
       case "$dirty" in
         ''|0|*[!0-9]*) ;;
         *)
@@ -6161,10 +6236,23 @@ DEFERRED_LINE
               *'!! '*) ;;
               *)
                 if _cc_wj_wip_ok "$wt_path" "" cached; then
-                  wip="yes"; wip_dirty="$dirty"; dirty=0
-                  wip_name="$(basename "$wt_path")"; wip_name="${wip_name//[^A-Za-z0-9._-]/-}"
-                  wip_name="$(printf '%s' "$wip_name" | sed 's/^[.-]*//')"
-                  wip_ref="refs/wip/${CC_WJ_WIP_LABEL:-macmini}/${wip_name}-$(date -u +%Y%m%dT%H%M%SZ)"
+                  # A send that failed for this very HEAD is not tried again before the retry
+                  # window ends: the tree stays the dirty tree it is, and never reaches the
+                  # pre-removal recheck. Anything unreadable here is no record.
+                  wf_head=""; wf_row=""
+                  if [ "$wip_retry" -gt 0 ] && wf_head="$(git -C "$wt_path" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null)" &&
+                     wf_row="$(_cc_wj_wip_fail_get "$wt_path" "$wf_head")"; then
+                    wf_age=$(( $(date +%s) - 10#${wf_row%%$'\t'*} ))
+                    if [ "$wf_age" -ge 0 ] && [ "$wf_age" -lt $((wip_retry * 3600)) ]; then
+                      wip_note="wip send failed $((wf_age / 3600)) h ago (${wf_row#*$'\t'}); retried after $wip_retry h or a new commit"
+                    fi
+                  fi
+                  if [ -z "$wip_note" ]; then
+                    wip="yes"; wip_dirty="$dirty"; dirty=0
+                    wip_name="$(basename "$wt_path")"; wip_name="${wip_name//[^A-Za-z0-9._-]/-}"
+                    wip_name="$(printf '%s' "$wip_name" | sed 's/^[.-]*//')"
+                    wip_ref="refs/wip/${CC_WJ_WIP_LABEL:-macmini}/${wip_name}-$(date -u +%Y%m%dT%H%M%SZ)"
+                  fi
                 fi ;;
             esac
           fi ;;
@@ -6586,7 +6674,9 @@ KEEP
       # kept for exactly that reason; shadow logs what it would do, and the classification stays.
       abandon=no; ab_note=""
       [ "$LSOF_OK/${ACTIVE_OK:-}" = yes/yes ] || ab_blind=1
-      if [ "$ab_run" = yes ] && ab_days="$(_cc_wj_abandon_days)"; then
+      # Not asked of a tree held back only by a remembered wip failure: before the memory it was
+      # REMOVABLE(wip-pushed) and never reached this rule, and the memory must not hand it to it.
+      if [ "$ab_run" = yes ] && [ -z "$wip_note" ] && ab_days="$(_cc_wj_abandon_days)"; then
         case "$classification" in
           'KEEP(unlanded)'|KEEP\(unrebuildable=*\))
             ab_plan="$work/abandon-plan"; rm -rf "${ab_plan:?}"; mkdir -p "$ab_plan"
@@ -6618,6 +6708,7 @@ KEEP
       printf "    branch=%s  dirty=%s  ahead=%s  push=%s  active=%s  recent=%s  landed=%s  idle=%s\n" \
         "$branch" "${wip_dirty:-$dirty}" "$ahead" "$push_state" "$active" "$lease" "$landed" "$idle"
       printf "    classification: %s\n" "$classification"
+      [ -z "$wip_note" ] || printf "    %s\n" "$wip_note"
       [ -z "$nr_note" ] || printf "    %s\n" "$nr_note"
       [ -z "$uk_note" ] || printf "    %s\n" "$uk_note"
       [ -z "$pi_note" ] || printf "    %s\n" "$pi_note"
@@ -6825,10 +6916,14 @@ KEEP
               # Last step before the one irreversible one, and the only way a dirty tree is
               # removed: its edits must be on origin, read back, and unchanged since.
               if ! _cc_wj_wip_send "$repo" "$wt_path" "$wip_ref"; then
-                printf "    → kept: its edits could not be pushed to %s and read back\n" "$wip_ref"
+                printf "    → kept: its edits could not be pushed to %s and read back: WIP-SEND-FAILED %s: %s\n" \
+                  "$wip_ref" "$wt_path" "$_CC_WJ_WIP_WHY"
+                _cc_wj_log_write "WIP-SEND-FAILED $wt_path: $_CC_WJ_WIP_WHY"
+                [ "$wip_retry" -eq 0 ] || _cc_wj_wip_fail_put "$wt_path" "$head0" "$_CC_WJ_WIP_WHY"
                 total_kept=$((total_kept + 1))
                 continue
               fi
+              _cc_wj_wip_fail_put "$wt_path" -
               printf "    → wip pushed: %s at %s\n" "$wip_ref" "$_CC_WJ_WIP_COMMIT"
               _cc_wj_log_write "wip pushed: $wip_ref $_CC_WJ_WIP_COMMIT for $wt_path"
             fi

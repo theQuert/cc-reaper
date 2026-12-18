@@ -67,6 +67,8 @@ jobs:
         run: bash tests/worktree-janitor.sh
       - name: worktree-janitor-reclaim
         run: bash tests/worktree-janitor-reclaim.sh
+      - name: worktree-janitor-wip-retry
+        run: bash tests/worktree-janitor-wip-retry.sh
       - name: reclaim-byproducts
         run: bash tests/reclaim-byproducts.sh
       - name: reclaim-byproducts-watchdog

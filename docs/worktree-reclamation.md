@@ -138,6 +138,16 @@ Things that are easy to get wrong:
   repository per run; if it fails nothing counts as pushed.
 - **A report sends nothing.** It prints `would push wip: N entries to <ref>`; only `--apply`
   makes the ref, right before the removal, so a refused or failed push keeps the worktree.
+- **A failed send is named and remembered.** The kept line and the log say `WIP-SEND-FAILED <worktree>: <why>`
+  (`ref-format`, `head`, `tree`, `commit`, `push: timeout` or `push: refused: <git's first line, credentials removed>`,
+  `read-back`, `changed`). The failure is recorded in `<state dir>/wip-send-failed.tsv` (path, HEAD, epoch, why; one
+  row per worktree, replaced by a new failure, dropped by a success or when the tree is gone). While a record for the
+  tree's current HEAD is younger than `CC_WJ_WIP_RETRY_HOURS` (default 24; `0` turns it off) the tree is not a wip
+  candidate: it stays the dirty `KEEP(unrebuildable=N)` tree, prints `wip send failed N h ago (<why>); retried after M h
+  or a new commit`, and does not reach the pre-removal recheck. A new commit or the end of the window tries the send
+  again. An unreadable or malformed state file (or a row whose epoch is not a canonical positive decimal) is no
+  record: the send is tried. Such a tree is not offered to `abandon-archive` either, in shadow or auto mode, so the
+  memory only skips a send and never lets a tree be archived or removed that was kept before.
 - **A snapshot holds no ignored file.** An ignored file nothing rebuilds (`.env`, a local
   database) keeps the tree as before. A nested repository would be recorded as a bare commit
   id, so it fails the snapshot and keeps the tree.
