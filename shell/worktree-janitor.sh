@@ -391,12 +391,15 @@ _cc_wj_log_write_changed() { # <key> <text>
 # recheck action other. A tree is opened by _cc_wj_tm_tree and closed by the next or by
 # _cc_wj_tm_tree_end; a tree at or over CC_WJ_SLOW_TREE_SECS (default 60) gets a `slow tree:` line
 # with its basename, its seconds and its slowest step. Lines are written only by an apply run.
+# The steps line ends with status_trees= (trees whose status was read) and holders_trees= (trees for
+# which any holder step ran), so what the kept-before-the-reads decision saves is read from the log.
 _cc_wj_tm_reset() { # <apply 0|1>
   _CC_WJ_TM_LOG="${1:-0}"; _CC_WJ_TM_AT=$SECONDS; _CC_WJ_TM_CUR=other; _CC_WJ_TM_TREE=""; _CC_WJ_TM_TREES=0
   _CC_WJ_TM_SLOW="${CC_WJ_SLOW_TREE_SECS:-60}"
   case "$_CC_WJ_TM_SLOW" in ''|*[!0-9]*|??????*) _CC_WJ_TM_SLOW=60 ;; *) _CC_WJ_TM_SLOW=$((10#$_CC_WJ_TM_SLOW)) ;; esac
   _CC_WJ_TP_status=0; _CC_WJ_TP_fetch=0; _CC_WJ_TP_landed=0; _CC_WJ_TP_holders=0; _CC_WJ_TP_idle=0
   _CC_WJ_TP_size=0; _CC_WJ_TP_abandon=0; _CC_WJ_TP_recheck=0; _CC_WJ_TP_action=0; _CC_WJ_TP_other=0
+  _CC_WJ_TM_N_status=0; _CC_WJ_TM_N_holders=0; _CC_WJ_TM_HELD=0
   _cc_wj_tm_tree_zero
 }
 _cc_wj_tm_tree_zero() {
@@ -422,6 +425,7 @@ _cc_wj_tm() { # <step>
     esac
   fi
   _CC_WJ_TM_CUR="${1:-other}"
+  [ "$_CC_WJ_TM_CUR" != holders ] || [ -z "${_CC_WJ_TM_TREE:-}" ] || _CC_WJ_TM_HELD=1
   return $rc
 }
 _cc_wj_tm_tree() { # <worktree path>
@@ -435,6 +439,8 @@ _cc_wj_tm_tree_end() {
   local rc=$? total best=other bestv=0 s v
   _cc_wj_tm other
   [ -n "${_CC_WJ_TM_TREE:-}" ] || return $rc
+  [ "${_CC_WJ_TM_HELD:-0}" != 1 ] || _CC_WJ_TM_N_holders=$((${_CC_WJ_TM_N_holders:-0} + 1))
+  _CC_WJ_TM_HELD=0
   total=$((_CC_WJ_TT_status + _CC_WJ_TT_fetch + _CC_WJ_TT_landed + _CC_WJ_TT_holders + _CC_WJ_TT_idle +
     _CC_WJ_TT_size + _CC_WJ_TT_abandon + _CC_WJ_TT_recheck + _CC_WJ_TT_action + _CC_WJ_TT_other))
   if [ "$_CC_WJ_TM_LOG" = 1 ] && [ "$total" -ge "$_CC_WJ_TM_SLOW" ]; then
@@ -451,7 +457,7 @@ _cc_wj_tm_summary() { # <phase> <elapsed seconds>
   local rc=$?
   _cc_wj_tm_tree_end
   [ "$_CC_WJ_TM_LOG" = 1 ] &&
-    _cc_wj_log_write "$1 phase steps: status=${_CC_WJ_TP_status}s fetch=${_CC_WJ_TP_fetch}s landed=${_CC_WJ_TP_landed}s holders=${_CC_WJ_TP_holders}s idle=${_CC_WJ_TP_idle}s size=${_CC_WJ_TP_size}s abandon=${_CC_WJ_TP_abandon}s recheck=${_CC_WJ_TP_recheck}s action=${_CC_WJ_TP_action}s other=${_CC_WJ_TP_other}s trees=$_CC_WJ_TM_TREES elapsed=$2s"
+    _cc_wj_log_write "$1 phase steps: status=${_CC_WJ_TP_status}s fetch=${_CC_WJ_TP_fetch}s landed=${_CC_WJ_TP_landed}s holders=${_CC_WJ_TP_holders}s idle=${_CC_WJ_TP_idle}s size=${_CC_WJ_TP_size}s abandon=${_CC_WJ_TP_abandon}s recheck=${_CC_WJ_TP_recheck}s action=${_CC_WJ_TP_action}s other=${_CC_WJ_TP_other}s trees=$_CC_WJ_TM_TREES elapsed=$2s status_trees=${_CC_WJ_TM_N_status:-0} holders_trees=${_CC_WJ_TM_N_holders:-0}"
   return $rc
 }
 
@@ -5863,6 +5869,26 @@ KEEP
   if [ "$trim" -eq 0 ] && ! command -v gh >/dev/null 2>&1; then
     echo "worktree-janitor: gh is not on PATH, so this run cannot prove landing by a merged pull request; such worktrees stay kept"
   fi
+  # Kept before the status and holder reads (stima-api#13464). Those two were most of every sweep
+  # (status 143 to 386 s, holders 119 to 877 s, 2026-12-18) and were paid for every tree, though 75
+  # to 93 trees a run were kept. Every way a tree is removed needs `_cc_wj_idle` to answer yes for
+  # some window, and the predicate is monotone (a file newer than N hours is newer than any larger
+  # window; a walk that cannot finish at N cannot at a larger one), so a tree that is not idle at
+  # the smallest window any removal path asks is kept whatever its status or holders say:
+  #   - the idle window, or none at all for an accepted task (`_cc_wj_done`; such a tree is not
+  #     decided here), or the longer pushed-idle window;
+  #   - the abandoned window (CC_WJ_ABANDON_HOURS) of an unlanded tree;
+  #   - abandon-archive's CC_WJ_ABANDON_DAYS, when its pass runs (shadow too, so what it logs stays).
+  # An unlanded tree that origin does not hold is removed only through the last three, so it is
+  # kept when it is not idle at the smallest of those. Nothing here removes: a tree that passes is
+  # judged below exactly as before, and the recheck before a removal is unchanged.
+  local pg_short pg_pi_min="" pg_keep pg_done pg_idle pg_long pg_landed pg_head0 pg_note
+  pg_short="$idle_hours"
+  [ "$abandon_hours" -lt "$pg_short" ] && pg_short="$abandon_hours"
+  if [ "$ab_run" = yes ] && ab_days="$(_cc_wj_abandon_days)" && [ $((ab_days * 24)) -lt "$pg_short" ]; then
+    pg_short=$((ab_days * 24))
+  fi
+  if [ "$reclaim" = 1 ]; then pg_pi_min="$(_cc_wj_pushed_idle_window 0)" || pg_pi_min=""; fi
   for repo in "${repos[@]}"; do
     if [ ! -d "$repo" ]; then
       continue
@@ -6009,10 +6035,83 @@ KEEP
       fi
       wt_index=$((wt_index + 1))
       _cc_wj_tm_tree "$wt_path"
+      # Kept before the status and holder reads (see above the repository loop). In the order the
+      # keep reasons below are asked: the deny list and the session's own checkout first, as they
+      # are below, then the idle and landed questions. Only a tree whose status is still to be read:
+      # a path the listing marked unsafe or missing goes on to its own keep. Only in an apply run,
+      # which is where the seconds go; a report still reads and shows every tree's pins and claims.
+      pg_landed=""; pg_head0=""; pg_keep=""; pg_note=""
+      if [ "$trim" -eq 0 ] && [ "$apply" -eq 1 ] && [ "$dirty" = DEFERRED ]; then
+        if _cc_wj_denied "$wt_path" "$branch"; then
+          pg_keep="$_CC_WJ_DENY_REASON"
+        else
+          if [ -n "$keep_paths" ]; then
+            wt_phys="$(_cc_wj_realpath "$wt_path")"
+            while IFS= read -r kp; do
+              [ -n "$kp" ] || continue
+              case "$kp/" in "${wt_phys%/}"/*) pg_keep=this-session ;; esac
+            done <<PG_KEEP
+$keep_paths
+PG_KEEP
+          fi
+          if [ -z "$pg_keep" ]; then
+            _cc_wj_tm status
+            pg_done="$(_cc_wj_done "$wt_path")"
+            if [ "$pg_done" != yes ]; then
+              _cc_wj_tm idle
+              pg_idle="$(_cc_wj_idle "$wt_path" "$pg_short")"
+              case "$pg_idle" in
+                yes) ;;
+                no) pg_keep=recent-activity; pg_note="changed within ${pg_short}h, the shortest window any removal asks" ;;
+                *) pg_keep=idle-unknown; pg_note="the idle test could not read the whole tree" ;;
+              esac
+            fi
+            if [ -z "$pg_keep" ]; then
+              # Its HEAD before its landing, as below: the recheck before a removal compares the HEAD
+              # it finds with this one, and the landing found here is the one judged below.
+              _cc_wj_tm landed
+              pg_head0="$(git -C "$wt_path" rev-parse HEAD 2>/dev/null)"
+              pg_landed="$(_cc_wj_landed "$wt_path")"
+              if [ "$pg_landed" = no ] && [ "$(_cc_wj_pushed "$wt_path" "$work/tips")" != yes ]; then
+                pg_long="$abandon_hours"
+                if [ "$ab_run" = yes ] && [ -n "$ab_days" ] && [ $((ab_days * 24)) -lt "$pg_long" ]; then
+                  pg_long=$((ab_days * 24))
+                fi
+                if [ -n "$pg_pi_min" ] && [ "$pg_pi_min" -lt "$pg_long" ] &&
+                   [ "$(_cc_wj_pushed_fetched "$wt_path")" = yes ]; then
+                  pg_long="$pg_pi_min"
+                fi
+                _cc_wj_tm idle
+                if [ "$(_cc_wj_idle "$wt_path" "$pg_long")" != yes ]; then
+                  pg_keep=unlanded; pg_note="not on the base or on origin, and changed within ${pg_long}h"
+                fi
+              fi
+            fi
+            _cc_wj_tm other
+          fi
+        fi
+        if [ -n "$pg_keep" ]; then
+          printf "  WORKTREE  %s\n" "$wt_path"
+          printf "    branch=%s  dirty=-  active=n/a  landed=%s\n" "$branch" "${pg_landed:--}"
+          printf "    classification: KEEP(%s)\n" "$pg_keep"
+          [ -z "$pg_note" ] || printf "    kept before the status and holder reads: %s\n" "$pg_note"
+          # The abandon pass would have turned it down for the same reason: its window is no shorter.
+          case "$pg_keep" in
+            recent-activity|idle-unknown|unlanded)
+              [ "$ab_run" != yes ] || [ -z "$ab_days" ] ||
+                printf "    abandon-archive: kept: a file or git's HEAD or index changed within %s days, or the tree could not be read\n" "$ab_days" ;;
+          esac
+          # A deny-listed tree never reached the abandon pass's blindness mark; every other did.
+          case "$pg_keep" in deny-listed*) ;; *) [ "$LSOF_OK/${ACTIVE_OK:-}" = yes/yes ] || ab_blind=1 ;; esac
+          total_kept=$((total_kept + 1))
+          continue
+        fi
+      fi
       # Its status, read now that this worktree is examined (see the listing above). The
       # same line the eager listing printed, so every gate below reads what it always read.
       if [ "$dirty" = DEFERRED ]; then
         _cc_wj_tm status
+        _CC_WJ_TM_N_status=$((_CC_WJ_TM_N_status + 1))
         dirty="?"; ahead="?"; push_state="no_remote"; pins="-"
         IFS=$'\t' read -r st_path st_branch st_dirty st_ahead st_push st_pins <<DEFERRED_LINE
 $(_CC_WJ_NEWRULE_LOG="$work/newrule" _CC_WJ_RULEUSE_LOG="$work/ruleuse" _CC_WJ_EVIDENCE_WHY_LOG="$work/evidence-why" _cc_wj_emit_wt_block "$wt_path" "$branch" 1 < /dev/null)
@@ -6311,10 +6410,10 @@ NR_TRIM
       referenced="no"
       pushed="no"
       _cc_wj_tm landed
-      head0="$(git -C "$wt_path" rev-parse HEAD 2>/dev/null)"
+      if [ -n "$pg_landed" ]; then head0="$pg_head0"; else head0="$(git -C "$wt_path" rev-parse HEAD 2>/dev/null)"; fi
       if [ "$dirty" = "0" ] && [ "$active" = "no" ] && [ "$lease" = "no" ]; then
         [ "$branch" = "(detached)" ] && referenced="$(_cc_wj_referenced "$wt_path")"
-        landed="$(_cc_wj_landed "$wt_path")"
+        if [ -n "$pg_landed" ]; then landed="$pg_landed"; else landed="$(_cc_wj_landed "$wt_path")"; fi
         [ "$landed" = no ] && pushed="$(_cc_wj_pushed "$wt_path" "$work/tips")"
         case "$landed" in
           ancestor|content|pr) _cc_wj_tm idle; idle="$(_cc_wj_idle "$wt_path" "$wt_idle_hours")" ;;

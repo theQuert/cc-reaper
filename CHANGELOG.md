@@ -33,6 +33,13 @@
   holder. The 7 day bound and the holder checks are unchanged.
 
 ### Changed
+- **`worktree-janitor.sh`: a tree the cheaper questions keep is kept before its status and holder reads (stima-api #13464).**
+  On 2026-12-18 `status` (143-386 s) and `holders` (119-877 s) were most of every apply run and were paid for every
+  tree, while 75 to 93 trees a run were kept. The removal phase of an apply run now asks first (a report still reads every tree), after the deny list and the session's
+  own checkout, whether the tree is idle at the shortest window any removal path asks (`KEEP(recent-activity)` if not;
+  an accepted task is not decided here), and whether an unlanded tree origin does not hold is idle at the shortest window
+  of the paths that remove one (`KEEP(unlanded)` if not). The set removed is the same; some kept trees name an earlier
+  reason. The steps line ends with `status_trees=N holders_trees=N`.
 - **`worktree-janitor.sh`: one applying run on the host at a time, whatever its scope (stima-api #13464).**
   The host sweep lock was per scope, so a SessionEnd sweep (`--repo`) and the hourly sweep over every
   repository each took their own and ran side by side: on 2026-12-18 a scheduled sweep ran beside two

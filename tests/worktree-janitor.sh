@@ -2837,11 +2837,14 @@ chmod +x "$STATUS_STUBS/git"
 OUT_B_LAZY="$TMPDIR_ROOT/out-budget-lazy.txt"
 CC_WJ_STATE_DIR="$B_STATE" CC_WJ_SWEEP_BUDGET_SECONDS=1 \
   PATH="$STATUS_STUBS:$BUDGET_STUBS:$STUBS_IDLE:$PATH" bash "$WJ" --repo "$B_ROOT/primary" --apply > "$OUT_B_LAZY" 2>&1
-expect_yes "budget: a run that examined one worktree read one status, not all four" \
-  test "$(examined "$OUT_B_LAZY" | wc -w | tr -d ' '):$(wc -l < "$STATUS_LOG" | tr -d ' ')" = "1:1"
-expect_yes "budget: and judged it by that status (clean, a commit of its own: KEEP(unlanded))" \
-  bash -c 'b="$(grep -A2 "^  WORKTREE  " "$1")"; printf "%s\n" "$b" | grep -q " dirty=0 " &&
-    printf "%s\n" "$b" | grep -q "classification: KEEP(unlanded)$"' _ "$OUT_B_LAZY"
+# That tree (a commit of its own, changed just now) is kept as unlanded before its status is read
+# at all (stima-api#13464): an unlanded tree is removed only once idle for the abandoned window.
+expect_yes "budget: a run that examined one worktree read no status of the three it did not examine, nor of that one" \
+  test "$(examined "$OUT_B_LAZY" | wc -w | tr -d ' '):$(wc -l < "$STATUS_LOG" | tr -d ' ')" = "1:0"
+expect_yes "budget: and kept it as unlanded before its status read" \
+  bash -c 'b="$(grep -A3 "^  WORKTREE  " "$1")"; printf "%s\n" "$b" | grep -q " dirty=- " &&
+    printf "%s\n" "$b" | grep -q "classification: KEEP(unlanded)$" &&
+    printf "%s\n" "$b" | grep -q "kept before the status and holder reads: "' _ "$OUT_B_LAZY"
 
 # One applying sweep on the host: a live holder of the state directory's sweep lock means
 # this run ends before any scan, with status 0, and removes nothing.
