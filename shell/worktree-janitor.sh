@@ -6068,6 +6068,8 @@ DEFERRED_LINE
       # without the idle window; every other gate below, and every recheck before a
       # removal, still decides. Not asked in a trim pass, which judges nothing for removal.
       task_done="no"
+      # Git reads (rev-parse, symbolic-ref) and the done file: charged to status.
+      _cc_wj_tm status
       [ "$trim" -eq 0 ] && [ "$dirty" = "0" ] && task_done="$(_cc_wj_done "$wt_path")"
       wt_idle_hours="$idle_hours"
       [ "$task_done" = yes ] && wt_idle_hours=0
@@ -6091,6 +6093,7 @@ DEFERRED_LINE
             esac
           fi ;;
       esac
+      _cc_wj_tm other
       # A dirty or unreadable git state already keeps the worktree. Do not spend seconds
       # rereading large harness transcripts to prove an additional keep reason that cannot
       # change the outcome. Clean candidates still take every holder/session veto below.

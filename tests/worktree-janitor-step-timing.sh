@@ -109,8 +109,11 @@ check "(b) every slow tree line names a basename, its seconds and its slowest st
 refute "(b) and no slow tree line carries a /" grep -q / <<<"$slow_b"
 same "(b) one line per examined tree" "$(grep -c . <<<"$slow_b")" \
   "$(lines "$LOG_B" | sed -n 's/^removal phase examined=\([0-9]*\) .*/\1/p')"
-check "(b) the tree whose removal rescanned holders names holders as slowest" \
-  grep -Eq '^slow tree: wt-rm2 secs=[0-9]+ slowest=holders:[1-9]' <<<"$slow_b"
+# Which step wins depends on the host's load, so the winner is not named, only its shape.
+check "(b) the removed tree has its slow tree line, with a known step as slowest" \
+  grep -Eq '^slow tree: wt-rm2 secs=[0-9]+ slowest=(status|fetch|landed|holders|idle|size|abandon|recheck|action|other):[0-9]+$' <<<"$slow_b"
+check "(b) and the phase charged the slow holder scans to holders" \
+  bash -c '[ "${1:-0}" -ge 1 ]' _ "$(field "$(lines "$LOG_B" | grep '^removal phase steps: ' | head -n 1)" holders)"
 
 # ─── (c) a budget-exhausted phase ────────────────────────────────────────────
 
