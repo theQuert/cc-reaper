@@ -3,6 +3,10 @@
 ## [Unreleased]
 
 ### Added
+- **`worktree-janitor.sh`: each apply phase logs where its seconds went (stima-api #13464).** One
+  `<phase> phase steps: status=…s fetch=…s landed=…s holders=…s idle=…s size=…s abandon=…s recheck=…s action=…s other=…s trees=N elapsed=…s`
+  line per phase, budget exhausted or not, and `slow tree: <basename> secs=N slowest=<step>:N` for a tree at or over
+  `CC_WJ_SLOW_TREE_SECS` (default 60). Read from bash's `SECONDS`, no fork per step; nothing else changes.
 - **`worktree-janitor.sh`: `abandon-archive`, an exit for `KEEP(unlanded)` and `KEEP(unrebuildable=N)` trees nobody touched (stima-api #12756).**
   On 2026-12-10 the Mac mini held 110 worktrees (69 GB) and a sweep kept 105 of them, 46 `codex/*` branches among them,
   because neither keep reason had an expiry. A tree with no holder, no live session, no commit, file or git

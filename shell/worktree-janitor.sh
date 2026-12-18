@@ -90,6 +90,9 @@ Environment:
                           Seconds each phase of an apply run may examine worktrees before
                           it yields to the next sweep, which resumes where it stopped
                           (default: 1800; 0 is unbounded)
+  CC_WJ_SLOW_TREE_SECS    An apply run logs `slow tree: <basename> secs=N slowest=<step>:N` for a
+                          tree that took at least this long, next to each phase's `steps:` line
+                          (default: 60; measurement only)
   CC_WJ_ORDER             largest (default): each repository's worktrees are examined by their
                           last known size, largest first, so a sweep the budget cuts short has
                           spent it where the bytes are; path: in path order, as before
@@ -377,6 +380,79 @@ _cc_wj_log_write_changed() { # <key> <text>
   _cc_wj_log_write "$2"
   mkdir -p "$(_cc_wj_state_dir)" 2>/dev/null || true
   printf '%s\n' "$2" > "$last" 2>/dev/null || true
+}
+
+# ─── Phase step timing (stima-api#13464) ─────────────────────────────────────
+# Measurement only: where a phase's seconds went. `_cc_wj_tm <step>` charges the seconds since
+# the last mark to the step then in progress and enters <step>; it keeps $?, so a mark can stand
+# anywhere. Read from bash's SECONDS, a builtin counter: no fork per mark, and bash 3.2 (macOS
+# /bin/bash, what launchd runs) has it, where it has neither EPOCHSECONDS nor associative arrays.
+# The steps are a fixed set of plain variables: status fetch landed holders idle size abandon
+# recheck action other. A tree is opened by _cc_wj_tm_tree and closed by the next or by
+# _cc_wj_tm_tree_end; a tree at or over CC_WJ_SLOW_TREE_SECS (default 60) gets a `slow tree:` line
+# with its basename, its seconds and its slowest step. Lines are written only by an apply run.
+_cc_wj_tm_reset() { # <apply 0|1>
+  _CC_WJ_TM_LOG="${1:-0}"; _CC_WJ_TM_AT=$SECONDS; _CC_WJ_TM_CUR=other; _CC_WJ_TM_TREE=""; _CC_WJ_TM_TREES=0
+  _CC_WJ_TM_SLOW="${CC_WJ_SLOW_TREE_SECS:-60}"
+  case "$_CC_WJ_TM_SLOW" in ''|*[!0-9]*|??????*) _CC_WJ_TM_SLOW=60 ;; *) _CC_WJ_TM_SLOW=$((10#$_CC_WJ_TM_SLOW)) ;; esac
+  _CC_WJ_TP_status=0; _CC_WJ_TP_fetch=0; _CC_WJ_TP_landed=0; _CC_WJ_TP_holders=0; _CC_WJ_TP_idle=0
+  _CC_WJ_TP_size=0; _CC_WJ_TP_abandon=0; _CC_WJ_TP_recheck=0; _CC_WJ_TP_action=0; _CC_WJ_TP_other=0
+  _cc_wj_tm_tree_zero
+}
+_cc_wj_tm_tree_zero() {
+  _CC_WJ_TT_status=0; _CC_WJ_TT_fetch=0; _CC_WJ_TT_landed=0; _CC_WJ_TT_holders=0; _CC_WJ_TT_idle=0
+  _CC_WJ_TT_size=0; _CC_WJ_TT_abandon=0; _CC_WJ_TT_recheck=0; _CC_WJ_TT_action=0; _CC_WJ_TT_other=0
+}
+_cc_wj_tm() { # <step>
+  local rc=$? d
+  d=$((SECONDS - ${_CC_WJ_TM_AT:-$SECONDS}))
+  _CC_WJ_TM_AT=$((${_CC_WJ_TM_AT:-$SECONDS} + d))
+  if [ "$d" -gt 0 ]; then
+    case "${_CC_WJ_TM_CUR:-other}" in
+      status) _CC_WJ_TP_status=$((_CC_WJ_TP_status + d)); _CC_WJ_TT_status=$((_CC_WJ_TT_status + d)) ;;
+      fetch) _CC_WJ_TP_fetch=$((_CC_WJ_TP_fetch + d)); _CC_WJ_TT_fetch=$((_CC_WJ_TT_fetch + d)) ;;
+      landed) _CC_WJ_TP_landed=$((_CC_WJ_TP_landed + d)); _CC_WJ_TT_landed=$((_CC_WJ_TT_landed + d)) ;;
+      holders) _CC_WJ_TP_holders=$((_CC_WJ_TP_holders + d)); _CC_WJ_TT_holders=$((_CC_WJ_TT_holders + d)) ;;
+      idle) _CC_WJ_TP_idle=$((_CC_WJ_TP_idle + d)); _CC_WJ_TT_idle=$((_CC_WJ_TT_idle + d)) ;;
+      size) _CC_WJ_TP_size=$((_CC_WJ_TP_size + d)); _CC_WJ_TT_size=$((_CC_WJ_TT_size + d)) ;;
+      abandon) _CC_WJ_TP_abandon=$((_CC_WJ_TP_abandon + d)); _CC_WJ_TT_abandon=$((_CC_WJ_TT_abandon + d)) ;;
+      recheck) _CC_WJ_TP_recheck=$((_CC_WJ_TP_recheck + d)); _CC_WJ_TT_recheck=$((_CC_WJ_TT_recheck + d)) ;;
+      action) _CC_WJ_TP_action=$((_CC_WJ_TP_action + d)); _CC_WJ_TT_action=$((_CC_WJ_TT_action + d)) ;;
+      *) _CC_WJ_TP_other=$((_CC_WJ_TP_other + d)); _CC_WJ_TT_other=$((_CC_WJ_TT_other + d)) ;;
+    esac
+  fi
+  _CC_WJ_TM_CUR="${1:-other}"
+  return $rc
+}
+_cc_wj_tm_tree() { # <worktree path>
+  local rc=$?
+  _cc_wj_tm_tree_end
+  _CC_WJ_TM_TREE="${1##*/}"; _CC_WJ_TM_TREES=$((_CC_WJ_TM_TREES + 1))
+  _cc_wj_tm_tree_zero
+  return $rc
+}
+_cc_wj_tm_tree_end() {
+  local rc=$? total best=other bestv=0 s v
+  _cc_wj_tm other
+  [ -n "${_CC_WJ_TM_TREE:-}" ] || return $rc
+  total=$((_CC_WJ_TT_status + _CC_WJ_TT_fetch + _CC_WJ_TT_landed + _CC_WJ_TT_holders + _CC_WJ_TT_idle +
+    _CC_WJ_TT_size + _CC_WJ_TT_abandon + _CC_WJ_TT_recheck + _CC_WJ_TT_action + _CC_WJ_TT_other))
+  if [ "$_CC_WJ_TM_LOG" = 1 ] && [ "$total" -ge "$_CC_WJ_TM_SLOW" ]; then
+    for s in status fetch landed holders idle size abandon recheck action other; do
+      eval "v=\$_CC_WJ_TT_$s"
+      if [ "$v" -gt "$bestv" ]; then best="$s"; bestv="$v"; fi
+    done
+    _cc_wj_log_write "slow tree: $_CC_WJ_TM_TREE secs=$total slowest=$best:$bestv"
+  fi
+  _CC_WJ_TM_TREE=""
+  return $rc
+}
+_cc_wj_tm_summary() { # <phase> <elapsed seconds>
+  local rc=$?
+  _cc_wj_tm_tree_end
+  [ "$_CC_WJ_TM_LOG" = 1 ] &&
+    _cc_wj_log_write "$1 phase steps: status=${_CC_WJ_TP_status}s fetch=${_CC_WJ_TP_fetch}s landed=${_CC_WJ_TP_landed}s holders=${_CC_WJ_TP_holders}s idle=${_CC_WJ_TP_idle}s size=${_CC_WJ_TP_size}s abandon=${_CC_WJ_TP_abandon}s recheck=${_CC_WJ_TP_recheck}s action=${_CC_WJ_TP_action}s other=${_CC_WJ_TP_other}s trees=$_CC_WJ_TM_TREES elapsed=$2s"
+  return $rc
 }
 
 # ─── Repo discovery ───────────────────────────────────────────────────────────
@@ -5502,6 +5578,7 @@ _cc_wj_run_inner() {
 
   local idle_hours session_grace_hours abandon_hours status_timeout fetch_timeout sweep_budget phase_start knob
   phase_start="$(date +%s)"
+  _cc_wj_tm_reset "$apply"
   if ! idle_hours="$(_cc_wj_idle_hours)"; then
     echo "worktree-janitor: CC_WJ_IDLE_HOURS=${CC_WJ_IDLE_HOURS:-} is not a whole number of hours below 100000; scanned and removed nothing" >&2
     return 2
@@ -5676,6 +5753,7 @@ _cc_wj_run_inner() {
   local uk_scope uk_note="" uk_bytes uk_holder uk_would=0
   uk_scope="$(_cc_wj_unknown_scope)"
   _CC_WJ_UNKNOWN=""; _CC_WJ_UNKNOWN_ATTR=""; _CC_WJ_UNKNOWN_ERRORS=""; _CC_WJ_UNKNOWN_KEPT=""
+  _cc_wj_tm holders
   if ! _cc_wj_scan_holders "$work"; then
     LSOF_OK="no"
     echo "worktree-janitor: the process scan failed or saw nothing, so no worktree can be shown unheld" >&2
@@ -5694,6 +5772,7 @@ _cc_wj_run_inner() {
     LAUNCHD_OK="no"
     echo "worktree-janitor: $_CC_WJ_LAUNCHD_ERROR, so no worktree can be shown free of launchd jobs" >&2
   fi
+  _cc_wj_tm other
 
   # The checkout the calling session stands in, kept whatever else is true of it:
   # `claude --resume` expects to find it.
@@ -5819,6 +5898,7 @@ KEEP
       fi
     fi
 
+    _cc_wj_tm fetch
     if ! _cc_wj_prepare_base "$repo"; then
       echo "worktree-janitor: $repo: $_CC_WJ_BASE_WHY, so no worktree in it can be shown landed"
       # Fail closed for deletion and fail visibly for operations.  A zero exit here made
@@ -5834,6 +5914,7 @@ KEEP
       _cc_wj_prepare_tips "$repo" "$work/tips" ||
         echo "worktree-janitor: $repo: origin's branches could not be listed, so nothing in it counts as pushed"
     fi
+    _cc_wj_tm other
 
     # Collected to completion before anything is judged. Read as it is produced, the
     # producer runs `git -C <next worktree> status` while the loop scans for holders, and
@@ -5886,9 +5967,12 @@ KEEP
     wt_total="$(wc -l < "$work/inventory" | tr -d ' ')"
     wt_index=0
     # Which worktrees other worktrees' node_modules links point into, once for this repository.
+    _cc_wj_tm holders
     _cc_wj_scan_inbound "$work/inventory" "$work/inbound" ||
       echo "worktree-janitor: $repo: the node_modules link scan failed, so no worktree in it can be shown free of inbound links"
+    _cc_wj_tm other
     while IFS=$'\t' read -r wt_path branch dirty ahead push_state pins; do
+      _cc_wj_tm_tree_end
       if [ "$apply" -eq 1 ]; then
         if [ "$sweep_budget" -gt 0 ] && [ "$examined" -gt 0 ]; then
           elapsed=$(( $(date +%s) - phase_start ))
@@ -5910,9 +5994,11 @@ KEEP
         progress_common="$common"
       fi
       wt_index=$((wt_index + 1))
+      _cc_wj_tm_tree "$wt_path"
       # Its status, read now that this worktree is examined (see the listing above). The
       # same line the eager listing printed, so every gate below reads what it always read.
       if [ "$dirty" = DEFERRED ]; then
+        _cc_wj_tm status
         dirty="?"; ahead="?"; push_state="no_remote"; pins="-"
         IFS=$'\t' read -r st_path st_branch st_dirty st_ahead st_push st_pins <<DEFERRED_LINE
 $(_CC_WJ_NEWRULE_LOG="$work/newrule" _CC_WJ_RULEUSE_LOG="$work/ruleuse" _CC_WJ_EVIDENCE_WHY_LOG="$work/evidence-why" _cc_wj_emit_wt_block "$wt_path" "$branch" 1 < /dev/null)
@@ -5922,6 +6008,7 @@ DEFERRED_LINE
            [ "$st_dirty" != DEFERRED ]; then
           dirty="$st_dirty"; ahead="$st_ahead"; push_state="$st_push"; pins="$st_pins"
         fi
+        _cc_wj_tm other
       fi
 
       if [ "$dirty" = "UNSAFE-PATH" ]; then
@@ -6008,6 +6095,7 @@ DEFERRED_LINE
       # rereading large harness transcripts to prove an additional keep reason that cannot
       # change the outcome. Clean candidates still take every holder/session veto below.
       if [ "$dirty" = "0" ]; then
+        _cc_wj_tm holders
         active="no"
         lease="no"
         if [ "$LSOF_OK" = "no" ] || _cc_wj_held "$work" "$wt_path"; then
@@ -6038,6 +6126,7 @@ DEFERRED_LINE
             esac
           fi
         fi
+        _cc_wj_tm other
       fi
 
       # Pressure mode is intentionally narrower than worktree removal. It only
@@ -6056,6 +6145,7 @@ DEFERRED_LINE
         # a tree and on 2026-10-24 ran the trim phase to 3240 s against an 1800 s budget with
         # every one of its 132 worktrees answering count=0. A failed read falls through to
         # the full path, which keeps the worktree with its reason.
+        _cc_wj_tm status
         if _cc_wj_regenerable_dirs "$wt_path" > "$work/trim-precheck" 2>/dev/null &&
            [ ! -s "$work/trim-precheck" ]; then
           printf 'TRIM_RESULT count=0 trimmed=0 reclaimed=0\n'
@@ -6064,6 +6154,7 @@ DEFERRED_LINE
         fi
         # A tree another worktree's node_modules link resolves into keeps its caches too. The
         # phase can run for almost an hour, so an applying trim reads the links again first.
+        _cc_wj_tm holders
         [ "$apply" -ne 1 ] || _cc_wj_inbound_refresh "$work"
         if _cc_wj_inbound_keep "$wt_path"; then
           printf "    classification: KEEP(%s)\n" "$_CC_WJ_INBOUND_REASON"
@@ -6080,6 +6171,7 @@ DEFERRED_LINE
           ''|*[!0-9]*|??????*) CC_WJ_TRIM_DIRTY_IDLE_HOURS=0 ;;
           *) CC_WJ_TRIM_DIRTY_IDLE_HOURS=$((10#$CC_WJ_TRIM_DIRTY_IDLE_HOURS)) ;;
         esac
+        _cc_wj_tm idle
         if [ "$dirty" != "0" ] && { [ "$CC_WJ_TRIM_DIRTY_IDLE_HOURS" -eq 0 ] ||
              [ "$(_cc_wj_idle "$wt_path" "$CC_WJ_TRIM_DIRTY_IDLE_HOURS")" != yes ]; }; then
           # dirty-pressure: under disk pressure the wait is the shorter
@@ -6100,7 +6192,9 @@ DEFERRED_LINE
           fi
           [ "$dp_ok" != spotcheck ] || dp_rule=dirty-pressure
         fi
+        _cc_wj_tm status
         git_keep="$(_cc_wj_git_keep "$wt_path")"
+        _cc_wj_tm other
         case "$git_keep" in
           '') ;;
           unknown)
@@ -6119,7 +6213,9 @@ DEFERRED_LINE
           # directory it would remove is logged, and the tree stays as the existing rules keep it.
           sv_active_ok="$ACTIVE_OK"; sv_blind="$activity_blind"
           [ -z "$dp_rule" ] || nr_rules="$dp_rule"
+          _cc_wj_tm action
           trim_result="$(_cc_wj_trim_regenerable "$wt_path" "$work" 0 "$session_grace_hours" "$trim_idle_window")"
+          _cc_wj_tm other
           nr_count=0
           while IFS= read -r nr_line; do
             case "$nr_line" in
@@ -6144,7 +6240,9 @@ NR_TRIM
           total_kept=$((total_kept + 1))
           continue
         fi
+        _cc_wj_tm action
         trim_result="$(_cc_wj_trim_regenerable "$wt_path" "$work" "$apply" "$session_grace_hours" "$trim_idle_window")"
+        _cc_wj_tm other
         printf "%s\n" "$trim_result"
         case "$trim_result" in
           *'KEEP(session-unknown:'*|*'→ kept: session-unknown:'*)
@@ -6195,13 +6293,14 @@ NR_TRIM
       abandoned="no"
       referenced="no"
       pushed="no"
+      _cc_wj_tm landed
       head0="$(git -C "$wt_path" rev-parse HEAD 2>/dev/null)"
       if [ "$dirty" = "0" ] && [ "$active" = "no" ] && [ "$lease" = "no" ]; then
         [ "$branch" = "(detached)" ] && referenced="$(_cc_wj_referenced "$wt_path")"
         landed="$(_cc_wj_landed "$wt_path")"
         [ "$landed" = no ] && pushed="$(_cc_wj_pushed "$wt_path" "$work/tips")"
         case "$landed" in
-          ancestor|content|pr) idle="$(_cc_wj_idle "$wt_path" "$wt_idle_hours")" ;;
+          ancestor|content|pr) _cc_wj_tm idle; idle="$(_cc_wj_idle "$wt_path" "$wt_idle_hours")" ;;
           unfetched) ;;
           *)
             # pushed-idle, auto: origin's tracking ref already holds HEAD and the tree has sat
@@ -6211,14 +6310,16 @@ NR_TRIM
                _cc_wj_rule_auto pushed-idle &&
                pi_hours="$(_cc_wj_pushed_idle_window "$wt_idle_hours")" &&
                [ "$(_cc_wj_pushed_fetched "$wt_path")" = yes ]; then
+              _cc_wj_tm idle
               pi_idle="$(_cc_wj_idle "$wt_path" "$pi_hours")"
+              _cc_wj_tm landed
               if [ "$pi_idle" = yes ]; then
                 pushed=yes; pi_rule=pushed-idle; wt_idle_hours="$pi_hours"
               fi
             fi
             if [ "$pushed" = yes ]; then
               # On origin already: only the ordinary idle window is left to ask.
-              if [ -n "$pi_rule" ]; then idle="$pi_idle"; else idle="$(_cc_wj_idle "$wt_path" "$wt_idle_hours")"; fi
+              if [ -n "$pi_rule" ]; then idle="$pi_idle"; else _cc_wj_tm idle; idle="$(_cc_wj_idle "$wt_path" "$wt_idle_hours")"; fi
               [ "$branch" = "(detached)" ] && referenced=yes
             elif [ "$wip" = yes ]; then
               :  # edits of work that is neither landed nor on origin stay put
@@ -6231,7 +6332,9 @@ NR_TRIM
             # time. The predicate is "nothing under this tree was modified within N hours",
             # so a yes at 168 hours entails a yes at any smaller window; an `unknown` or a
             # `no` entails nothing, and neither is copied.
+            _cc_wj_tm idle
             idle_long="$(_cc_wj_idle "$wt_path" "$abandon_hours")"
+            _cc_wj_tm landed
             if [ "$idle_long" = "yes" ]; then
               idle="yes"
               # A detached HEAD has no branch to ask GitHub about; what makes it safe to
@@ -6247,6 +6350,7 @@ NR_TRIM
             ;;
         esac
       fi
+      _cc_wj_tm other
 
       classification=""
       if [ -n "$keep_paths" ]; then
@@ -6260,7 +6364,9 @@ KEEP
       fi
       git_keep=""
       if [ -z "$classification" ]; then
+        _cc_wj_tm status
         git_keep="$(_cc_wj_git_keep "$wt_path")"
+        _cc_wj_tm other
         case "$git_keep" in
           '') ;;
           unknown) classification="KEEP(git-state-unknown)" ;;
@@ -6276,6 +6382,7 @@ KEEP
          { [ "$landed" = ancestor ] || [ "$landed" = content ] || [ "$landed" = pr ] ||
            [ "$abandoned" = "yes" ] || [ "$pushed" = "yes" ]; } &&
          [ "$idle" = "yes" ]; then
+        _cc_wj_tm holders
         _cc_wj_live_claim "$task_done" "$wt_path" tool; active_rc=$?
         case "$active_rc" in
           0) active="yes"; active_detail="$_CC_WJ_ACTIVE_REASON" ;;
@@ -6289,13 +6396,16 @@ KEEP
             2) active="yes"; active_detail="$_CC_WJ_ACTIVE_ERROR"; ACTIVE_OK="no"; activity_blind=1 ;;
           esac
         fi
+        _cc_wj_tm other
       fi
       [ -n "$classification" ] ||
         classification=$(_cc_wj_classify "$wt_path" "$dirty" "$active" "$LSOF_OK" "$branch" "$landed" "$idle" "$lease" "$abandoned" "$referenced" "$pushed" "$wip")
       # A launchd job that runs from the tree has no process to hold it between runs.
       case "$classification" in
         REMOVABLE|REMOVABLE\(*\))
+          _cc_wj_tm holders
           ld_keep="$(_cc_wj_launchd_keep "$work" "$wt_path" "$LAUNCHD_OK")"
+          _cc_wj_tm other
           [ -z "$ld_keep" ] || classification="$ld_keep" ;;
       esac
       # A session record that could not be read keeps the trees it could be about, asked last,
@@ -6332,7 +6442,9 @@ KEEP
       # link dead. Asked last, of a tree every other gate would remove; active in every mode.
       case "$classification" in
         REMOVABLE|REMOVABLE\(*\))
-          _cc_wj_inbound_keep "$wt_path" && classification="KEEP($_CC_WJ_INBOUND_REASON)" ;;
+          _cc_wj_tm holders
+          _cc_wj_inbound_keep "$wt_path" && classification="KEEP($_CC_WJ_INBOUND_REASON)"
+          _cc_wj_tm other ;;
       esac
       # pushed-idle, spot check: a tree that stays KEEP(unlanded) only because origin's
       # listing did not name its branch is asked the remaining gates as if it were pushed, and
@@ -6399,7 +6511,9 @@ KEEP
         case "$classification" in
           'KEEP(unlanded)'|KEEP\(unrebuildable=*\))
             ab_plan="$work/abandon-plan"; rm -rf "${ab_plan:?}"; mkdir -p "$ab_plan"
+            _cc_wj_tm abandon
             if _cc_wj_abandon_judge "$work" "$wt_path" "$branch" "$ab_plan" "$ab_days"; then
+              _cc_wj_tm other
               if _cc_wj_rule_auto abandon-archive; then
                 ab_reason="$classification"
                 classification="REMOVABLE(abandoned)"; abandon=yes; wip=no
@@ -6410,6 +6524,7 @@ KEEP
                 ab_would=$((ab_would + 1))
               fi
             else
+              _cc_wj_tm other
               ab_note="abandon-archive: kept: $_CC_WJ_AB_WHY"
             fi ;;
         esac
@@ -6472,7 +6587,9 @@ KEEP
           [ "$classification" = 'REMOVABLE(wip-pushed)' ] && total_wip=$((total_wip + 1))
           if [ "$apply" -ne 1 ]; then
             # What a removal would free; measured here, for the candidates only.
+            _cc_wj_tm size
             bytes=$(du -sk "$wt_path" 2>/dev/null | awk '{print $1 * 1024}') || bytes=0
+            _cc_wj_tm other
             _cc_wj_size_record "$wt_path" "$bytes"
             total_estimate=$((total_estimate + ${bytes:-0}))
             _cc_wj_tally "$rule_use" decides removal "$wt_path" "${bytes:-0}"
@@ -6481,6 +6598,7 @@ KEEP
             # A task can start after the inventory snapshot without yet opening any file
             # in the worktree.  Refresh both harness registries before the destructive
             # path, then refresh holders/content/idleness as before.
+            _cc_wj_tm holders
             rm_now="$(date +%s)"
             if [ -z "$rm_sess_at" ] || [ $((rm_now - rm_sess_at)) -ge "$rm_fresh" ]; then
               rm_sess_at=""
@@ -6573,6 +6691,7 @@ KEEP
             # An abandoned tree is asked again, whole, against the scans just taken, and its archive
             # is listed anew; the content and idle questions below are the ordinary tree's.
             if [ "$abandon" = yes ]; then
+              _cc_wj_tm abandon
               rm -rf "${ab_plan:?}"; mkdir -p "$ab_plan"
               if ! _cc_wj_abandon_judge "$work" "$wt_path" "$branch" "$ab_plan" "$ab_days"; then
                 printf "    → kept: abandon-archive no longer holds: %s\n" "$_CC_WJ_AB_WHY"
@@ -6581,6 +6700,7 @@ KEEP
               fi
             fi
             # The same read lists what the removal must copy out first.
+            _cc_wj_tm recheck
             : > "$work/archive-list"
             if _cc_wj_held "$work" "$wt_path" ||
                { [ "$abandon" != yes ] && { if [ "$wip" = yes ]; then ! _cc_wj_wip_ok "$wt_path" "$work/archive-list"
@@ -6596,9 +6716,11 @@ KEEP
             fi
             # Measure disk usage before removal, and before any copy: nothing slow may sit
             # between a verified copy and the removal.
+            _cc_wj_tm size
             bytes=0
             bytes=$(du -sk "$wt_path" 2>/dev/null | awk '{print $1 * 1024}') || bytes=0
             _cc_wj_size_record "$wt_path" "$bytes"
+            _cc_wj_tm action
             if [ -s "$work/archive-list" ]; then
               if ! _cc_wj_archive_files "$repo" "$wt_path" "$work/archive-list"; then
                 printf "    → kept: archiving its archive: files to %s failed\n" "$_CC_WJ_ARCHIVE_DEST"
@@ -6650,6 +6772,7 @@ KEEP
               printf "    → removal FAILED\n" >&2
               total_kept=$((total_kept + 1))
             fi
+            _cc_wj_tm other
           fi
           ;;
         KEEP*)
@@ -6658,6 +6781,7 @@ KEEP
       esac
 
     done < "$work/inventory"
+    _cc_wj_tm_tree_end
 
     # What this repository's cycle has not yet examined: the listed worktrees not in its cursor
     # (largest order). Path order keeps no cycle, so the count is unknown there.
@@ -6707,6 +6831,7 @@ KEEP
     else
       _cc_wj_log_write "$phase phase examined=$examined unexamined=$unexamined cycle_left=? cycle_runs=?"
     fi
+    _cc_wj_tm_summary "$phase" "$(( $(date +%s) - phase_start ))"
   fi
   # Each unreadable record once, with what it kept. Global mode said so at the scan, as before.
   [ "$uk_scope" = global ] || _cc_wj_unknown_summary "$uk_scope"
