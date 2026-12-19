@@ -200,7 +200,7 @@ DEFAULTS = {
     "BG_IDLE_WORKING_NAMES": "mac-card *",
     "BG_STOP_MAX": "10",
     # stima-api#13464: a `working` worker (same allowlist, never-list and gates as above, so a job with something in
-    # flight or a busy session file is already kept) with no process under it and no transcript write for
+    # flight or a busy session file is already kept) with no process under it and no turn in its transcript for
     # BG_IDLE_WORKING_MINUTES is waiting on nothing: 4 such workers held 1.15 GiB. `shadow` lists `would stop ... idle
     # working` and stops nothing, `apply` stops it like BG_STOP does (and only while BG_STOP is not off), `off` neither.
     # Its own mode, never counted toward BG_STOP's promotion.
@@ -4036,11 +4036,35 @@ def bg_judge(short, worker, job, table, attach, cfg, now):
 
 
 BG_IDLE_PREFIX = "idle working "
+BG_TAIL_BYTES = 1 << 20
+
+
+def last_turn_at(path):
+    """The newest `timestamp` of a row in the last BG_TAIL_BYTES of a transcript, or None when no row there carries
+    one in the UTC form the harness writes (`...Z`; another zone would be read hours off). The file's own time is not
+    a turn's: the harness appends rows with no timestamp (`mode`, `permission-mode`, `session-owner`) to an idle
+    session (stima-api#14014)."""
+    try:
+        with open(path, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - BG_TAIL_BYTES))
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    newest = 0
+    for line in lines[1 if size > BG_TAIL_BYTES else 0:]:  # a first row the tail cut is not a row
+        try:
+            entry = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(entry, dict) and isinstance(at := entry.get("timestamp"), str) and at.endswith("Z"):
+            newest = max(newest, ts(entry))
+    return newest or None
 
 
 def bg_idle_working(pid, worker, sid, table, cfg, now):
-    """(why, "") for a `working` worker with no live child and no transcript write for BG_IDLE_WORKING_MINUTES, else
-    ("", why kept). Every doubt keeps it (stima-api#13464)."""
+    """(why, "") for a `working` worker with no live child and no turn in its transcript for BG_IDLE_WORKING_MINUTES,
+    else ("", why kept). Every doubt keeps it (stima-api#13464)."""
     mode = cfg.get("BG_IDLE_WORKING", DEFAULTS["BG_IDLE_WORKING"])
     if mode not in ("shadow", "apply"):
         return "", "state working"
@@ -4055,16 +4079,13 @@ def bg_idle_working(pid, worker, sid, table, cfg, now):
     if kids:
         return "", "working:child-process"
     path = transcript_path(sid) if sid else None
-    try:
-        written = path.stat().st_mtime if path else None
-    except OSError:
-        written = None
-    if written is None:
+    turn = last_turn_at(path) if path else None
+    if turn is None:
         return "", "unknown:transcript"
-    idle = (now - written) / 60
+    idle = (now - turn) / 60
     if idle < bound:
         return "", "working:transcript-recent"
-    return f"{BG_IDLE_PREFIX}{idle:.0f} min, no child process, no transcript write for {bound:g} min", ""
+    return f"{BG_IDLE_PREFIX}{idle:.0f} min, no child process, no transcript turn for {bound:g} min", ""
 
 
 def read_roster():
@@ -4084,9 +4105,10 @@ def read_job(cfg, short):
         return None
 
 
-def bg_stop_candidates(cfg, now, table=None, only=None):
+def bg_stop_candidates(cfg, now, table=None, only=None, judged=None):
     """([(short, name, why)] to stop, {short alive in the roster: name}), or (None, None) when the roster is unreadable.
-    `only`: judge that short alone. Read-only."""
+    `only`: judge that short alone. `judged`: a dict that gets {session id: bg_judge()'s answer}, for the report.
+    Read-only."""
     workers = read_roster()
     if workers is None:
         return None, None
@@ -4099,9 +4121,12 @@ def bg_stop_candidates(cfg, now, table=None, only=None):
         job = read_job(cfg, short)
         name = str(job.get("name") or "") if isinstance(job, dict) else ""
         alive[str(short)] = name
-        why, _ = bg_judge(str(short), worker, job, table, attach, cfg, now)
+        why, kept = bg_judge(str(short), worker, job, table, attach, cfg, now)
         if why:
             found.append((str(short), name, why))
+        sid = next((str(x["sessionId"]) for x in (job, worker) if isinstance(x, dict) and x.get("sessionId")), "")
+        if judged is not None and sid:
+            judged[sid] = (why, kept)
     return found, alive
 
 
@@ -4349,12 +4374,20 @@ def report_line(s, keep, outcome):
             f"{outcome} | {', '.join([*keep, *why, *blocked]) or '-'} | {background_only} | {new_only} | {plan} |")
 
 
-def unjudged_line(label, why):
+def skipped_why(label, why, judged):
+    """`kind:bg` with what bg_judge() said of that session this round, when it judged it (stima-api#14014)."""
+    stop, kept = (judged or {}).get((SKIPPED_INFO.get(label) or {}).get("full_sid")) or ("", "")
+    if why != "kind:bg" or not (stop or kept):
+        return why
+    return f"{why}: stop candidate, {stop}" if stop else f"{why}: kept, {kept}"
+
+
+def unjudged_line(label, why, judged=None):
     """A live session gather did not return (a background session, a missing pane): listed, never acted on."""
     i = SKIPPED_INFO.get(label) or {"name": label, "sid": "-", "status": "-", "idle_min": None, "pid": "-"}
     idle = "?" if i["idle_min"] is None else f"{i['idle_min']:.0f}"
-    return (f"| {i['name']} | `{i['sid']}` | {i['status']} {idle}m | - | unjudged | {why} | - | - | "
-            f"pid {i['pid']}; never acted on |")
+    return (f"| {i['name']} | `{i['sid']}` | {i['status']} {idle}m | - | unjudged | {skipped_why(label, why, judged)} "
+            f"| - | - | pid {i['pid']}; never acted on |")
 
 
 def main(argv=None):
@@ -4502,7 +4535,7 @@ def main(argv=None):
     # counts them, and listed in previews too; only the live policy's own run acts on them, further down.
     bare = bg = bg_alive = tmux_ids = None
     bare_closed = bg_stopped = 0
-    bg_counts = {}
+    bg_counts, bg_judged = {}, {}
     exiting_closed = sum("bare shell closed" in n for n in stale)
     if not args.only:
         try:
@@ -4514,7 +4547,7 @@ def main(argv=None):
             notes.append(f"bare tmux: {type(e).__name__}: {e}")
         try:
             if cfg.get("BG_STOP", DEFAULTS["BG_STOP"]) != "off":
-                bg, bg_alive = bg_stop_candidates(cfg, now)
+                bg, bg_alive = bg_stop_candidates(cfg, now, judged=bg_judged)
         except Exception as e:
             notes.append(f"bg stop: {type(e).__name__}: {e}")
     try:
@@ -4596,12 +4629,13 @@ def main(argv=None):
               "| tmux | session | status idle | issues | outcome | keeps it | held only by background shells "
               "| kept only by new gates | verification target |",
               "|---|---|---|---|---|---|---|---|---|", *rows,
-              *[unjudged_line(label, why) for label, why, is_live in SKIPPED if is_live]]
+              *[unjudged_line(label, why, bg_judged) for label, why, is_live in SKIPPED if is_live]]
 
     def idle_of(label):
         m = (SKIPPED_INFO.get(label) or {}).get("idle_min")
         return "?" if m is None else f"{m:.0f}"
-    live = [f"- {label}: {why} (unjudged, idle {idle_of(label)}m)" for label, why, is_live in SKIPPED if is_live]
+    live = [f"- {label}: {skipped_why(label, why, bg_judged)} (unjudged, idle {idle_of(label)}m)"
+            for label, why, is_live in SKIPPED if is_live]
     dead = sum(1 for _, _, is_live in SKIPPED if not is_live)
     report += ["", "## Skipped live sessions (not judged)", *(live or ["none"]),
                f"({dead} session files with no live process not listed)"]

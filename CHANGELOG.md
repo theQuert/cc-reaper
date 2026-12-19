@@ -2,7 +2,17 @@
 
 ## [Unreleased]
 
+### Fixed
+- **`session-reaper.py`: a background session's idleness is measured from its last turn (stima-api #14014).** The
+  idle-working rule (`BG_IDLE_WORKING`, still `shadow`) read the transcript file's modification time, and the harness
+  appends rows with no `timestamp` (`mode`, `permission-mode`, `session-owner`) to an idle session, so the rule named
+  no session in 138 shadow rounds. It now takes the newest `timestamp` in the last 1 MiB of the transcript; with no
+  such row the session is kept (`unknown:transcript`). The reason reads `no transcript turn for N min`.
+
 ### Added
+- **`session-reaper.py`: the report says why each background session is kept (stima-api #14014).** A `kind:bg` row
+  and its line under "Skipped live sessions" read `kind:bg: kept, <reason>` or `kind:bg: stop candidate, <why>` when
+  the round judged that session; `bg_stop_candidates(judged=…)` hands the answers back by session id.
 - **`worktree-janitor.sh`: the `holders` step is split by what it waits on (stima-api #13464).** After each
   `<phase> phase steps:` line an apply run logs `<phase> phase holders: lsof=…s claims=…s inbound=…s launchd=…s`,
   which adds up to the steps line's `holders=`: `lsof` the machine-wide process scans and matching a tree against

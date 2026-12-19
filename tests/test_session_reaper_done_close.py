@@ -550,15 +550,14 @@ class BackgroundStop(unittest.TestCase):
                  for s in ("e0000001", "e0000002", "e0000003")]
         self.assertEqual(judge, [("", "unknown:inFlight")] + [("", "unknown:repl-pid-or-start-changed")] * 2)
 
-    # stima-api#13464: a `working` worker with no child process and no transcript write for the bound.
+    # stima-api#13464: a `working` worker with no child process and no turn in its transcript for the bound.
     def working(self, short, pid, name="loop #50", age_min=300, child=False, state="working", **extra):
-        """A `working` job whose transcript was last written age_min minutes before NOW."""
+        """A `working` job whose transcript's last turn is age_min minutes before NOW; the file itself is new."""
         self.job(short, pid, name, state, tempo="idle", **extra)
         proj = self.d / "projects" / "p"
         proj.mkdir(parents=True, exist_ok=True)
         tr = proj / f"{short}-0000-sid.jsonl"
-        tr.write_text("{}\n")
-        os.utime(tr, (NOW - age_min * 60, NOW - age_min * 60))
+        tr.write_text(json.dumps({"type": "system", "timestamp": iso(NOW - age_min * 60)}) + "\n")
         if child:
             self.table[pid + 5000] = (pid, " ".join(self.START.split()), "gh run watch")
 
@@ -608,6 +607,83 @@ class BackgroundStop(unittest.TestCase):
                                "f0000003": "working:transcript-recent", "f0000004": "not-allowlisted",
                                "f0000005": "unknown:transcript"})
 
+    HARNESS_ROWS = [{"type": "mode", "mode": "normal"}, {"type": "permission-mode", "permissionMode": "default"},
+                    {"type": "session-owner"}, {"type": "atis-latch"}]
+
+    def transcript(self, short):
+        return self.d / "projects" / "p" / f"{short}-0000-sid.jsonl"
+
+    def judge(self, short):
+        return reaper.bg_judge(short, self.workers[short], reaper.read_job(self.cfg, short), self.table, set(),
+                               self.cfg, NOW)
+
+    def test_idleness_is_measured_from_the_last_turn_not_from_the_file_time(self):
+        # stima-api#14014, 2026-12-19 live: `mac-card #5746`, last turn 03:30Z, was kept `working:transcript-recent`
+        # at 07:36Z because the harness had appended rows with no timestamp 14 minutes earlier
+        self.idle_cfg()
+        self.working("f0000001", 601, age_min=300)
+        tr = self.transcript("f0000001")
+        with tr.open("a") as f:
+            f.writelines(json.dumps(r) + "\n" for r in self.HARNESS_ROWS)
+        os.utime(tr, (NOW - 60, NOW - 60))
+        self.assertEqual(self.judge("f0000001"),
+                         ("idle working 300 min, no child process, no transcript turn for 60 min", ""))
+
+    def test_a_recent_turn_keeps_the_worker_whatever_the_file_time(self):
+        self.idle_cfg()
+        self.working("f0000001", 601, age_min=5)
+        tr = self.transcript("f0000001")
+        os.utime(tr, (NOW - 300 * 60, NOW - 300 * 60))
+        self.assertEqual(self.judge("f0000001"), ("", "working:transcript-recent"))
+
+    def test_a_transcript_tail_with_no_timestamped_row_is_unknown(self):
+        self.idle_cfg()
+        self.working("f0000001", 601)
+        self.working("f0000002", 602)
+        self.working("f0000003", 603)
+        self.working("f0000004", 604)
+        old = (NOW - 300 * 60, NOW - 300 * 60)
+        rows = "".join(json.dumps(r) + "\n" for r in self.HARNESS_ROWS)
+        self.transcript("f0000001").write_text(rows)
+        self.transcript("f0000002").write_text(
+            rows + "not json\n" + "".join(json.dumps(r) + "\n" for r in (
+                {"timestamp": 5}, [1], {"snapshot": {"timestamp": iso(NOW - 300 * 60)}},
+                {"timestamp": "2027-01-15T03:00:00-05:00"}, {"timestamp": "2027-01-15 08:00:00"})))
+        self.transcript("f0000003").write_text("")
+        turn = json.dumps({"type": "system", "timestamp": iso(NOW - 300 * 60)}) + "\n"
+        self.transcript("f0000004").write_text(turn + rows * 40)  # the last turn lies before the tail that is read
+        for short in self.workers:
+            os.utime(self.transcript(short), old)
+        with mock.patch.object(reaper, "BG_TAIL_BYTES", len(rows) * 10):
+            self.assertEqual({s: self.judge(s) for s in self.workers},
+                             {s: ("", "unknown:transcript") for s in self.workers})
+            self.assertEqual(self.candidates()[0], [])
+
+    def test_the_tail_drops_a_first_row_that_is_cut_and_reads_the_rest(self):
+        self.idle_cfg()
+        self.working("f0000001", 601)
+        rows = "".join(json.dumps(r) + "\n" for r in self.HARNESS_ROWS)
+        turn = json.dumps({"type": "system", "timestamp": iso(NOW - 90 * 60), "pad": "x" * 400}) + "\n"
+        newer = json.dumps({"type": "system", "timestamp": iso(NOW - 80 * 60)}) + "\n"
+        self.transcript("f0000001").write_text(turn + newer + rows)
+        with mock.patch.object(reaper, "BG_TAIL_BYTES", len(newer + rows) + 200):  # `turn` is cut, `newer` is whole
+            self.assertEqual(self.judge("f0000001")[0],
+                             "idle working 80 min, no child process, no transcript turn for 60 min")
+
+    def test_the_candidates_call_hands_back_what_it_judged_by_session_id(self):
+        self.idle_cfg()
+        self.working("f0000001", 601, age_min=90)
+        self.working("f0000002", 602, age_min=5)
+        self.working("f0000003", 603, child=True)
+        (self.d / "roster.json").write_text(json.dumps({"proto": 1, "workers": self.workers}))
+        judged = {}
+        found, alive = reaper.bg_stop_candidates(self.cfg, NOW, self.table, judged=judged)
+        self.assertEqual(([s for s, _, _ in found], sorted(alive)), (["f0000001"], sorted(self.workers)))
+        self.assertEqual(judged, {
+            "f0000001-0000-sid": ("idle working 90 min, no child process, no transcript turn for 60 min", ""),
+            "f0000002-0000-sid": ("", "working:transcript-recent"),
+            "f0000003-0000-sid": ("", "working:child-process")})
+
     def test_the_default_idle_bound_is_sixty_minutes(self):
         # stima-api#12453: at 120 minutes an idle worker held its memory two hours
         self.idle_cfg()
@@ -616,7 +692,7 @@ class BackgroundStop(unittest.TestCase):
         self.working("f0000002", 602, age_min=50)
         found, _ = self.candidates()
         self.assertEqual([(s, w) for s, _, w in found],
-                         [("f0000001", "idle working 90 min, no child process, no transcript write for 60 min")])
+                         [("f0000001", "idle working 90 min, no child process, no transcript turn for 60 min")])
 
     def test_a_queued_prompt_keeps_a_job_only_while_its_transcript_moves(self):
         # stima-api#12453, 2026-12-17 live: `loop #13287 new`, working, tempo idle, inFlight tasks 0 queued 1, its
@@ -632,7 +708,7 @@ class BackgroundStop(unittest.TestCase):
         self.working("f0000006", 606, name="loop #13291 new", age_min=4135, inFlight=queued, state="done")
         why = {s: reaper.bg_judge(s, self.workers[s], reaper.read_job(self.cfg, s), self.table, set(), self.cfg, NOW)
                for s in self.workers}
-        stale = ("idle working 4135 min, no child process, no transcript write for 60 min, prompt queued", "")
+        stale = ("idle working 4135 min, no child process, no transcript turn for 60 min, prompt queued", "")
         self.assertEqual(why, {"f0000001": stale, "f0000002": ("", "in-flight:queued"),
                                "f0000003": ("", "in-flight:queued,tasks"), "f0000004": ("", "in-flight:queued"),
                                "f0000005": ("", "not-allowlisted"), "f0000006": stale})
@@ -673,7 +749,7 @@ class BackgroundStop(unittest.TestCase):
         why = {s: reaper.bg_judge(s, self.workers[s], reaper.read_job(self.cfg, s), self.table, set(), self.cfg, NOW)
                for s in self.workers}
         self.assertEqual(why, {
-            "m0000001": ("idle working 361 min, no child process, no transcript write for 60 min", ""),
+            "m0000001": ("idle working 361 min, no child process, no transcript turn for 60 min", ""),
             "m0000002": ("", "idle-working-only:state done"), "m0000003": ("", "idle-working-only:state failed"),
             "m0000004": ("", "idle-working-only:state blocked"), "m0000005": ("", "working:child-process"),
             "m0000006": ("", "working:transcript-recent"), "m0000007": ("", "not-allowlisted")})
@@ -752,7 +828,7 @@ class BackgroundStop(unittest.TestCase):
             notes, n = reaper.stop_bg(dict(self.cfg, BG_STOP="apply"), NOW, True, found)
         self.assertEqual((n, notes), (0, ["bg stop: could not stop b0 loop #0 (rc 127)"]))
 
-    IDLE_WHY = reaper.BG_IDLE_PREFIX + "300 min, no child process, no transcript write for 120 min"
+    IDLE_WHY = reaper.BG_IDLE_PREFIX + "300 min, no child process, no transcript turn for 120 min"
 
     def test_a_listed_idle_working_candidate_takes_no_place_under_the_cap(self):
         found = [("b0", "loop #0", self.IDLE_WHY), ("b1", "loop #1", "state done"), ("b2", "loop #2", "state done")]

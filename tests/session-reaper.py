@@ -2187,6 +2187,48 @@ class Unjudged(unittest.TestCase):
         self.assertIn("- auth-audit sid=bbbbbbbb pid=11: kind:bg (unjudged, idle 30m)", report)
         self.assertNotIn("gone", report)
 
+    def test_a_background_row_says_why_the_session_is_kept_or_that_it_is_a_stop_candidate(self):
+        # stima-api#14014: the report said `kind:bg` for every background session, so nobody saw why one stayed
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        (tmp / "sessions").mkdir()
+        now = time.time()
+        workers = {}
+        for short, pid, name, flight in (("bbbbbbbb", 11, "loop #50", {"tasks": 1, "queued": 0}),
+                                         ("cccccccc", 12, "loop #51", {"tasks": 0, "queued": 0}),
+                                         ("dddddddd", 13, "notes", {"tasks": 0, "queued": 0})):
+            sid = f"{short}-0000-sid"
+            (tmp / "sessions" / f"{pid}.json").write_text(json.dumps(dict(
+                kind="bg", pid=pid, procStart=f"S{pid}", sessionId=sid, name=name, status="idle",
+                statusUpdatedAt=(now - 1800) * 1000)))
+            workers[short] = {"pid": pid, "procStart": f"S{pid}", "sessionId": sid}
+            (tmp / "jobs" / short).mkdir(parents=True)
+            (tmp / "jobs" / short / "state.json").write_text(json.dumps(
+                {"name": name, "state": "done", "tempo": "idle", "inFlight": flight}))
+        (tmp / "roster.json").write_text(json.dumps({"proto": 1, "workers": workers}))
+        cfgfile = tmp / "conf"
+        cfgfile.write_text(f"APPLY=1\nREPORT={tmp / 'report.md'}\nIDLE_LIST_HOURS=0\nDISPATCH_FILE=\n"
+                           f"JOBS_DIR={tmp / 'jobs'}\nBG_STOP=shadow\n")
+        table = {pid: (1, f"S{pid}", "claude") for pid in (11, 12, 13)}
+        with mock.patch.object(reaper, "HOME", tmp), mock.patch.object(reaper, "SESSIONS_DIR", tmp / "sessions"), \
+             mock.patch.object(reaper, "ROSTER", tmp / "roster.json"), \
+             mock.patch.object(reaper, "ps_table", return_value=table), \
+             mock.patch.object(reaper, "worktrees", return_value=[]), \
+             mock.patch.object(reaper, "pane_state", return_value=None), \
+             mock.patch.object(reaper, "recover_exiting", return_value=[]), \
+             mock.patch.object(reaper, "reap", side_effect=AssertionError("acted on an unjudged session")), \
+             mock.patch.object(reaper, "tmux", side_effect=AssertionError("touched tmux")), \
+             mock.patch.object(reaper, "run", side_effect=AssertionError("ran a command")), \
+             mock.patch.dict(os.environ, {"CC_NEVER_KILL_PIDS": ""}), \
+             mock.patch.object(reaper, "alert"):
+            self.assertEqual(reaper.main(["--config", str(cfgfile)]), 0)
+        report = (tmp / "report.md").read_text()
+        self.assertIn("| loop #50 | `bbbbbbbb` | idle 30m | - | unjudged | kind:bg: kept, in-flight:tasks | - | - | "
+                      "pid 11; never acted on |", report)
+        self.assertIn("| loop #51 | `cccccccc` | idle 30m | - | unjudged | kind:bg: stop candidate, state done |", report)
+        self.assertIn("| notes | `dddddddd` | idle 30m | - | unjudged | kind:bg: kept, not-allowlisted |", report)
+        self.assertIn("- loop #50 sid=bbbbbbbb pid=11: kind:bg: kept, in-flight:tasks (unjudged, idle 30m)", report)
+
 
 class DoneMarker(unittest.TestCase):
     """stima-api#7106: write_done_markers() marks what reclaim-byproducts.sh may reap once nothing holds it."""
