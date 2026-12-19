@@ -398,9 +398,9 @@ _cc_wj_log_write_changed() { # <key> <text>
 # The steps line ends with status_trees= (trees whose status was read) and holders_trees= (trees for
 # which any holder step ran), so what the kept-before-the-reads decision saves is read from the log.
 # holders is entered through one of four sub-steps, each charged to holders too: hold_lsof (the
-# machine-wide process scans and matching a tree against them), hold_claims (the harness session scans
+# machine-wide process scans, the launchd plist paths they end by listing, and matching a tree against them), hold_claims (the harness session scans
 # and the claim and lease questions read from transcripts), hold_inbound (node_modules links into a
-# tree) and hold_launchd (plists that run from a tree). The steps line stays as it was; the next line,
+# tree) and hold_launchd (the launchd job scan and asking whether a job runs from a tree). The steps line stays as it was; the next line,
 # `<phase> phase holders: lsof=…s claims=…s inbound=…s launchd=…s`, adds up to its holders=, and a
 # slow tree whose slowest step is holders gets `slow tree holders: <basename> lsof=N claims=N …`.
 _cc_wj_tm_reset() { # <apply 0|1>
