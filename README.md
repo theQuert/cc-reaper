@@ -835,7 +835,7 @@ the deployed config sets `APPLY=1`.**
   background task, no queued prompt, tempo not `active`; no `inFlight` field is unknown) and an idle
   REPL session file whose pid and start time still match the roster. A `working`
   job, or one whose only work in flight is a queued prompt, is a candidate only under `BG_IDLE_WORKING` (shadow by
-  default, promoted by a pull request only): no process under it and no transcript write for
+  default, promoted by a pull request only): no process under it and no turn in its transcript (the newest row that carries a `timestamp`; the file's own time is not read) for
   `BG_IDLE_WORKING_MINUTES` (60); a name `BG_IDLE_WORKING_NAMES` holds (`mac-card *`) is judged by this rule alone,
   never stopped for done, failed or a usage-limit block; it has its own close-path row and
   shadow rounds, and is stopped only while both modes are `apply`. At `apply` each is judged again from a fresh roster, job state and `ps`, then
