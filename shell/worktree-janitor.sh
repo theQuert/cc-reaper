@@ -94,7 +94,9 @@ Environment:
                           (default: 1800; 0 is unbounded)
   CC_WJ_SLOW_TREE_SECS    An apply run logs `slow tree: <basename> secs=N slowest=<step>:N` for a
                           tree that took at least this long, next to each phase's `steps:` line
-                          (default: 60; measurement only)
+                          (default: 60; measurement only). The `holders:` line after the steps
+                          line, and `slow tree holders:` after a tree slowest in holders, split
+                          holders into lsof, claims, inbound and launchd
   CC_WJ_ORDER             largest (default): each repository's worktrees are examined by their
                           last known size, largest first, so a sweep the budget cuts short has
                           spent it where the bytes are; path: in path order, as before
@@ -395,18 +397,26 @@ _cc_wj_log_write_changed() { # <key> <text>
 # with its basename, its seconds and its slowest step. Lines are written only by an apply run.
 # The steps line ends with status_trees= (trees whose status was read) and holders_trees= (trees for
 # which any holder step ran), so what the kept-before-the-reads decision saves is read from the log.
+# holders is entered through one of four sub-steps, each charged to holders too: hold_lsof (the
+# machine-wide process scans and matching a tree against them), hold_claims (the harness session scans
+# and the claim and lease questions read from transcripts), hold_inbound (node_modules links into a
+# tree) and hold_launchd (plists that run from a tree). The steps line stays as it was; the next line,
+# `<phase> phase holders: lsof=…s claims=…s inbound=…s launchd=…s`, adds up to its holders=, and a
+# slow tree whose slowest step is holders gets `slow tree holders: <basename> lsof=N claims=N …`.
 _cc_wj_tm_reset() { # <apply 0|1>
   _CC_WJ_TM_LOG="${1:-0}"; _CC_WJ_TM_AT=$SECONDS; _CC_WJ_TM_CUR=other; _CC_WJ_TM_TREE=""; _CC_WJ_TM_TREES=0
   _CC_WJ_TM_SLOW="${CC_WJ_SLOW_TREE_SECS:-60}"
   case "$_CC_WJ_TM_SLOW" in ''|*[!0-9]*|??????*) _CC_WJ_TM_SLOW=60 ;; *) _CC_WJ_TM_SLOW=$((10#$_CC_WJ_TM_SLOW)) ;; esac
   _CC_WJ_TP_status=0; _CC_WJ_TP_fetch=0; _CC_WJ_TP_landed=0; _CC_WJ_TP_holders=0; _CC_WJ_TP_idle=0
   _CC_WJ_TP_size=0; _CC_WJ_TP_abandon=0; _CC_WJ_TP_recheck=0; _CC_WJ_TP_action=0; _CC_WJ_TP_other=0
+  _CC_WJ_TP_hold_lsof=0; _CC_WJ_TP_hold_claims=0; _CC_WJ_TP_hold_inbound=0; _CC_WJ_TP_hold_launchd=0
   _CC_WJ_TM_N_status=0; _CC_WJ_TM_N_holders=0; _CC_WJ_TM_HELD=0
   _cc_wj_tm_tree_zero
 }
 _cc_wj_tm_tree_zero() {
   _CC_WJ_TT_status=0; _CC_WJ_TT_fetch=0; _CC_WJ_TT_landed=0; _CC_WJ_TT_holders=0; _CC_WJ_TT_idle=0
   _CC_WJ_TT_size=0; _CC_WJ_TT_abandon=0; _CC_WJ_TT_recheck=0; _CC_WJ_TT_action=0; _CC_WJ_TT_other=0
+  _CC_WJ_TT_hold_lsof=0; _CC_WJ_TT_hold_claims=0; _CC_WJ_TT_hold_inbound=0; _CC_WJ_TT_hold_launchd=0
 }
 _cc_wj_tm() { # <step>
   local rc=$? d
@@ -417,7 +427,14 @@ _cc_wj_tm() { # <step>
       status) _CC_WJ_TP_status=$((_CC_WJ_TP_status + d)); _CC_WJ_TT_status=$((_CC_WJ_TT_status + d)) ;;
       fetch) _CC_WJ_TP_fetch=$((_CC_WJ_TP_fetch + d)); _CC_WJ_TT_fetch=$((_CC_WJ_TT_fetch + d)) ;;
       landed) _CC_WJ_TP_landed=$((_CC_WJ_TP_landed + d)); _CC_WJ_TT_landed=$((_CC_WJ_TT_landed + d)) ;;
-      holders) _CC_WJ_TP_holders=$((_CC_WJ_TP_holders + d)); _CC_WJ_TT_holders=$((_CC_WJ_TT_holders + d)) ;;
+      holders|hold_*)
+        _CC_WJ_TP_holders=$((_CC_WJ_TP_holders + d)); _CC_WJ_TT_holders=$((_CC_WJ_TT_holders + d))
+        case "$_CC_WJ_TM_CUR" in
+          hold_lsof) _CC_WJ_TP_hold_lsof=$((_CC_WJ_TP_hold_lsof + d)); _CC_WJ_TT_hold_lsof=$((_CC_WJ_TT_hold_lsof + d)) ;;
+          hold_claims) _CC_WJ_TP_hold_claims=$((_CC_WJ_TP_hold_claims + d)); _CC_WJ_TT_hold_claims=$((_CC_WJ_TT_hold_claims + d)) ;;
+          hold_inbound) _CC_WJ_TP_hold_inbound=$((_CC_WJ_TP_hold_inbound + d)); _CC_WJ_TT_hold_inbound=$((_CC_WJ_TT_hold_inbound + d)) ;;
+          hold_launchd) _CC_WJ_TP_hold_launchd=$((_CC_WJ_TP_hold_launchd + d)); _CC_WJ_TT_hold_launchd=$((_CC_WJ_TT_hold_launchd + d)) ;;
+        esac ;;
       idle) _CC_WJ_TP_idle=$((_CC_WJ_TP_idle + d)); _CC_WJ_TT_idle=$((_CC_WJ_TT_idle + d)) ;;
       size) _CC_WJ_TP_size=$((_CC_WJ_TP_size + d)); _CC_WJ_TT_size=$((_CC_WJ_TT_size + d)) ;;
       abandon) _CC_WJ_TP_abandon=$((_CC_WJ_TP_abandon + d)); _CC_WJ_TT_abandon=$((_CC_WJ_TT_abandon + d)) ;;
@@ -427,7 +444,7 @@ _cc_wj_tm() { # <step>
     esac
   fi
   _CC_WJ_TM_CUR="${1:-other}"
-  [ "$_CC_WJ_TM_CUR" != holders ] || [ -z "${_CC_WJ_TM_TREE:-}" ] || _CC_WJ_TM_HELD=1
+  case "$_CC_WJ_TM_CUR" in holders|hold_*) [ -z "${_CC_WJ_TM_TREE:-}" ] || _CC_WJ_TM_HELD=1 ;; esac
   return $rc
 }
 _cc_wj_tm_tree() { # <worktree path>
@@ -451,6 +468,8 @@ _cc_wj_tm_tree_end() {
       if [ "$v" -gt "$bestv" ]; then best="$s"; bestv="$v"; fi
     done
     _cc_wj_log_write "slow tree: $_CC_WJ_TM_TREE secs=$total slowest=$best:$bestv"
+    [ "$best" != holders ] ||
+      _cc_wj_log_write "slow tree holders: $_CC_WJ_TM_TREE lsof=$_CC_WJ_TT_hold_lsof claims=$_CC_WJ_TT_hold_claims inbound=$_CC_WJ_TT_hold_inbound launchd=$_CC_WJ_TT_hold_launchd"
   fi
   _CC_WJ_TM_TREE=""
   return $rc
@@ -459,7 +478,8 @@ _cc_wj_tm_summary() { # <phase> <elapsed seconds>
   local rc=$?
   _cc_wj_tm_tree_end
   [ "$_CC_WJ_TM_LOG" = 1 ] &&
-    _cc_wj_log_write "$1 phase steps: status=${_CC_WJ_TP_status}s fetch=${_CC_WJ_TP_fetch}s landed=${_CC_WJ_TP_landed}s holders=${_CC_WJ_TP_holders}s idle=${_CC_WJ_TP_idle}s size=${_CC_WJ_TP_size}s abandon=${_CC_WJ_TP_abandon}s recheck=${_CC_WJ_TP_recheck}s action=${_CC_WJ_TP_action}s other=${_CC_WJ_TP_other}s trees=$_CC_WJ_TM_TREES elapsed=$2s status_trees=${_CC_WJ_TM_N_status:-0} holders_trees=${_CC_WJ_TM_N_holders:-0}"
+    _cc_wj_log_write "$1 phase steps: status=${_CC_WJ_TP_status}s fetch=${_CC_WJ_TP_fetch}s landed=${_CC_WJ_TP_landed}s holders=${_CC_WJ_TP_holders}s idle=${_CC_WJ_TP_idle}s size=${_CC_WJ_TP_size}s abandon=${_CC_WJ_TP_abandon}s recheck=${_CC_WJ_TP_recheck}s action=${_CC_WJ_TP_action}s other=${_CC_WJ_TP_other}s trees=$_CC_WJ_TM_TREES elapsed=$2s status_trees=${_CC_WJ_TM_N_status:-0} holders_trees=${_CC_WJ_TM_N_holders:-0}" &&
+    _cc_wj_log_write "$1 phase holders: lsof=${_CC_WJ_TP_hold_lsof}s claims=${_CC_WJ_TP_hold_claims}s inbound=${_CC_WJ_TP_hold_inbound}s launchd=${_CC_WJ_TP_hold_launchd}s"
   return $rc
 }
 
@@ -5834,17 +5854,19 @@ _cc_wj_run_inner() {
   local uk_scope uk_note="" uk_bytes uk_holder uk_would=0
   uk_scope="$(_cc_wj_unknown_scope)"
   _CC_WJ_UNKNOWN=""; _CC_WJ_UNKNOWN_ATTR=""; _CC_WJ_UNKNOWN_ERRORS=""; _CC_WJ_UNKNOWN_KEPT=""
-  _cc_wj_tm holders
+  _cc_wj_tm hold_lsof
   if ! _cc_wj_scan_holders "$work"; then
     LSOF_OK="no"
     echo "worktree-janitor: the process scan failed or saw nothing, so no worktree can be shown unheld" >&2
   fi
+  _cc_wj_tm hold_claims
   if ! _cc_wj_scan_active_sessions "$session_grace_hours"; then
     ACTIVE_OK="no"
     activity_blind=1
     echo "worktree-janitor: $_CC_WJ_ACTIVE_ERROR, so no worktree can be shown free of active sessions" >&2
   fi
   # Launchd jobs that run from a worktree. A program that no longer exists is only reported.
+  _cc_wj_tm hold_launchd
   if _cc_wj_scan_launchd "$work"; then
     while IFS=$'\t' read -r ld_label ld_path; do
       [ -n "$ld_label" ] && echo "worktree-janitor: launchd-missing-program:$ld_label $ld_path"
@@ -6066,7 +6088,7 @@ KEEP
     wt_total="$(wc -l < "$work/inventory" | tr -d ' ')"
     wt_index=0
     # Which worktrees other worktrees' node_modules links point into, once for this repository.
-    _cc_wj_tm holders
+    _cc_wj_tm hold_inbound
     _cc_wj_scan_inbound "$work/inventory" "$work/inbound" ||
       echo "worktree-janitor: $repo: the node_modules link scan failed, so no worktree in it can be shown free of inbound links"
     _cc_wj_tm other
@@ -6262,7 +6284,7 @@ DEFERRED_LINE
       # rereading large harness transcripts to prove an additional keep reason that cannot
       # change the outcome. Clean candidates still take every holder/session veto below.
       if [ "$dirty" = "0" ]; then
-        _cc_wj_tm holders
+        _cc_wj_tm hold_lsof
         active="no"
         lease="no"
         if [ "$LSOF_OK" = "no" ] || _cc_wj_held "$work" "$wt_path"; then
@@ -6272,6 +6294,7 @@ DEFERRED_LINE
           active="yes"
           active_detail="$_CC_WJ_ACTIVE_ERROR"
         else
+          _cc_wj_tm hold_claims
           # A direct recent cwd lease is an in-memory lookup and already vetoes removal.
           # Ask it before parsing every live transcript for structured tool paths.
           recent_rc=1
@@ -6321,7 +6344,7 @@ DEFERRED_LINE
         fi
         # A tree another worktree's node_modules link resolves into keeps its caches too. The
         # phase can run for almost an hour, so an applying trim reads the links again first.
-        _cc_wj_tm holders
+        _cc_wj_tm hold_inbound
         [ "$apply" -ne 1 ] || _cc_wj_inbound_refresh "$work"
         if _cc_wj_inbound_keep "$wt_path"; then
           printf "    classification: KEEP(%s)\n" "$_CC_WJ_INBOUND_REASON"
@@ -6549,7 +6572,7 @@ KEEP
          { [ "$landed" = ancestor ] || [ "$landed" = content ] || [ "$landed" = pr ] ||
            [ "$abandoned" = "yes" ] || [ "$pushed" = "yes" ]; } &&
          [ "$idle" = "yes" ]; then
-        _cc_wj_tm holders
+        _cc_wj_tm hold_claims
         _cc_wj_live_claim "$task_done" "$wt_path" tool; active_rc=$?
         case "$active_rc" in
           0) active="yes"; active_detail="$_CC_WJ_ACTIVE_REASON" ;;
@@ -6570,7 +6593,7 @@ KEEP
       # A launchd job that runs from the tree has no process to hold it between runs.
       case "$classification" in
         REMOVABLE|REMOVABLE\(*\))
-          _cc_wj_tm holders
+          _cc_wj_tm hold_launchd
           ld_keep="$(_cc_wj_launchd_keep "$work" "$wt_path" "$LAUNCHD_OK")"
           _cc_wj_tm other
           [ -z "$ld_keep" ] || classification="$ld_keep" ;;
@@ -6609,7 +6632,7 @@ KEEP
       # link dead. Asked last, of a tree every other gate would remove; active in every mode.
       case "$classification" in
         REMOVABLE|REMOVABLE\(*\))
-          _cc_wj_tm holders
+          _cc_wj_tm hold_inbound
           _cc_wj_inbound_keep "$wt_path" && classification="KEEP($_CC_WJ_INBOUND_REASON)"
           _cc_wj_tm other ;;
       esac
@@ -6768,7 +6791,7 @@ KEEP
             # A task can start after the inventory snapshot without yet opening any file
             # in the worktree.  Refresh both harness registries before the destructive
             # path, then refresh holders/content/idleness as before.
-            _cc_wj_tm holders
+            _cc_wj_tm hold_claims
             rm_now="$(date +%s)"
             if [ -z "$rm_sess_at" ] || [ $((rm_now - rm_sess_at)) -ge "$rm_fresh" ]; then
               rm_sess_at=""
@@ -6832,12 +6855,14 @@ KEEP
             # (`next dev` started in web/next a minute ago) shows only in a machine-wide listing
             # matched by prefix, and `lsof <tree>` does not list it. Only the session scan, which
             # reads every transcript, is reused within CC_WJ_RECHECK_FRESH_SECONDS.
+            _cc_wj_tm hold_lsof
             if ! _cc_wj_scan_holders "$work"; then
               LSOF_OK="no"
               printf "    → kept: the process scan failed right before removal\n"
               total_kept=$((total_kept + 1))
               continue
             fi
+            _cc_wj_tm hold_launchd
             if ! _cc_wj_scan_launchd "$work"; then
               LAUNCHD_OK="no"
               printf "    → kept: %s, so launchd jobs are unknown\n" "$_CC_WJ_LAUNCHD_ERROR"
@@ -6852,6 +6877,7 @@ KEEP
               continue
             fi
             # A link can have been made to it since the scan.
+            _cc_wj_tm hold_inbound
             _cc_wj_inbound_refresh "$work"
             if _cc_wj_inbound_keep "$wt_path"; then
               printf "    → kept: %s\n" "$_CC_WJ_INBOUND_REASON"
