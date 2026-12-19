@@ -3,6 +3,11 @@
 ## [Unreleased]
 
 ### Fixed
+- **`session-reaper.py`: an idle background session with a wakeup or cron pending is kept (stima-api #14019).** A
+  session that ended its turn on `ScheduleWakeup` or holds a cron has no child process and no turn while it waits,
+  the shape the idle-working rule (`BG_IDLE_WORKING`, still `shadow`) names. The rule now reads the transcript's
+  pending wakeup and crons for a session past the bound and keeps it (`working:wakeup-pending`,
+  `working:cron-pending`); a scan that is cut or fails keeps it too (`unknown:scan-unread`, `unknown:transcript`).
 - **`session-reaper.py`: a background session's idleness is measured from its last turn (stima-api #14014).** The
   idle-working rule (`BG_IDLE_WORKING`, still `shadow`) read the transcript file's modification time, and the harness
   appends rows with no `timestamp` (`mode`, `permission-mode`, `session-owner`) to an idle session, so the rule named

@@ -591,6 +591,46 @@ class BackgroundStop(unittest.TestCase):
         self.assertEqual(n, 1)
         self.assertEqual([c.args[0] for c in run.call_args_list], [[claude, "stop", "f0000001"]])
 
+    def tool_turn(self, short, age_min, name, **inp):
+        """Replace the transcript of `short` with one assistant turn, age_min minutes old, that calls the tool `name`."""
+        row = {"type": "assistant", "timestamp": iso(NOW - age_min * 60),
+               "message": {"content": [{"type": "tool_use", "name": name, "input": inp}]}}
+        self.transcript(short).write_text(json.dumps(row) + "\n")
+
+    def idle_judge(self, short):
+        w = self.workers[short]
+        return reaper.bg_idle_working(w["pid"], w, f"{short}-0000-sid", self.table, self.cfg, NOW)
+
+    def test_an_idle_worker_with_a_wakeup_or_cron_pending_is_kept(self):
+        # stima-api#14019: a wakeup may be an hour away, as far as the bound; the session has no child and no turn
+        self.idle_cfg()
+        self.working("f0000001", 601)
+        self.tool_turn("f0000001", 61, "ScheduleWakeup", delaySeconds=3600)  # fired a minute ago, inside the grace
+        self.working("f0000002", 602)
+        self.tool_turn("f0000002", 90, "ScheduleWakeup", delaySeconds=7200)  # still to fire
+        self.working("f0000003", 603)
+        self.tool_turn("f0000003", 300, "CronCreate", cron="*/30 * * * *", recurring=True)
+        self.working("f0000004", 604)
+        self.tool_turn("f0000004", 300, "ScheduleWakeup", delaySeconds=3600)  # fired four hours ago, no turn followed
+        self.working("f0000005", 605)
+        self.tool_turn("f0000005", 300, "ScheduleWakeup", stop=True)  # the loop was ended
+        self.assertEqual({s: self.idle_judge(s)[1] for s in ("f0000001", "f0000002", "f0000003")},
+                         {"f0000001": "working:wakeup-pending", "f0000002": "working:wakeup-pending",
+                          "f0000003": "working:cron-pending"})
+        for short in ("f0000004", "f0000005"):
+            self.assertTrue(self.idle_judge(short)[0].startswith("idle working 300 min"), self.idle_judge(short))
+        self.assertEqual(sorted(s for s, _, _ in self.candidates()[0]), ["f0000004", "f0000005"])
+
+    def test_a_cut_or_failed_wakeup_scan_keeps_the_session(self):
+        self.idle_cfg()
+        self.working("f0000001", 601)
+        facts = {"loop": False, "crons": 0, "scan_unread": True}
+        with mock.patch.object(reaper, "transcript_facts", return_value=facts):
+            self.assertEqual(self.idle_judge("f0000001"), ("", "unknown:scan-unread"))
+        with mock.patch.object(reaper, "transcript_facts", side_effect=OSError("gone")):
+            self.assertEqual(self.idle_judge("f0000001"), ("", "unknown:transcript"))
+        self.assertTrue(self.idle_judge("f0000001")[0].startswith("idle working 300 min"))
+
     def test_a_working_worker_that_is_not_idle_is_kept(self):
         self.idle_cfg()
         self.working("f0000001", 601, child=True)  # a live child process
