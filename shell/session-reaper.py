@@ -4037,6 +4037,7 @@ def bg_judge(short, worker, job, table, attach, cfg, now):
 
 BG_IDLE_PREFIX = "idle working "
 BG_TAIL_BYTES = 1 << 20
+BG_SCAN_SECONDS = 20  # the most one pending-wakeup scan may take; a cut scan keeps the session
 
 
 def last_turn_at(path):
@@ -4085,6 +4086,17 @@ def bg_idle_working(pid, worker, sid, table, cfg, now):
     idle = (now - turn) / 60
     if idle < bound:
         return "", "working:transcript-recent"
+    # stima-api#14019: a session that ended its turn on a wakeup or holds a cron has no child and no turn while it waits
+    try:
+        facts = transcript_facts(path, now, time.monotonic() + BG_SCAN_SECONDS, _SCAN.get("cache"))
+    except (OSError, ValueError, TypeError, KeyError):
+        return "", "unknown:transcript"
+    if facts.get("scan_unread"):
+        return "", "unknown:scan-unread"
+    if facts.get("loop"):
+        return "", "working:wakeup-pending"
+    if facts.get("crons", 0) > 0:
+        return "", "working:cron-pending"
     return f"{BG_IDLE_PREFIX}{idle:.0f} min, no child process, no transcript turn for {bound:g} min", ""
 
 
