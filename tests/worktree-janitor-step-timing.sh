@@ -141,8 +141,13 @@ check "(d) the examined line of a whole run keeps its format" \
   bash -c 'grep "removal phase examined=" "$1" | sed "s/^\[[^]]*\] //" | grep -Eq "$2"' _ "$LOG_A" "$EXAMINED_RE"
 check "(d) the examined line of a budget-cut run keeps its format" \
   bash -c 'grep "removal phase examined=" "$1" | sed "s/^\[[^]]*\] //" | grep -Eq "$2"' _ "$LOG_C" "$EXAMINED_RE"
-same "(d) a whole run logs nothing new but its steps line" \
-  "$(lines "$LOG_A" | grep -Ev '^removal phase (steps|examined)=?' | grep -c 'phase')" 0
+# The holders line (the steps line's holders= split, tests/worktree-janitor-holder-scans.sh) is the one other.
+same "(d) a whole run logs nothing new but its steps line and its holders line" \
+  "$(lines "$LOG_A" | grep -Ev '^removal phase (steps: |examined=|holders: )' | grep -c 'phase')" 0
+same "(d) a whole run logs exactly one holders line" \
+  "$(lines "$LOG_A" | grep -c '^removal phase holders: ')" 1
+same "(d) one holders line, right after the steps line" \
+  "$(lines "$LOG_A" | grep -A1 '^removal phase steps: ' | sed -n 2p | grep -Ec '^removal phase holders: lsof=[0-9]+s claims=[0-9]+s inbound=[0-9]+s launchd=[0-9]+s$')" 1
 check "(d) the stdout budget line keeps its tail" \
   grep -Eq 'removal phase budget exhausted: budget=1s elapsed=[0-9]+s unexamined=[0-9]+; kept them for the next sweep, which resumes after the last examined$' "$T/c.out"
 LOG_T="$T/t.log"

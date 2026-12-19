@@ -3,6 +3,13 @@
 ## [Unreleased]
 
 ### Added
+- **`worktree-janitor.sh`: the `holders` step is split by what it waits on (stima-api #13464).** After each
+  `<phase> phase steps:` line an apply run logs `<phase> phase holders: lsof=…s claims=…s inbound=…s launchd=…s`,
+  which adds up to the steps line's `holders=`: `lsof` the machine-wide process scans and matching a tree against
+  them, `claims` the harness session scans and the claim and lease questions read from transcripts, `inbound` the
+  node_modules link scans, `launchd` the plist scans. A slow tree whose slowest step is holders gets
+  `slow tree holders: <basename> lsof=N claims=N inbound=N launchd=N`. The steps and slow tree lines are unchanged,
+  and nothing is asked at another time: measurement only. Tests: `tests/worktree-janitor-holder-scans.sh`.
 - **`worktree-janitor.sh`: each apply phase logs where its seconds went (stima-api #13464).** One
   `<phase> phase steps: status=…s fetch=…s landed=…s holders=…s idle=…s size=…s abandon=…s recheck=…s action=…s other=…s trees=N elapsed=…s`
   line per phase, budget exhausted or not, and `slow tree: <basename> secs=N slowest=<step>:N` for a tree at or over
