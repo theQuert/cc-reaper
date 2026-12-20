@@ -454,6 +454,7 @@ class BackgroundStop(unittest.TestCase):
         path.write_text("".join(f"{k}={v}\n" for k, v in conf.items()))
         out = []
         with mock.patch.object(reaper, "CONFIG", path if live else self.d / "other.conf"), \
+             mock.patch.object(reaper, "PROJECTS_DIR", self.d / "projects"), \
              mock.patch.object(reaper, "ps_table", return_value=self.table), \
              mock.patch.object(reaper.time, "time", return_value=NOW), \
              mock.patch.object(reaper, "run", return_value=(0, "")) as run, \
@@ -815,6 +816,118 @@ class BackgroundStop(unittest.TestCase):
         self.assertEqual([c.args[0] for c in run.call_args_list],
                          [[claude, "stop", "f0000001"], [claude, "stop", "f0000006"]])
         self.assertEqual(run_never, (["bg stop: kept f0000005 release-owner #11 (no longer a candidate at stop time)"], 0))
+
+    def test_a_job_waiting_on_a_person_with_a_prompt_queued_is_kept(self):
+        # review of 5042292: with busy == {"queued"} the stale transcript made a candidate before the job state was
+        # read, so a permission wait with a queued prompt and no turn for 60+ minutes became `idle working`
+        self.idle_cfg()
+        queued = dict(self.IDLE, queued=1)
+        self.working("f0000007", 607, age_min=90, state="blocked", needs="permission: Bash", inFlight=queued)
+        self.working("f0000008", 608, age_min=90, state="blocked", needs="question: pick one", inFlight=queued)
+        self.working("f0000009", 609, age_min=90, state=None, inFlight=queued)  # no state word
+        self.working("f0000010", 610, age_min=90, state="paused", inFlight=queued)  # a state this code does not know
+        self.working("m0000001", 711, name="mac-card #1", age_min=90, state="done", inFlight=queued)
+        self.working("f0000011", 611, age_min=90, inFlight=queued)  # working: still a candidate
+        self.assertEqual(self.judge("f0000007")[0], "")
+        self.assertEqual({s: self.judge(s) for s in self.workers}, {
+            "f0000007": ("", "state blocked"), "f0000008": ("", "state blocked"), "f0000009": ("", "state None"),
+            "f0000010": ("", "state paused"), "m0000001": ("", "idle-working-only:state done"),
+            "f0000011": ("idle working 90 min, no child process, no transcript turn for 60 min, prompt queued", "")})
+        # the same judgement at stop time: a list read before the job blocked stops nothing
+        stale = "idle working 90 min, no child process, no transcript turn for 60 min, prompt queued"
+        found = [(s, "x", stale) for s in ("f0000007", "f0000008", "f0000009", "f0000010", "m0000001")]
+        with mock.patch.object(reaper, "run", return_value=(0, "")) as run, \
+             mock.patch.object(reaper, "ps_table", return_value=self.table), \
+             mock.patch.object(reaper.time, "time", return_value=NOW):
+            notes, n = reaper.stop_bg(dict(self.cfg, BG_STOP="apply", BG_IDLE_WORKING="apply"), NOW, True, found)
+        self.assertEqual((n, run.call_count), (0, 0))
+        self.assertTrue(all("no longer a candidate at stop time" in x for x in notes), notes)
+
+    def test_an_idle_worker_whose_last_turn_asks_a_person_is_kept(self):
+        self.idle_cfg()
+        self.working("f0000001", 601)
+        self.tool_turn("f0000001", 90, "AskUserQuestion", questions=[{"question": "which one?"}])
+        self.assertEqual(self.judge("f0000001"), ("", "waiting:asking"))
+        self.working("f0000002", 602, inFlight=dict(self.IDLE, queued=1))
+        self.tool_turn("f0000002", 90, "AskUserQuestion", questions=[{"question": "which one?"}])
+        self.assertEqual(self.judge("f0000002"), ("", "in-flight:queued"))
+
+    def cron_rows(self, *calls):
+        """Rows for (age_min, tool_use id, tool name, input, result text or None): the assistant call and, unless
+        the result is None, the tool_result row the harness writes after it."""
+        rows = []
+        for age, tid, name, inp, result in calls:
+            at = iso(NOW - age * 60)
+            rows.append({"type": "assistant", "timestamp": at,
+                         "message": {"content": [{"type": "tool_use", "id": tid, "name": name, "input": inp}]}})
+            if result is not None:
+                rows.append({"type": "user", "timestamp": at, "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": tid, "content": result}]}})
+        return "".join(json.dumps(r) + "\n" for r in rows)
+
+    @staticmethod
+    def pinned(at):  # local-time cron fields for the epoch `at`
+        t = time.localtime(at)
+        return f"{t.tm_min} {t.tm_hour} {t.tm_mday} {t.tm_mon} *"
+
+    def test_a_cron_delete_cancels_only_the_pending_cron_it_names(self):
+        # review of 5042292: pending crons were creates minus every CronDelete, so deleting a one-shot that had
+        # already fired cancelled a live two-hourly cron and `working:cron-pending` no longer kept the session
+        self.idle_cfg()
+        fired = (300, "toolu_1", "CronCreate", {"cron": self.pinned(NOW - 200 * 60), "recurring": False},
+                 "Scheduled one-shot task aaaa1111 (once). It will fire once then auto-delete.")
+        live = (290, "toolu_2", "CronCreate", {"cron": "0 */2 * * *", "recurring": True},
+                "Scheduled recurring job bbbb2222 (every 2 hours). Auto-expires after 7 days. "
+                "Use CronDelete to cancel sooner.")
+        cases = {
+            "f0000001": ([fired, live, (100, "toolu_3", "CronDelete", {"id": "aaaa1111"}, "No scheduled job")],
+                         "working:cron-pending"),
+            "f0000002": ([fired, live, (100, "toolu_3", "CronDelete", {"id": "bbbb2222"}, "Cancelled job bbbb2222")],
+                         ""),  # the delete names the live cron: nothing is pending
+            "f0000003": ([live[:4] + ("something else",), (100, "toolu_3", "CronDelete", {"id": "bbbb2222"}, "")],
+                         "working:cron-pending"),  # the create's id cannot be read: no delete can cancel it
+            "f0000004": ([live[:4] + (None,), (100, "toolu_3", "CronDelete", {"id": "bbbb2222"}, "")],
+                         "working:cron-pending"),  # no result row
+            "f0000005": ([live, (100, "toolu_3", "CronDelete", {}, "")], "working:cron-pending"),  # a delete with no id
+        }
+        for i, (short, (calls, keep)) in enumerate(cases.items()):
+            self.working(short, 601 + i)
+            self.transcript(short).write_text(self.cron_rows(*calls))
+        for short, (calls, keep) in cases.items():
+            with self.subTest(short):
+                why = self.judge(short)
+                self.assertEqual(why[1], keep, why)
+                if not keep:
+                    self.assertTrue(why[0].startswith("idle working 100 min"), why)
+        # the scan cache keeps the ids: a delete read in a later run cancels only what it names
+        for short, n in (("f0000001", 1), ("f0000002", 0)):
+            calls = cases[short][0]
+            path, cache = self.transcript(short), {}
+            path.write_text(self.cron_rows(*calls[:2]))
+            self.assertEqual(reaper.transcript_facts(path, NOW, cache=cache)["crons"], 1)
+            path.write_text(self.cron_rows(*calls))
+            self.assertEqual(reaper.transcript_facts(path, NOW, cache=cache)["crons"], n, short)
+            self.assertEqual(reaper.transcript_facts(path, NOW)["crons"], n, short)
+
+    def test_bg_stop_only_with_no_idle_working_key_stops_an_idle_working_candidate(self):
+        # stima-api#14027: the shipped default (no BG_IDLE_WORKING key, BG_STOP=apply) walked end to end
+        self.working("g0000001", 801, name="loop #1 idle", age_min=90)
+        self.working("g0000002", 802, name="loop #2 child", age_min=90, child=True)
+        self.working("g0000003", 803, name="loop #3 wakeup", age_min=90)
+        self.tool_turn("g0000003", 90, "ScheduleWakeup", delaySeconds=7200)
+        self.working("g0000004", 804, name="loop #4 cron", age_min=90)
+        self.tool_turn("g0000004", 90, "CronCreate", cron="0 */2 * * *", recurring=True)
+        self.working("g0000005", 805, name="loop #5 subagent", age_min=90)
+        sub = self.d / "projects" / "p" / "g0000005-0000-sid" / "subagents" / "agent-x.jsonl"
+        sub.parent.mkdir(parents=True)
+        sub.write_text("{}\n")
+        os.utime(sub, (NOW - 5 * 60, NOW - 5 * 60))
+        self.working("g0000006", 806, name="loop #6 permission", age_min=90, state="blocked",
+                     needs="permission: Bash", inFlight=dict(self.IDLE, queued=1))
+        out, stops = self.bg_stop_only()
+        self.assertNotIn("BG_IDLE_WORKING", (self.d / "r.conf").read_text())
+        self.assertEqual(stops, [["stop", "g0000001"]], out)
+        self.assertIn("bg stop: stopped g0000001 loop #1 idle (idle working 90 min", out)
 
     def test_a_mac_card_job_is_judged_only_by_the_idle_working_rule(self):
         # stima-api#12453, 2026-12-17 live: `mac-card #2378`, working, tempo idle, tasks 0 queued 0, transcript 361 min,

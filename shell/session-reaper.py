@@ -1093,36 +1093,67 @@ def quiet_since(status, status_at, facts):
     return status_at, ""
 
 
-SCAN_CACHE_VERSION = 1
+SCAN_CACHE_VERSION = 2  # 2: a cron is [created, inputs, job id, tool_use id]; a delete cancels by id
 SCAN_TAIL_CHECK = 64  # bytes before the cached offset compared with the file before the cache is trusted
 SCAN_CACHE_KEEP = 3 * 86400  # an entry nobody asked for this long is dropped
 
 
 def _scan_state():
-    return {"wake": None, "crons": [], "dels": 0}
+    return {"wake": None, "crons": []}
+
+
+# The CronCreate answer names the job a CronDelete later cancels (Claude Code 2.1.323: "Scheduled recurring job <id>
+# (...). Auto-expires after N days. ...", "Scheduled one-shot task <id> ... It will fire once then auto-delete.").
+CRON_JOB_RE = re.compile(r"\bScheduled (?:recurring job|one-shot task) ([A-Za-z0-9_-]+)")
+
+
+def cron_job_id(content):
+    """The job id in a CronCreate tool_result, or None when it cannot be read: such a cron no delete can cancel."""
+    if isinstance(content, list):
+        content = "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and isinstance(b.get("text"), str))
+    m = CRON_JOB_RE.search(content) if isinstance(content, str) else None
+    return m.group(1) if m else None
 
 
 def _scan_apply(state, line):
     """Fold one transcript line into the pending ScheduleWakeup / CronCreate / CronDelete state. The newest wakeup
-    wins; a cron is kept with only the two inputs cron_pending() reads."""
-    if b'"ScheduleWakeup"' not in line and b'"Cron' not in line:
+    wins; a cron is kept as [created, the two inputs cron_pending() reads, job id, tool_use id until its answer is
+    read]. A CronDelete cancels only the cron whose job id it names (review of 5042292: subtracting every delete let
+    the delete of a one-shot that had already fired cancel a live cron); a delete that names no cron held here, or a
+    cron whose answer gave no id, changes nothing, so a doubt counts the cron as pending."""
+    waiting = [c[3] for c in state["crons"] if c[3]]
+    if (b'"ScheduleWakeup"' not in line and b'"Cron' not in line
+            and not any(t.encode() in line for t in waiting)):
         return
     try:
         e = json.loads(line)
     except ValueError:
         return
-    if e.get("type") != "assistant" or e.get("isSidechain"):
+    if not isinstance(e, dict) or e.get("isSidechain") or not isinstance(e.get("message"), dict):
+        return
+    if e.get("type") == "user":
+        for b in blocks(e):
+            if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id") in waiting:
+                for c in state["crons"]:
+                    if c[3] == b["tool_use_id"]:
+                        c[2], c[3] = cron_job_id(b.get("content")), None
+        return
+    if e.get("type") != "assistant":
         return
     for b in blocks(e):
-        if b.get("type") != "tool_use":
+        if not isinstance(b, dict) or b.get("type") != "tool_use":
             continue
-        inp = b.get("input") or {}
+        inp = b.get("input") if isinstance(b.get("input"), dict) else {}
         if b.get("name") == "ScheduleWakeup":
             state["wake"] = [ts(e), float(inp.get("delaySeconds") or 0), bool(inp.get("stop"))]
         elif b.get("name") == "CronCreate":
-            state["crons"].append([ts(e), {k: inp[k] for k in ("recurring", "cron") if k in inp}])
+            tid = b.get("id") if isinstance(b.get("id"), str) and b.get("id") else None
+            state["crons"].append([ts(e), {k: inp[k] for k in ("recurring", "cron") if k in inp}, None, tid])
         elif b.get("name") == "CronDelete":
-            state["dels"] += 1
+            job = inp.get("id")
+            hit = next((i for i, c in enumerate(state["crons"]) if isinstance(job, str) and job and c[2] == job), None)
+            if hit is not None:
+                del state["crons"][hit]
 
 
 def _scan_entry_valid(path, st, entry):
@@ -1130,7 +1161,8 @@ def _scan_entry_valid(path, st, entry):
     before that offset are the ones the scan ended on. A transcript is append-only: anything else is read again."""
     try:
         off, tail = int(entry["off"]), bytes.fromhex(entry["tail"])
-        if entry["ino"] != st.st_ino or off < 0 or off > st.st_size or not isinstance(entry["crons"], list):
+        if entry["ino"] != st.st_ino or off < 0 or off > st.st_size or not isinstance(entry["crons"], list) \
+                or not all(isinstance(c, list) and len(c) == 4 for c in entry["crons"]):
             return False
         if not off:
             return True
@@ -1151,14 +1183,14 @@ def scan_transcript(path, now, deadline=None, cache=None):
     entry = cache.get(key) if cache is not None else None
     state, off = _scan_state(), 0
     if entry and _scan_entry_valid(path, st, entry):
-        state = {"wake": entry.get("wake"), "crons": [list(c) for c in entry["crons"]], "dels": int(entry.get("dels") or 0)}
+        state = {"wake": entry.get("wake"), "crons": [list(c) for c in entry["crons"]]}
         off = int(entry["off"])
     complete, n, final = True, 0, None
     with open(path, "rb") as f:
         f.seek(off)
         for line in f:
             if not line.endswith(b"\n"):
-                final = {"wake": state["wake"], "crons": [list(c) for c in state["crons"]], "dels": state["dels"]}
+                final = {"wake": state["wake"], "crons": [list(c) for c in state["crons"]]}
                 _scan_apply(final, line)
                 break
             _scan_apply(state, line)
@@ -1214,7 +1246,7 @@ def transcript_facts(path, now, deadline=None, cache=None):
     wake = state["wake"]
     # A wakeup that already fired left its turn; only a future one is pending.
     facts["loop"] = bool(wake) and not wake[2] and wake[0] + wake[1] > now - 120
-    facts["crons"] = sum(1 for created, inp in state["crons"] if cron_pending(inp, created, now)) - state["dels"]
+    facts["crons"] = sum(1 for created, inp, *_ in state["crons"] if cron_pending(inp, created, now))
     with open(path, "rb") as f:
         offset = max(0, path.stat().st_size - TAIL_BYTES)
         f.seek(offset)
@@ -4023,10 +4055,14 @@ def bg_judge(short, worker, job, table, attach, cfg, now):
         if status != "idle":
             return "", f"session-status:{status}"
     state = job.get("state")
-    if stale:
-        return f"{stale}, prompt queued", ""
     if not full and state != "working":  # between turns such a job is `done` and idle while it waits for CI or a merge
         return "", f"idle-working-only:state {state}"
+    # a queued prompt makes a candidate only of a state the path without one accepts: a `blocked` job waits on a person
+    # (a permission, a question) whatever its queue, and an unknown or missing state is a doubt (review of 5042292)
+    if stale:
+        accepted = state in ("done", "failed", "working") or (
+            state == "blocked" and BG_LIMIT_RE.search(f"{job.get('needs') or ''} {job.get('detail') or ''}"))
+        return (f"{stale}, prompt queued", "") if accepted else ("", f"state {state}")
     if state in ("done", "failed"):
         return f"state {state}", ""
     if state == "blocked" and BG_LIMIT_RE.search(f"{job.get('needs') or ''} {job.get('detail') or ''}"):
@@ -4105,6 +4141,8 @@ def bg_idle_working(pid, worker, sid, table, cfg, now):
         return "", "unknown:transcript"
     if facts.get("scan_unread"):
         return "", "unknown:scan-unread"
+    if facts.get("asking"):  # the last turn asks a person (AskUserQuestion) and waits for the answer
+        return "", "waiting:asking"
     if facts.get("loop"):
         return "", "working:wakeup-pending"
     if facts.get("crons", 0) > 0:
