@@ -83,6 +83,8 @@ jobs:
         run: bash tests/worktree-janitor-step-timing.sh
       - name: worktree-janitor-holder-scans
         run: bash tests/worktree-janitor-holder-scans.sh
+      - name: worktree-janitor-claims-once
+        run: bash tests/worktree-janitor-claims-once.sh
       - name: worktree-janitor-unknown-session
         run: bash tests/worktree-janitor-unknown-session.sh
       - name: worktree-janitor-evidence-expiry

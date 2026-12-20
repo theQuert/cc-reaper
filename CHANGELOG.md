@@ -3,6 +3,15 @@
 ## [Unreleased]
 
 ### Fixed
+- **`worktree-janitor.sh`: a sweep checks each harness transcript's claims once, not once per tree (stima-api #13464).**
+  The structured tool-call question asked every live and recent transcript in turn for each candidate tree, and each
+  ask took about eight processes even when the activity snapshot's projection was ready; on 2026-12-20 the hourly
+  sweep spent 746-913 s of `claims` on about 30 candidate trees against 355-377 recent transcripts, about 7 s per
+  tree in the foreground. One process now answers a whole list per tree from those projections (0 named, 1 not
+  named), with the shell's own shard, identity and search; a transcript that changed, a `.fatal` or `.unsafe`
+  projection, a missing or unreadable transcript, a path or shard named twice, an unknown harness, or a failed or
+  malformed answer is asked one by one as before. The kept and removed sets are unchanged. Measured on the host:
+  0.38 s per tree instead of 6.97 s. Tests: `tests/worktree-janitor-claims-once.sh`.
 - **`session-reaper.py`: a harness notice is not a turn of a background session (stima-api #14027).** The
   idle-working rule (`BG_IDLE_WORKING`, still `shadow`) took the newest `timestamp` of any transcript row. On
   2026-12-20 at 02:18:39Z the harness wrote one `system` row ("Remote Control disconnected") to every session; two
