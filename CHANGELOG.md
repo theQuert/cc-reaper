@@ -2,7 +2,22 @@
 
 ## [Unreleased]
 
+### Fixed
+- **`worktree-janitor.sh`: an error the per-transcript check did not expect is doubt (stima-api #13464).** The
+  program caught `OSError` only; any other error left with status 1, which the caller reads as "the transcript
+  does not name the tree", an answer a tree may be removed on. A record nested deeper than `json` can load
+  (`RecursionError`) after a turn that named the tree was answered that way. Every unexpected error now answers
+  2, so the tree is kept. A `python3` that was killed or crashed (status 137, 139) was passed through and read the
+  same way; any status other than 0 or 1 is now 2.
+
 ### Changed
+- **`worktree-janitor.sh`: the first tree of a session scan asks its transcripts in one process too
+  (stima-api #13464).** Each session scan starts an empty projection cache, and only the per-transcript check
+  wrote projections, so the first tree to reach the structured question asked every transcript the slow way:
+  710 recent and 12 live transcripts, 65-80 s of `claims` on one tree in the full sweeps of 2026-12-20. The one
+  pass now builds each projection that is simply missing with the per-transcript check's own program and then
+  answers from the files as before. A changed transcript, a `.fatal` or `.unsafe` projection, a missing or
+  duplicate transcript and an unknown harness still answer `?` and are asked the slow way.
 - **`session-reaper.py`: `BG_IDLE_WORKING` is `apply` by default (stima-api #14027).** A `working` background
   session with no process under it, no turn in its transcript for `BG_IDLE_WORKING_MINUTES` and no wakeup or cron
   pending is stopped the way `BG_STOP` stops a finished one, while `BG_STOP` is `apply`. The shadow record before

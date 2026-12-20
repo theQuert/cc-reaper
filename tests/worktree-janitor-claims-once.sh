@@ -5,10 +5,12 @@
 #       session; nine other recent sessions name none of them. a, f and g are kept with their claim; b to e
 #       are removable. b is asked first, so f and g are answered from the projections b's questions made.
 #       The same decisions in a report run and in an apply run.
-#   (b) The per-transcript check (its cache key, the projection's identity, the search) runs once per
-#       transcript per session scan: 12 in a report run, 24 in an apply run (the removals' fresh scan is a
-#       second snapshot). It ran once per transcript per candidate tree before: 61 and 110 here, and on the
-#       Mac mini 368 recent transcripts cost about 7 s per tree (13 s in the background sweep).
+#   (b) Each transcript is parsed once per session scan: 12 in a report run, 24 in an apply run (the
+#       removals' fresh scan is a second snapshot), and the parse is made by the one-pass process, so the
+#       per-transcript check (its cache key, the projection's identity, the search) never runs here. It ran
+#       once per transcript per candidate tree before #223: 61 and 110 here, and on the Mac mini 368 recent
+#       transcripts cost about 7 s per tree (13 s in the background sweep); after #223 once per transcript per
+#       session scan, 12 and 24, all paid by the first tree asked (worktree-janitor-claims-first-tree.sh).
 #   (c) The one-pass answer is only a shortcut: anything it cannot be sure of (a transcript that changed
 #       since its projection, a .fatal or .unsafe projection, a missing or unreadable transcript, a path or
 #       cache key named twice, an unknown harness, no snapshot directory) is left to the per-transcript
@@ -149,7 +151,7 @@ else
 fi
 n_rep="$(claim_checks)"; q_rep="$(claim_queries)"
 echo "# (b) report: $n_rep per-transcript checks, $q_rep transcript parses, for 12 transcripts and 6 trees asked"
-same "(b) report: each of the 12 transcripts is checked once in the sweep" "$n_rep" 12
+same "(b) report: no transcript is left to the per-transcript check" "$n_rep" 0
 same "(b) report: and parsed once" "$q_rep" 12
 
 # ─── (a) and (b): an apply run ───────────────────────────────────────────────
@@ -160,7 +162,7 @@ kept="$(for k in a b c d e f g; do [ -d "$T/apply/wts/wt-$k" ] && printf '%s' "$
 same "(a) apply: a, f and g stay and b to e are removed" "$kept" "afg"
 n_app="$(claim_checks)"; q_app="$(claim_queries)"
 echo "# (b) apply: $n_app per-transcript checks, $q_app transcript parses (two session scans)"
-same "(b) apply: each transcript is checked once per session scan (2 x 12)" "$n_app" 24
+same "(b) apply: no transcript is left to the per-transcript check" "$n_app" 0
 same "(b) apply: and parsed once per session scan" "$q_app" 24
 
 # ─── (c) what the one-pass answer leaves to the per-transcript check ─────────
