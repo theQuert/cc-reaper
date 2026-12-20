@@ -2566,9 +2566,130 @@ _cc_wj_transcript_claims_path() { # <harness> <transcript> <resolved target>
   return "$rc"
 }
 
+# A sweep asks every candidate tree whether a live or recent transcript names it, and each
+# question took about eight processes per transcript (the cache shard's cksum, mkdir, stat,
+# cmp, grep) even when the projection the activity snapshot made was ready: transcripts times
+# trees. On 2026-12-20 the hourly sweep spent 746-913 s of `claims` on about 30 candidate trees
+# against 355-377 recent transcripts (stima-api#13464). The projections were already made once
+# per snapshot; only the per-transcript check was repeated. One process now does that check for
+# a whole list: for each transcript it prints 0 (the projection names the target), 1 (it does
+# not), or ? for anything it cannot be sure of - a transcript that changed since its projection,
+# a .fatal or .unsafe projection, a transcript missing or unreadable, a path or cache shard named
+# twice, an unknown harness - and a ? is asked of _cc_wj_transcript_claims_path as before. Its
+# 0 and 1 are the shell fast path's answers: the same shard, the same identity bytes, the same
+# substring search of the same projection. When the process fails, or its answer is not one
+# character per transcript, nothing is answered and every transcript is asked as before.
+# Sets _CC_WJ_CLAIMS_FAST, one character per row of $2 with a transcript, in order.
+_CC_WJ_CLAIMS_FAST=""
+_CC_WJ_CLAIMS_FAST_PY='
+import os, sys
+cache, target, alternate = (os.fsencode(a) for a in sys.argv[1:4])
+expected = int(sys.argv[4])
+rows = sys.stdin.buffer.read().split(b"\n")
+if rows and rows[-1] == b"":
+    rows.pop()
+if len(rows) != expected or not target or b"\n" in target or b"\n" in alternate:
+    sys.exit(1)
+table = []
+for i in range(256):
+    c = i << 24
+    for _ in range(8):
+        c = ((c << 1) ^ 0x04C11DB7) if c & 0x80000000 else (c << 1)
+        c &= 0xFFFFFFFF
+    table.append(c)
+def cksum(data):
+    c = 0
+    for b in data:
+        c = ((c << 8) & 0xFFFFFFFF) ^ table[(c >> 24) ^ b]
+    n = len(data)
+    while n:
+        c = ((c << 8) & 0xFFFFFFFF) ^ table[(c >> 24) ^ (n & 0xFF)]
+        n >>= 8
+    return (~c) & 0xFFFFFFFF
+modes = {b"Claude": b"claude-claim", b"Codex": b"codex-claim"}
+entries = []
+for row in rows:
+    harness, _, path = row.partition(b"\t")
+    mode = modes.get(harness)
+    key = None
+    if mode is not None and path:
+        data = mode + b"\t" + path
+        key = b"%d-%d" % (cksum(data), len(data))
+    entries.append((mode, path, key))
+keys, paths = {}, {}
+for mode, path, key in entries:
+    keys[key] = keys.get(key, 0) + 1
+    paths[path] = paths.get(path, 0) + 1
+def identity(mode, path):
+    st = os.lstat(path)
+    return mode + b"\0" + path + b"\0" + b"%d %d %d %d\n" % (st.st_dev, st.st_ino, st.st_size, int(st.st_mtime))
+def read(name):
+    with open(name, "rb") as handle:
+        return handle.read()
+def answer(mode, path, key):
+    if key is None or keys[key] != 1 or paths[path] != 1:
+        return "?"
+    base = os.path.join(cache, key + b".json")
+    if not os.path.exists(path) or not os.access(path, os.R_OK):
+        return "?"
+    if not os.path.isfile(base + b".search") or not os.path.isfile(base + b".identity"):
+        return "?"
+    if os.path.lexists(base + b".fatal") or os.path.lexists(base + b".unsafe"):
+        return "?"
+    want = identity(mode, path)
+    if read(base + b".identity") != want:
+        return "?"
+    search = read(base + b".search")
+    if read(base + b".identity") != want or identity(mode, path) != want:
+        return "?"
+    if os.path.lexists(base + b".fatal") or os.path.lexists(base + b".unsafe"):
+        return "?"
+    return "0" if target in search or (alternate and alternate in search) else "1"
+out = []
+for mode, path, key in entries:
+    try:
+        out.append(answer(mode, path, key))
+    except Exception:
+        out.append("?")
+sys.stdout.write("".join(out))
+'
+_cc_wj_claims_fast() { # <active|recent> <transcript list> <resolved target>
+  local kind="$1" list="$2" wt="$3" alt python out rows="" n=0 harness sid transcript activity claim_state
+  _CC_WJ_CLAIMS_FAST=""
+  [ -n "$list" ] && [ -n "${CC_WJ_TRANSCRIPT_CACHE_DIR:-}" ] && [ -d "$CC_WJ_TRANSCRIPT_CACHE_DIR" ] || return 0
+  python="$(command -v python3 2>/dev/null)" || return 0
+  case "$wt" in /private/*) alt="${wt#/private}" ;; *) alt="/private$wt" ;; esac
+  # The rows exactly as the caller's loop reads them, with the same fields.
+  if [ "$kind" = active ]; then
+    while IFS=$'\t' read -r harness sid transcript; do
+      [ -n "$transcript" ] || continue
+      rows="$rows$harness"$'\t'"$transcript"$'\n'; n=$((n + 1))
+    done <<< "$list"
+  else
+    while IFS=$'\t' read -r harness sid transcript activity claim_state; do
+      [ -n "$transcript" ] || continue
+      rows="$rows$harness"$'\t'"$transcript"$'\n'; n=$((n + 1))
+    done <<< "$list"
+  fi
+  [ "$n" -gt 0 ] || return 0
+  out="$("$python" -c "$_CC_WJ_CLAIMS_FAST_PY" "$CC_WJ_TRANSCRIPT_CACHE_DIR" "$wt" "$alt" "$n" <<< "${rows%$'\n'}" 2>/dev/null)" ||
+    return 0
+  [ "${#out}" -eq "$n" ] || return 0
+  case "$out" in *[!01?]*) return 0 ;; esac
+  _CC_WJ_CLAIMS_FAST="$out"
+}
+
+# _cc_wj_transcript_claims_path, answered by $1 when _cc_wj_claims_fast could (0 or 1).
+_cc_wj_transcript_claims_answer() { # <fast answer> <harness> <transcript> <resolved target>
+  case "$1" in
+    0|1) _CC_WJ_CLAIM_SCOPE="structured-tool-call"; return "$1" ;;
+  esac
+  _cc_wj_transcript_claims_path "$2" "$3" "$4"
+}
+
 _cc_wj_recent_claim() { # <worktree> <grace hours> [all|cwd|tool]
   local wt="$(_cc_wj_realpath "$1")" grace="$2" harness cwd sid activity claim_state
-  local transcript rc best_scope="cwd"
+  local transcript rc best_scope="cwd" list fast i
   local mode="${3:-all}"
   local now age remaining best_activity=-1 best_harness="" best_cwd="" best_sid="" best_state=""
   _CC_WJ_RECENT_REASON=""; now="$(date +%s)"
@@ -2587,9 +2708,13 @@ $_CC_WJ_RECENT_CLAIMS
 RECENT_CLAIMS
   fi
   if [ "$mode" != "cwd" ]; then
+  # One pass answers what the snapshot's projections already can; the rest is asked one by one.
+  list="$_CC_WJ_RECENT_TRANSCRIPTS"
+  _cc_wj_claims_fast recent "$list" "$wt"; fast="$_CC_WJ_CLAIMS_FAST"; i=0
   while IFS=$'\t' read -r harness sid transcript activity claim_state; do
     [ -n "$transcript" ] || continue
-    _cc_wj_transcript_claims_path "$harness" "$transcript" "$wt"; rc=$?
+    _cc_wj_transcript_claims_answer "${fast:$i:1}" "$harness" "$transcript" "$wt"; rc=$?
+    i=$((i + 1))
     if [ "$rc" -eq 2 ]; then
       _CC_WJ_ACTIVE_ERROR="the transcript for recent $harness session $sid could not be parsed"
       # Per tree: the transcript becomes an unknown record, asked by the caller's gate.
@@ -2604,7 +2729,7 @@ RECENT_CLAIMS
       best_sid="$sid"; best_state="$claim_state"; best_scope="$_CC_WJ_CLAIM_SCOPE"
     fi
   done <<RECENT_TRANSCRIPTS
-$_CC_WJ_RECENT_TRANSCRIPTS
+$list
 RECENT_TRANSCRIPTS
   fi
   [ "$best_activity" -ge 0 ] || return 1
@@ -2714,7 +2839,7 @@ _cc_wj_reconcile_codex_archive() { # <task id>
 # the human-readable result.
 _cc_wj_active_claim() { # <worktree> [all|cwd|tool]
   local wt="$(_cc_wj_realpath "$1")" harness cwd sid transcript rc lock lock_rc reconcile_rc recent_rc
-  local mode="${2:-all}"
+  local mode="${2:-all}" list fast i
   _CC_WJ_ACTIVE_REASON=""
   if [ "$mode" != "tool" ]; then
   while IFS=$'\t' read -r harness cwd sid; do
@@ -2729,8 +2854,13 @@ $_CC_WJ_ACTIVE_CLAIMS
 ACTIVE_CLAIMS
   fi
   if [ "$mode" != "cwd" ]; then
+  # One pass answers what the snapshot's projections already can; the rest is asked one by one.
+  # The answers are kept here: a Codex reconcile below asks _cc_wj_recent_claim, which makes its own.
+  list="$_CC_WJ_ACTIVE_TRANSCRIPTS"
+  _cc_wj_claims_fast active "$list" "$wt"; fast="$_CC_WJ_CLAIMS_FAST"; i=0
   while IFS=$'\t' read -r harness sid transcript; do
     [ -n "$transcript" ] || continue
+    i=$((i + 1))
     # The cleanup task necessarily names every target it inventories. Treating its own
     # tool calls as ownership makes a manual cleanup unable to clean anything it looked
     # at. Its cwd claim above still protects the checkout it is actually using; only its
@@ -2739,7 +2869,7 @@ ACTIVE_CLAIMS
        { [ "$harness" = Claude ] && [ -n "${CLAUDE_CODE_SESSION_ID:-}" ] && [ "$sid" = "$CLAUDE_CODE_SESSION_ID" ]; }; then
       continue
     fi
-    _cc_wj_transcript_claims_path "$harness" "$transcript" "$wt"; rc=$?
+    _cc_wj_transcript_claims_answer "${fast:$((i - 1)):1}" "$harness" "$transcript" "$wt"; rc=$?
     if [ "$rc" -eq 2 ]; then
       if [ "$harness" = Codex ]; then
         lock="${CC_WJ_CODEX_LOCKS:-$HOME/.codex/thread-writer-locks}/$sid.lock"
@@ -2780,7 +2910,7 @@ ACTIVE_CLAIMS
       return 0
     fi
   done <<ACTIVE_TRANSCRIPTS
-$_CC_WJ_ACTIVE_TRANSCRIPTS
+$list
 ACTIVE_TRANSCRIPTS
   fi
   return 1
