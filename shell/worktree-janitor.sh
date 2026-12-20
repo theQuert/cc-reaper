@@ -963,7 +963,13 @@ _cc_wj_transcript_tail_query() { # <claude-cwd|claude-claim|codex-claim> <file> 
   if [ -n "${CC_WJ_TRANSCRIPT_QUERY_TRACE:-}" ]; then
     printf '%s\t%s\n' "$mode" "$transcript" >> "$CC_WJ_TRANSCRIPT_QUERY_TRACE"
   fi
-  "$python" - "$mode" "$transcript" "$wt" "$alt" "$cache" "$index" <<'PY'
+  "$python" - "$mode" "$transcript" "$wt" "$alt" "$cache" "$index" <<< "$_CC_WJ_TAIL_QUERY_PY"
+}
+
+# The program _cc_wj_transcript_tail_query runs, kept in a variable so _cc_wj_claims_fast can build
+# a missing projection with the very same code (stima-api#13464).
+_CC_WJ_TAIL_QUERY_PY=""
+IFS= read -r -d '' _CC_WJ_TAIL_QUERY_PY <<'PY' || :
 import json
 import mmap
 import os
@@ -1355,7 +1361,6 @@ except OSError:
 
 raise SystemExit(1)
 PY
-}
 
 # The row of live Claude record $1, named for pid $2, as the scan reads it: pid, session id and
 # cwd, tab-separated. Asked up to CC_WJ_RECORD_READS times (3), CC_WJ_RECORD_RETRY_SECONDS (0.2)
@@ -2579,12 +2584,29 @@ _cc_wj_transcript_claims_path() { # <harness> <transcript> <resolved target>
 # 0 and 1 are the shell fast path's answers: the same shard, the same identity bytes, the same
 # substring search of the same projection. When the process fails, or its answer is not one
 # character per transcript, nothing is answered and every transcript is asked as before.
+#
+# The projections are not made by the snapshot, though: each session scan starts an empty cache
+# generation, and a projection is made by the first per-transcript check that asks for it. So
+# the first tree of a snapshot to reach the structured question still found no projection for
+# any transcript, and asked every one of them the slow way: on 2026-12-20 the full sweeps spent
+# 65-80 s of `claims` on that one tree, 710 recent and 12 live transcripts all answered ?
+# (stima-api#13464). The same process now first builds each projection that is simply missing -
+# a transcript it would otherwise answer, but for which no .search and .identity exist yet - by
+# running the per-transcript check's own program ($_CC_WJ_TAIL_QUERY_PY) on it, with the same
+# arguments, the same cache and offset-index files and the same trace, and ignoring its status.
+# Then it answers from the projection files exactly as above; whatever that build could not
+# settle (a .fatal or .unsafe projection, an exit before .identity was written) stays ?, and so
+# does every other ? above, which is never built here: a changed transcript, a missing or
+# unreadable one, a duplicate, an unknown harness.
 # Sets _CC_WJ_CLAIMS_FAST, one character per row of $2 with a transcript, in order.
 _CC_WJ_CLAIMS_FAST=""
 _CC_WJ_CLAIMS_FAST_PY='
-import os, sys
+import contextlib, os, sys
 cache, target, alternate = (os.fsencode(a) for a in sys.argv[1:4])
 expected = int(sys.argv[4])
+tail_query = sys.argv[5] if len(sys.argv) > 5 else ""
+index = os.fsencode(sys.argv[6]) if len(sys.argv) > 6 else b""
+trace = os.environ.get("CC_WJ_TRANSCRIPT_QUERY_TRACE", "")
 rows = sys.stdin.buffer.read().split(b"\n")
 if rows and rows[-1] == b"":
     rows.pop()
@@ -2645,6 +2667,41 @@ def answer(mode, path, key):
     if os.path.lexists(base + b".fatal") or os.path.lexists(base + b".unsafe"):
         return "?"
     return "0" if target in search or (alternate and alternate in search) else "1"
+def missing(mode, path, key):
+    if key is None or keys[key] != 1 or paths[path] != 1:
+        return False
+    base = os.path.join(cache, key + b".json")
+    if not os.path.isfile(path) or not os.access(path, os.R_OK):
+        return False
+    if os.path.lexists(base + b".fatal") or os.path.lexists(base + b".unsafe"):
+        return False
+    return not (os.path.isfile(base + b".search") and os.path.isfile(base + b".identity"))
+def build(code, mode, path, key):
+    shard = key + b".json"
+    argv = sys.argv
+    sys.argv = ["-", os.fsdecode(mode), os.fsdecode(path), sys.argv[2], sys.argv[3],
+                os.fsdecode(os.path.join(cache, shard)), os.fsdecode(os.path.join(index, shard)) if index else ""]
+    try:
+        if trace:
+            with open(trace, "ab") as handle:
+                handle.write(mode + b"\t" + path + b"\n")
+        with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink):
+            exec(code, {"__name__": "__main__"})
+    except (SystemExit, Exception):
+        pass
+    finally:
+        sys.argv = argv
+code = None
+if tail_query:
+    for mode, path, key in entries:
+        try:
+            if not missing(mode, path, key):
+                continue
+            if code is None:
+                code = compile(tail_query, "<transcript-tail-query>", "exec")
+        except Exception:
+            continue
+        build(code, mode, path, key)
 out = []
 for mode, path, key in entries:
     try:
@@ -2654,7 +2711,7 @@ for mode, path, key in entries:
 sys.stdout.write("".join(out))
 '
 _cc_wj_claims_fast() { # <active|recent> <transcript list> <resolved target>
-  local kind="$1" list="$2" wt="$3" alt python out rows="" n=0 harness sid transcript activity claim_state
+  local kind="$1" list="$2" wt="$3" alt python out rows="" n=0 index harness sid transcript activity claim_state
   _CC_WJ_CLAIMS_FAST=""
   [ -n "$list" ] && [ -n "${CC_WJ_TRANSCRIPT_CACHE_DIR:-}" ] && [ -d "$CC_WJ_TRANSCRIPT_CACHE_DIR" ] || return 0
   python="$(command -v python3 2>/dev/null)" || return 0
@@ -2672,7 +2729,14 @@ _cc_wj_claims_fast() { # <active|recent> <transcript list> <resolved target>
     done <<< "$list"
   fi
   [ "$n" -gt 0 ] || return 0
-  out="$("$python" -c "$_CC_WJ_CLAIMS_FAST_PY" "$CC_WJ_TRANSCRIPT_CACHE_DIR" "$wt" "$alt" "$n" <<< "${rows%$'\n'}" 2>/dev/null)" ||
+  # The offset index exactly as _cc_wj_transcript_tail_query takes it: made 0700, or not used.
+  index="${CC_WJ_TRANSCRIPT_INDEX_DIR:-}"
+  if [ -n "$index" ]; then
+    mkdir -p "$index" 2>/dev/null || index=""
+    [ -z "$index" ] || chmod 700 "$index" 2>/dev/null || true
+  fi
+  out="$("$python" -c "$_CC_WJ_CLAIMS_FAST_PY" "$CC_WJ_TRANSCRIPT_CACHE_DIR" "$wt" "$alt" "$n" \
+    "$_CC_WJ_TAIL_QUERY_PY" "$index" <<< "${rows%$'\n'}" 2>/dev/null)" ||
     return 0
   [ "${#out}" -eq "$n" ] || return 0
   case "$out" in *[!01?]*) return 0 ;; esac
