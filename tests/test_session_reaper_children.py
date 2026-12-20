@@ -67,7 +67,9 @@ class EndChildren(unittest.TestCase):
 
     def test_never_kill_pid_untouched(self):
         fake = Fake({200: row()})
-        self.assertEqual(run_end(fake, [(200, T0)], {"CC_NEVER_KILL_PIDS": "200"}), 0)
+        with mock.patch.dict(reaper.os.environ):
+            reaper.os.environ.pop("CC_NEVER_KILL_PIDS", None)
+            self.assertEqual(run_end(fake, [(200, T0)], {"CC_NEVER_KILL_PIDS": "200"}), 0)
         self.assertEqual(fake.sent, [])
 
     def test_unreadable_table_ends_nothing(self):

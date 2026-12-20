@@ -3340,7 +3340,7 @@ def reap(s, cfg, now):
     time.sleep(1)
     try:
         s["children_ended"] = end_children(snapshot, cfg)
-    except Exception as e:  # ps unreadable: nothing was signalled, verify() below names what is left
+    except Exception as e:  # ps unreadable: no further signal goes out (TERM may have), verify() below names what is left
         s["children_ended"] = 0
         return "reaped", [f"{s['tmux']}: leftover commands not ended: {type(e).__name__}"] + verify(s, snapshot)
     return "reaped", verify(s, snapshot)
