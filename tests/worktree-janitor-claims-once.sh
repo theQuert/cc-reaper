@@ -204,5 +204,44 @@ same "(c) another target reads the same projections" "$(sed -n 's/^other=//p' <<
 same "(c) the recent list's five fields are read the same way" "$(sed -n 's/^recent=//p' <<<"$unit")" "0"
 same "(c) with no snapshot directory nothing is answered in one pass" "$(sed -n 's/^nodir=//p' <<<"$unit")" "[]"
 
+# The /private alternate: a tool call that names the tree by the other spelling of its path (macOS temp dirs
+# resolve under /private, a transcript may say it without). A wrong 1 here would let a claimed tree go.
+A="$T/alt"; mkdir -p "$A/cache"
+atgt="$A/tree"; mkdir -p "$atgt"
+case "$(cd "$atgt" && pwd -P)" in
+  /private/*) aspell="${atgt#/private}" ;;
+  *) aspell="/private$atgt" ;;
+esac
+{ user_line /; tool_line / "$aspell"; } > "$A/alt.jsonl"
+cat > "$A/unit.sh" <<'UNIT'
+source "$1"; A="$2"; tgt="$(_cc_wj_realpath "$3")"
+_cc_wj_transcript_claims_path Claude "$A/alt.jsonl" "$tgt" >/dev/null 2>&1
+_cc_wj_claims_fast active "Claude"$'\t'"sid"$'\t'"$A/alt.jsonl" "$tgt"; printf 'alt=%s\n' "$_CC_WJ_CLAIMS_FAST"
+UNIT
+aunit="$(CC_WJ_TRANSCRIPT_CACHE_DIR="$A/cache" PATH="$STUBS:$PATH" bash "$A/unit.sh" "$WJ" "$A" "$atgt" 2>&1)"
+same "(c) a tool call naming the tree by its other /private spelling is 0" "$(sed -n 's/^alt=//p' <<<"$aunit")" "0"
+
+# The whole-batch fallback: a helper that fails, or answers with the wrong length or a character other than
+# 0, 1 or ?, leaves _CC_WJ_CLAIMS_FAST empty, so every transcript is asked the old way.
+F="$T/fallback"; mkdir -p "$F/cache" "$F/py-wronglen" "$F/py-fails" "$F/py-badchar"
+{ user_line /; tool_line / "$tgt"; } > "$F/t.jsonl"
+printf '#!/bin/sh\nprintf "%%s\\n" 10\n' > "$F/py-wronglen/python3"
+printf '#!/bin/sh\nexit 1\n' > "$F/py-fails/python3"
+printf '#!/bin/sh\nprintf "%%s\\n" 0x1\n' > "$F/py-badchar/python3"
+chmod +x "$F"/py-*/python3
+cat > "$F/unit.sh" <<'UNIT'
+source "$1"; F="$2"; tgt="$(_cc_wj_realpath "$3")"
+list=""
+for i in 1 2 3; do list="$list${list:+$'\n'}Claude"$'\t'"sid$i"$'\t'"$F/t.jsonl"; done
+for v in wronglen fails badchar; do
+  _CC_WJ_CLAIMS_FAST="stale"
+  PATH="$F/py-$v:$PATH" _cc_wj_claims_fast active "$list" "$tgt"; printf '%s=[%s]\n' "$v" "$_CC_WJ_CLAIMS_FAST"
+done
+UNIT
+funit="$(CC_WJ_TRANSCRIPT_CACHE_DIR="$F/cache" PATH="$STUBS:$PATH" bash "$F/unit.sh" "$WJ" "$F" "$tgt" 2>&1)"
+same "(c) an answer of the wrong length leaves every transcript to the full check" "$(sed -n 's/^wronglen=//p' <<<"$funit")" "[]"
+same "(c) a helper that exits 1 leaves every transcript to the full check" "$(sed -n 's/^fails=//p' <<<"$funit")" "[]"
+same "(c) an answer with a character other than 0, 1 or ? leaves every transcript to the full check" "$(sed -n 's/^badchar=//p' <<<"$funit")" "[]"
+
 if [ "$failures" -eq 0 ]; then echo "# all passed"; exit 0; fi
 echo "# $failures failed"; exit 1
