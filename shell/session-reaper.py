@@ -4040,11 +4040,16 @@ BG_TAIL_BYTES = 1 << 20
 BG_SCAN_SECONDS = 20  # the most one pending-wakeup scan may take; a cut scan keeps the session
 
 
+TURN_ROWS = ("user", "assistant")
+
+
 def last_turn_at(path):
-    """The newest `timestamp` of a row in the last BG_TAIL_BYTES of a transcript, or None when no row there carries
-    one in the UTC form the harness writes (`...Z`; another zone would be read hours off). The file's own time is not
-    a turn's: the harness appends rows with no timestamp (`mode`, `permission-mode`, `session-owner`) to an idle
-    session (stima-api#14014)."""
+    """The newest `timestamp` of a `user` or `assistant` row in the last BG_TAIL_BYTES of a transcript, or None when
+    no such row there carries one in the UTC form the harness writes (`...Z`; another zone would be read hours off).
+    The file's own time is not a turn's: the harness appends rows with no timestamp (`mode`, `permission-mode`,
+    `session-owner`) to an idle session (stima-api#14014). A row of another type is not a turn either, whatever its
+    timestamp: the harness writes a `system` notice ("Remote Control disconnected") to every session at once, and
+    two idle sessions read as in use for it (stima-api#14027)."""
     try:
         with open(path, "rb") as f:
             size = f.seek(0, os.SEEK_END)
@@ -4058,7 +4063,8 @@ def last_turn_at(path):
             entry = json.loads(line)
         except (ValueError, RecursionError):
             continue
-        if isinstance(entry, dict) and isinstance(at := entry.get("timestamp"), str) and at.endswith("Z"):
+        if (isinstance(entry, dict) and entry.get("type") in TURN_ROWS
+                and isinstance(at := entry.get("timestamp"), str) and at.endswith("Z")):
             newest = max(newest, ts(entry))
     return newest or None
 

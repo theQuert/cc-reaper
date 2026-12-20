@@ -557,7 +557,7 @@ class BackgroundStop(unittest.TestCase):
         proj = self.d / "projects" / "p"
         proj.mkdir(parents=True, exist_ok=True)
         tr = proj / f"{short}-0000-sid.jsonl"
-        tr.write_text(json.dumps({"type": "system", "timestamp": iso(NOW - age_min * 60)}) + "\n")
+        tr.write_text(json.dumps({"type": "assistant", "timestamp": iso(NOW - age_min * 60)}) + "\n")
         if child:
             self.table[pid + 5000] = (pid, " ".join(self.START.split()), "gh run watch")
 
@@ -669,6 +669,26 @@ class BackgroundStop(unittest.TestCase):
         self.assertEqual(self.judge("f0000001"),
                          ("idle working 300 min, no child process, no transcript turn for 60 min", ""))
 
+    def test_a_harness_notice_after_the_last_turn_is_not_a_turn(self):
+        # stima-api#14027, 2026-12-20 live: at 02:18:39Z the harness wrote one `system` row ("Remote Control
+        # disconnected") to every session; `mac-card #10833` and `mac-card #13896`, idle for hours, stopped being
+        # candidates and the shadow record counted two misses and fell from 16 clean rounds to 0
+        self.idle_cfg()
+        notice = {"type": "system", "subtype": "informational", "level": "warning", "timestamp": iso(NOW - 60),
+                  "content": "Remote Control disconnected"}
+        self.working("f0000001", 601, age_min=300)
+        with self.transcript("f0000001").open("a") as f:
+            f.write(json.dumps(notice) + "\n")
+        self.assertEqual(self.judge("f0000001"),
+                         ("idle working 300 min, no child process, no transcript turn for 60 min", ""))
+        self.working("f0000002", 602)
+        self.transcript("f0000002").write_text(json.dumps(notice) + "\n")  # no turn in the tail at all
+        self.assertEqual(self.judge("f0000002"), ("", "unknown:transcript"))
+        self.working("f0000003", 603, age_min=300)
+        with self.transcript("f0000003").open("a") as f:
+            f.write(json.dumps({"type": "user", "timestamp": iso(NOW - 60)}) + "\n")  # a prompt that arrived is a turn
+        self.assertEqual(self.judge("f0000003"), ("", "working:transcript-recent"))
+
     def test_a_recent_turn_keeps_the_worker_whatever_the_file_time(self):
         self.idle_cfg()
         self.working("f0000001", 601, age_min=5)
@@ -690,7 +710,7 @@ class BackgroundStop(unittest.TestCase):
                 {"timestamp": 5}, [1], {"snapshot": {"timestamp": iso(NOW - 300 * 60)}},
                 {"timestamp": "2027-01-15T03:00:00-05:00"}, {"timestamp": "2027-01-15 08:00:00"})))
         self.transcript("f0000003").write_text("")
-        turn = json.dumps({"type": "system", "timestamp": iso(NOW - 300 * 60)}) + "\n"
+        turn = json.dumps({"type": "assistant", "timestamp": iso(NOW - 300 * 60)}) + "\n"
         self.transcript("f0000004").write_text(turn + rows * 40)  # the last turn lies before the tail that is read
         for short in self.workers:
             os.utime(self.transcript(short), old)
@@ -703,8 +723,8 @@ class BackgroundStop(unittest.TestCase):
         self.idle_cfg()
         self.working("f0000001", 601)
         rows = "".join(json.dumps(r) + "\n" for r in self.HARNESS_ROWS)
-        turn = json.dumps({"type": "system", "timestamp": iso(NOW - 90 * 60), "pad": "x" * 400}) + "\n"
-        newer = json.dumps({"type": "system", "timestamp": iso(NOW - 80 * 60)}) + "\n"
+        turn = json.dumps({"type": "user", "timestamp": iso(NOW - 90 * 60), "pad": "x" * 400}) + "\n"
+        newer = json.dumps({"type": "assistant", "timestamp": iso(NOW - 80 * 60)}) + "\n"
         self.transcript("f0000001").write_text(turn + newer + rows)
         with mock.patch.object(reaper, "BG_TAIL_BYTES", len(newer + rows) + 200):  # `turn` is cut, `newer` is whole
             self.assertEqual(self.judge("f0000001")[0],
