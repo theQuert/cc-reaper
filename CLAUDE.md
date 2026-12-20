@@ -125,6 +125,7 @@ bash tests/worktree-janitor-order.sh    # Largest first by cached sizes, the per
 bash tests/worktree-janitor-step-timing.sh  # Per-phase steps: line (normal and budget end), slow tree: lines, CC_WJ_SLOW_TREE_SECS
 bash tests/worktree-janitor-holder-scans.sh  # holders: line and slow tree holders:, a late holder keeps, a failed scan removes nothing, scan-then-gates order
 bash tests/worktree-janitor-claims-once.sh  # Transcript claims checked once per session scan, not per tree; same kept set; doubt falls back to the full check
+bash tests/worktree-janitor-claims-first-tree.sh  # The first tree of a session scan builds missing projections in the one pass; no per-transcript check left
 bash tests/worktree-janitor-unknown-session.sh  # An unreadable session record keeps only the trees it names, CC_WJ_UNKNOWN_SESSION_SCOPE
 bash -n shell/claude-cleanup.sh        # Syntax check
 bash -n shell/cc-monitor.sh            # Syntax check

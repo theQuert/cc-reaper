@@ -3,6 +3,13 @@
 ## [Unreleased]
 
 ### Changed
+- **`worktree-janitor.sh`: the first tree of a session scan asks its transcripts in one process too
+  (stima-api #13464).** Each session scan starts an empty projection cache, and only the per-transcript check
+  wrote projections, so the first tree to reach the structured question asked every transcript the slow way:
+  710 recent and 12 live transcripts, 65-80 s of `claims` on one tree in the full sweeps of 2026-12-20. The one
+  pass now builds each projection that is simply missing with the per-transcript check's own program and then
+  answers from the files as before. A changed transcript, a `.fatal` or `.unsafe` projection, a missing or
+  duplicate transcript and an unknown harness still answer `?` and are asked the slow way.
 - **`session-reaper.py`: `BG_IDLE_WORKING` is `apply` by default (stima-api #14027).** A `working` background
   session with no process under it, no turn in its transcript for `BG_IDLE_WORKING_MINUTES` and no wakeup or cron
   pending is stopped the way `BG_STOP` stops a finished one, while `BG_STOP` is `apply`. The shadow record before
