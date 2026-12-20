@@ -1356,7 +1356,11 @@ try:
                 raise SystemExit(0)
             continue
         raise SystemExit(2)
-except OSError:
+# Anything this program did not expect is doubt, never "does not name the tree": an uncaught
+# error would leave with status 1, which the caller reads as that answer and may remove the
+# tree on. A record nested deeper than json can load (RecursionError) did exactly that
+# (stima-api#13464). SystemExit is not an Exception, so the answers above pass through.
+except Exception:
     raise SystemExit(2)
 
 raise SystemExit(1)

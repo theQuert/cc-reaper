@@ -87,6 +87,8 @@ jobs:
         run: bash tests/worktree-janitor-claims-once.sh
       - name: worktree-janitor-claims-first-tree
         run: bash tests/worktree-janitor-claims-first-tree.sh
+      - name: worktree-janitor-unexpected-is-doubt
+        run: bash tests/worktree-janitor-unexpected-is-doubt.sh
       - name: worktree-janitor-unknown-session
         run: bash tests/worktree-janitor-unknown-session.sh
       - name: worktree-janitor-evidence-expiry

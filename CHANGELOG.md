@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+- **`worktree-janitor.sh`: an error the per-transcript check did not expect is doubt (stima-api #13464).** The
+  program caught `OSError` only; any other error left with status 1, which the caller reads as "the transcript
+  does not name the tree", an answer a tree may be removed on. A record nested deeper than `json` can load
+  (`RecursionError`) after a turn that named the tree was answered that way. Every unexpected error now answers
+  2, so the tree is kept.
+
 ### Changed
 - **`worktree-janitor.sh`: the first tree of a session scan asks its transcripts in one process too
   (stima-api #13464).** Each session scan starts an empty projection cache, and only the per-transcript check
