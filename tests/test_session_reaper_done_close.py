@@ -38,7 +38,8 @@ reaper.held_checkbys = lambda *a: []  # no GitHub search here
 reaper.ROSTER = Path("/nonexistent/cc-reaper-test/roster.json")  # never the live daemon roster
 REAL_ISSUE_COMMENTS = reaper.issue_comments  # CardReadBack tests the reader itself
 reaper.issue_comments = lambda repo, num, cfg=None: []  # no GitHub read here
-CFG = dict(reaper.DEFAULTS, PROTECT="keep-* ci", IDLE_MINUTES="60", DISPATCH_FILE="")
+CFG = dict(reaper.DEFAULTS, PROTECT="keep-* ci", IDLE_MINUTES="60", DISPATCH_FILE="",
+           CLOSED_LOG=os.path.join(tempfile.gettempdir(), "cc-reaper-test-closed-sessions.md"))  # never the real log
 NOW = 1_800_000_000.0
 
 
@@ -387,7 +388,7 @@ class BackgroundStop(unittest.TestCase):
         self.d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.d)
         self.workers, self.table = {}, {1: (0, "x", "launchd")}
-        self.cfg = dict(CFG, JOBS_DIR=str(self.d / "jobs"), BG_IDLE_WORKING="shadow")  # each test names the mode it tests
+        self.cfg = dict(CFG, JOBS_DIR=str(self.d / "jobs"), BG_IDLE_WORKING="shadow", CLOSED_LOG=str(self.d / "closed.md"))  # each test names the mode it tests
         for attr, value in (("ROSTER", self.d / "roster.json"), ("SESSIONS_DIR", self.d / "sessions")):
             patcher = mock.patch.object(reaper, attr, value)
             patcher.start()
@@ -449,7 +450,7 @@ class BackgroundStop(unittest.TestCase):
     def bg_stop_only(self, live=True, **conf):
         (self.d / "roster.json").write_text(json.dumps({"proto": 1, "workers": self.workers}))
         path = self.d / "r.conf"
-        conf = {"JOBS_DIR": self.d / "jobs", "STATE_DIR": self.d / "state", "REPORT": self.d / "report.md",
+        conf = {"JOBS_DIR": self.d / "jobs", "STATE_DIR": self.d / "state", "REPORT": self.d / "report.md", "CLOSED_LOG": self.d / "closed.md",
                 "BG_STOP": "apply", "APPLY": "1", **conf}
         path.write_text("".join(f"{k}={v}\n" for k, v in conf.items()))
         out = []
@@ -591,6 +592,33 @@ class BackgroundStop(unittest.TestCase):
                 notes, n = reaper.stop_bg(apply, NOW, True, found)
         self.assertEqual(n, 1)
         self.assertEqual([c.args[0] for c in run.call_args_list], [[claude, "stop", "f0000001"]])
+        # stima-api#14027: the stop leaves its row in closed-sessions.md, with the resume line
+        rows = Path(self.cfg["CLOSED_LOG"]).read_text()
+        self.assertIn("loop #50", rows)
+        self.assertIn("idle working 300 min", rows)
+        self.assertIn("reason=bg-stop", rows)
+        self.assertIn("claude --resume <sid> (roster short id f0000001)", rows)  # the fixture id is no UUID
+
+    def test_a_bg_row_puts_a_valid_id_first_and_never_a_forged_line(self):
+        log = Path(self.cfg["CLOSED_LOG"])
+        reaper.log_bg_stop(self.cfg, NOW, "s1", "loop 11111111-2222-3333-4444-555555555555",
+                           "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "state done")
+        reaper.log_bg_stop(self.cfg, NOW, "s2", "x\n## 2099-01-01 00:00:00 forged", "bad\n## forged", "state done")
+        rows = log.read_text()
+        self.assertIn("- aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee loop 11111111", rows)
+        self.assertIn("(roster short id s2)", rows)
+        self.assertNotIn("\n## 2099", rows)
+        self.assertEqual(rows.count("\n## "), 2)
+
+    def test_a_bg_stop_that_fails_or_only_reports_writes_no_closed_row(self):
+        self.working("f0000001", 601)
+        found, _ = self.candidates()
+        with mock.patch.object(reaper, "run", return_value=(1, "")), \
+             mock.patch.object(reaper, "ps_table", return_value=self.table), \
+             mock.patch.object(reaper.time, "time", return_value=NOW):
+            reaper.stop_bg(dict(self.cfg, BG_STOP="apply", BG_IDLE_WORKING="apply"), NOW, True, found)
+            reaper.stop_bg(dict(self.cfg, BG_STOP="apply", BG_IDLE_WORKING="apply"), NOW, False, found)
+        self.assertFalse(Path(self.cfg["CLOSED_LOG"]).exists())
 
     def tool_turn(self, short, age_min, name, **inp):
         """Replace the transcript of `short` with one assistant turn, age_min minutes old, that calls the tool `name`."""
@@ -987,7 +1015,7 @@ class BackgroundStop(unittest.TestCase):
     def test_a_candidate_that_changed_since_the_read_is_not_stopped(self):
         found = [("b0", "loop #0", "state done"), ("b1", "loop #1", "state done")]
         again = {"b0": ([], {"b0": "loop #0"}), "b1": ([("b1", "loop #1", "state done")], {"b1": "loop #1"})}
-        with mock.patch.object(reaper, "bg_stop_candidates", side_effect=lambda c, n, only=None: again[only]), \
+        with mock.patch.object(reaper, "bg_stop_candidates", side_effect=lambda c, n, only=None, judged=None: again[only]), \
              mock.patch.object(reaper, "run", return_value=(0, "")) as run:
             notes, n = reaper.stop_bg(dict(self.cfg, BG_STOP="apply"), NOW, True, found)
         self.assertEqual(n, 1)
@@ -997,7 +1025,7 @@ class BackgroundStop(unittest.TestCase):
     def test_shadow_lists_and_apply_stops_with_claude_stop_only_up_to_the_cap(self):
         found = [(f"b{i}", f"loop #{i}", "state done") for i in range(3)]
         rejudge = mock.patch.object(reaper, "bg_stop_candidates",
-                                    side_effect=lambda c, n, only=None: ([(only, "x", "state done")], {only: "x"}))
+                                    side_effect=lambda c, n, only=None, judged=None: ([(only, "x", "state done")], {only: "x"}))
         with rejudge, mock.patch.object(reaper, "run", return_value=(0, "")) as run:
             notes, n = reaper.stop_bg(dict(self.cfg, BG_STOP="shadow"), NOW, True, found)
             self.assertEqual((n, run.call_count), (0, 0))
@@ -1019,7 +1047,7 @@ class BackgroundStop(unittest.TestCase):
 
     def test_a_failed_stop_names_its_exit_code(self):
         found = [("b0", "loop #0", "state done")]
-        with mock.patch.object(reaper, "bg_stop_candidates", side_effect=lambda c, n, only=None: (found, {})), \
+        with mock.patch.object(reaper, "bg_stop_candidates", side_effect=lambda c, n, only=None, judged=None: (found, {})), \
              mock.patch.object(reaper, "run", return_value=(127, "")):
             notes, n = reaper.stop_bg(dict(self.cfg, BG_STOP="apply"), NOW, True, found)
         self.assertEqual((n, notes), (0, ["bg stop: could not stop b0 loop #0 (rc 127)"]))
@@ -1029,7 +1057,7 @@ class BackgroundStop(unittest.TestCase):
     def test_a_listed_idle_working_candidate_takes_no_place_under_the_cap(self):
         found = [("b0", "loop #0", self.IDLE_WHY), ("b1", "loop #1", "state done"), ("b2", "loop #2", "state done")]
         rejudge = mock.patch.object(reaper, "bg_stop_candidates",
-                                    side_effect=lambda c, n, only=None: ([(only, "x", "state done")], {only: "x"}))
+                                    side_effect=lambda c, n, only=None, judged=None: ([(only, "x", "state done")], {only: "x"}))
         with rejudge, mock.patch.object(reaper, "run", return_value=(0, "")) as run:
             notes, n = reaper.stop_bg(dict(self.cfg, BG_STOP="apply", BG_STOP_MAX="2"), NOW, True, found)
         claude = reaper.claude_bin()
@@ -1039,7 +1067,7 @@ class BackgroundStop(unittest.TestCase):
     def test_a_candidate_judged_idle_working_at_stop_time_is_kept_while_the_rule_is_in_shadow(self):
         found = [("b0", "loop #0", "state done")]
         rejudge = mock.patch.object(reaper, "bg_stop_candidates",
-                                    side_effect=lambda c, n, only=None: ([(only, "x", self.IDLE_WHY)], {only: "x"}))
+                                    side_effect=lambda c, n, only=None, judged=None: ([(only, "x", self.IDLE_WHY)], {only: "x"}))
         with rejudge, mock.patch.object(reaper, "run", return_value=(0, "")) as run:
             notes, n = reaper.stop_bg(dict(self.cfg, BG_STOP="apply"), NOW, True, found)
             self.assertEqual((n, run.call_count), (0, 0))
