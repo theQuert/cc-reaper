@@ -964,6 +964,10 @@ _cc_wj_transcript_tail_query() { # <claude-cwd|claude-claim|codex-claim> <file> 
     printf '%s\t%s\n' "$mode" "$transcript" >> "$CC_WJ_TRANSCRIPT_QUERY_TRACE"
   fi
   "$python" - "$mode" "$transcript" "$wt" "$alt" "$cache" "$index" <<< "$_CC_WJ_TAIL_QUERY_PY"
+  # Only 0 and 1 are answers. A python3 that was killed (137, out of memory) or that crashed
+  # (139) read nothing it can vouch for, and the callers test for 2 and 0 only: any other
+  # status would be read as "does not name the tree" (stima-api#13464).
+  case $? in 0) return 0 ;; 1) return 1 ;; *) return 2 ;; esac
 }
 
 # The program _cc_wj_transcript_tail_query runs, kept in a variable so _cc_wj_claims_fast can build

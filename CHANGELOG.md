@@ -7,7 +7,8 @@
   program caught `OSError` only; any other error left with status 1, which the caller reads as "the transcript
   does not name the tree", an answer a tree may be removed on. A record nested deeper than `json` can load
   (`RecursionError`) after a turn that named the tree was answered that way. Every unexpected error now answers
-  2, so the tree is kept.
+  2, so the tree is kept. A `python3` that was killed or crashed (status 137, 139) was passed through and read the
+  same way; any status other than 0 or 1 is now 2.
 
 ### Changed
 - **`worktree-janitor.sh`: the first tree of a session scan asks its transcripts in one process too

@@ -10,6 +10,7 @@
 #      D2  the same transcript without the deep record                   -> 0 (the claim is still read)
 #      D3  a transcript that names nothing                               -> 1 (the answer is not lost)
 #      D4  the structured question (_cc_wj_transcript_claims_path)       -> 2 for D1
+#      D5  a python3 that is killed before it answers (status 137)       -> 2, not 137
 #
 # No git repository is needed: the check reads one file. TAP-style; set WJ_SCRIPT to test
 # another copy of the janitor.
@@ -61,5 +62,14 @@ mkdir -p "$T/cache-d4" "$T/index-d4"
 got="$(TREE="$T/wt" F="$T/projects/x/$SID.jsonl" CC_WJ_TRANSCRIPT_CACHE_DIR="$T/cache-d4" CC_WJ_TRANSCRIPT_INDEX_DIR="$T/index-d4" \
   CC_WJ_TRANSCRIPT_RETRY_SECONDS=0 bash -c 'set +u; . "$1"; _cc_wj_transcript_claims_path Claude "$F" "$TREE" >/dev/null 2>&1; echo "$?"' _ "$WJ")"
 eq "D4 the structured question answers doubt too" "$got" 2
+
+mkdir -p "$T/killed"
+printf '#!/bin/sh\nkill -9 $$\n' > "$T/killed/python3"
+chmod 755 "$T/killed/python3"
+eq "D5 a python3 killed before it answers is doubt" "$(PATH="$T/killed:$PATH" ask claude-claim "$T/plain.jsonl" d5)" 2
+mkdir -p "$T/cache-d5s" "$T/index-d5s"
+got="$(PATH="$T/killed:$PATH" TREE="$T/wt" F="$T/plain.jsonl" CC_WJ_TRANSCRIPT_CACHE_DIR="$T/cache-d5s" CC_WJ_TRANSCRIPT_INDEX_DIR="$T/index-d5s" \
+  CC_WJ_TRANSCRIPT_RETRY_SECONDS=0 bash -c 'set +u; . "$1"; _cc_wj_transcript_claims_path Claude "$F" "$TREE" >/dev/null 2>&1; echo "$?"' _ "$WJ")"
+eq "D5 the structured question answers doubt for it too" "$got" 2
 
 if [ "$failures" -eq 0 ]; then echo "# all passed"; else echo "# $failures failed"; exit 1; fi
