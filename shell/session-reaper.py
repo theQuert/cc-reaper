@@ -202,7 +202,7 @@ DEFAULTS = {
     # stima-api#13464: a `working` worker (same allowlist, never-list and gates as above, so a job with something in
     # flight or a busy session file is already kept) with no process under it and no turn in its transcript for
     # BG_IDLE_WORKING_MINUTES is waiting on nothing: 4 such workers held 1.15 GiB. `shadow` lists `would stop ... idle
-    # working` and stops nothing, `apply` stops it like BG_STOP does (and only while BG_STOP is not off), `off` neither.
+    # working` and stops nothing, `apply` stops it like BG_STOP does (and only while BG_STOP is apply), `off` neither.
     # Its own mode, never counted toward BG_STOP's promotion. stima-api#14027: `apply` since 2026-12-20, after seven clean shadow
     # rounds over three sessions with the turn reading of #224.
     "BG_IDLE_WORKING": "apply",

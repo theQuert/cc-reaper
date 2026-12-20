@@ -835,9 +835,15 @@ the deployed config sets `APPLY=1`.**
   background task, no queued prompt, tempo not `active`; no `inFlight` field is unknown) and an idle
   REPL session file whose pid and start time still match the roster. A `working`
   job, or one whose only work in flight is a queued prompt, is a candidate only under `BG_IDLE_WORKING` (`apply` by
-  default since stima-api #14027, set by a pull request only): no process under it and no turn in its transcript (the newest row that carries a `timestamp`; the file's own time is not read) for
-  `BG_IDLE_WORKING_MINUTES` (60), and no wakeup or cron pending in that transcript (`working:wakeup-pending`,
-  `working:cron-pending`; a scan cut after `BG_SCAN_SECONDS` keeps the session, `unknown:scan-unread`); a name `BG_IDLE_WORKING_NAMES` holds (`mac-card *`) is judged by this rule alone,
+  default since stima-api #14027, set by a pull request only): no process under it and no turn in its transcript (the
+  turn is the newest `user` or `assistant` row that is not a system input and carries a UTC `...Z` timestamp; the
+  file's own time and harness rows are not read) for `BG_IDLE_WORKING_MINUTES` (60), no subagent or workflow
+  transcript of the session written in that time (`working:subagent`), the last turn not asking a person
+  (`waiting:asking`), and no wakeup or cron pending in that transcript (`working:wakeup-pending`,
+  `working:cron-pending`; a `CronDelete` cancels only the cron whose job id it names; a scan cut after
+  `BG_SCAN_SECONDS` keeps the session, `unknown:scan-unread`). A queued prompt makes a candidate only of a job whose
+  state the rule accepts without one: a permission or question wait (`blocked`) or an unknown state is kept. A name
+  `BG_IDLE_WORKING_NAMES` holds (`mac-card *`) is judged by this rule alone,
   never stopped for done, failed or a usage-limit block; it has its own close-path row and
   shadow rounds, and is stopped only while both modes are `apply`. At `apply` each is judged again from a fresh roster, job state and `ps`, then
   stopped with `claude stop <short>`, at most `BG_STOP_MAX` a round; a spare is never in the roster
