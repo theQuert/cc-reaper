@@ -12,6 +12,14 @@
   projection, a missing or unreadable transcript, a path or shard named twice, an unknown harness, or a failed or
   malformed answer is asked one by one as before. The kept and removed sets are unchanged. Measured on the host:
   0.38 s per tree instead of 6.97 s. Tests: `tests/worktree-janitor-claims-once.sh`.
+- **`session-reaper.py`: a harness notice is not a turn of a background session (stima-api #14027).** The
+  idle-working rule (`BG_IDLE_WORKING`, still `shadow`) took the newest `timestamp` of any transcript row. On
+  2026-12-20 at 02:18:39Z the harness wrote one `system` row ("Remote Control disconnected") to every session; two
+  sessions idle for hours stopped being candidates, and the shadow record counted two misses and fell from 16 clean
+  rounds to 0. `last_turn_at` now reads only `user` and `assistant` rows; a tail with none keeps the session
+  (`unknown:transcript`). The `user` row a `/rename` typed into every pane leaves is not a turn either. A session
+  whose subagent or workflow transcript was written inside the bound is kept (`working:subagent`): it runs inside
+  the claude process, with no child and no turn of the session's own.
 - **`session-reaper.py`: an idle background session with a wakeup or cron pending is kept (stima-api #14019).** A
   session that ended its turn on `ScheduleWakeup` or holds a cron has no child process and no turn while it waits,
   the shape the idle-working rule (`BG_IDLE_WORKING`, still `shadow`) names. The rule now reads the transcript's
