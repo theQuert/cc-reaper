@@ -4196,6 +4196,24 @@ def claude_bin():
     return shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
 
 
+def log_bg_stop(cfg, now, short, name, sid, why):
+    """One closed-sessions row per stopped background session (stima-api#14027): the id, the name, the reason as judged
+    at stop time and the resume line. A stop that wrote nowhere left nothing to read when it was judged afterwards."""
+    log = Path(os.path.expanduser(cfg["CLOSED_LOG"]))
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
+    at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+    sid = sid if SID_RE.fullmatch(sid or "") else ""
+    who = sid or short
+    resume = f"claude --resume {sid}" if sid else f"claude --resume <sid> (roster short id {short})"
+    try:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a") as fh:
+            fh.write(f"\n## {stamp} session-reaper bg stop (resume: {resume})\n"
+                     f"- {who} {' '.join(name.split())} — {' '.join(why.split())} <!-- close: at={at} reason=bg-stop -->\n")
+    except OSError:
+        pass
+
+
 def stop_bg(cfg, now, apply, found, counts=None):
     """Stop (BG_STOP=apply on an applying live run) or list the bg_stop_candidates() sessions, at most BG_STOP_MAX.
     An `idle working` candidate while BG_IDLE_WORKING is not apply is listed only: it takes no place under the cap and
@@ -4222,7 +4240,8 @@ def stop_bg(cfg, now, apply, found, counts=None):
             continue
         # `found` was read minutes ago (the sweep and the dead-claim pass ran since): roster, job state and ps are read
         # again and the job judged again right before the stop; only a candidate still a candidate is stopped.
-        again, _ = bg_stop_candidates(cfg, time.time(), only=short)
+        ids = {}
+        again, _ = bg_stop_candidates(cfg, time.time(), only=short, judged=ids)
         if not again:
             notes.append(f"bg stop: kept {short} {name} (no longer a candidate at stop time)")
         elif idle_listed and again[0][2].startswith(BG_IDLE_PREFIX):
@@ -4231,6 +4250,7 @@ def stop_bg(cfg, now, apply, found, counts=None):
             stopped += 1
             if counts is not None and again[0][2].startswith(BG_IDLE_PREFIX):
                 counts["idle"] = counts.get("idle", 0) + 1
+            log_bg_stop(cfg, now, short, name, next(iter(ids), ""), again[0][2])
             notes.append(f"bg stop: stopped {short} {name} ({again[0][2]})")
         else:
             notes.append(f"bg stop: could not stop {short} {name} (rc {rc})")

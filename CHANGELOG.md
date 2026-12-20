@@ -3,6 +3,11 @@
 ## [Unreleased]
 
 ### Fixed
+- **`session-reaper.py`: a stopped background session leaves its row in `closed-sessions.md` (stima-api #14027).**
+  `claude stop` of a background session wrote nowhere but the rewritten-every-round report, so a stop could not be
+  judged afterwards and had no resume line. Each stop now appends the name, the session id, the reason as judged
+  at stop time and `claude --resume <id>`. The tests' `CLOSED_LOG` points at a temp file, so no test writes the
+  real log.
 - **`worktree-janitor.sh`: an error the per-transcript check did not expect is doubt (stima-api #13464).** The
   program caught `OSError` only; any other error left with status 1, which the caller reads as "the transcript
   does not name the tree", an answer a tree may be removed on. A record nested deeper than `json` can load
