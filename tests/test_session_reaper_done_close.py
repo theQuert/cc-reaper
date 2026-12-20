@@ -387,7 +387,7 @@ class BackgroundStop(unittest.TestCase):
         self.d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.d)
         self.workers, self.table = {}, {1: (0, "x", "launchd")}
-        self.cfg = dict(CFG, JOBS_DIR=str(self.d / "jobs"))
+        self.cfg = dict(CFG, JOBS_DIR=str(self.d / "jobs"), BG_IDLE_WORKING="shadow")  # each test names the mode it tests
         for attr, value in (("ROSTER", self.d / "roster.json"), ("SESSIONS_DIR", self.d / "sessions")):
             patcher = mock.patch.object(reaper, attr, value)
             patcher.start()
@@ -574,9 +574,9 @@ class BackgroundStop(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertTrue(found[0][2].startswith("idle working 300 min, no child process"), found)
 
-    def test_idle_working_is_shadow_by_default_and_apply_stops_it(self):
+    def test_idle_working_is_apply_by_default_and_shadow_stops_nothing(self):
         self.idle_cfg()
-        self.assertEqual(reaper.DEFAULTS["BG_IDLE_WORKING"], "shadow")
+        self.assertEqual(reaper.DEFAULTS["BG_IDLE_WORKING"], "apply")
         self.working("f0000001", 601)
         found, _ = self.candidates()
         claude = reaper.claude_bin()

@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Changed
+- **`session-reaper.py`: `BG_IDLE_WORKING` is `apply` by default (stima-api #14027).** A `working` background
+  session with no process under it, no turn in its transcript for `BG_IDLE_WORKING_MINUTES` and no wakeup or cron
+  pending is stopped the way `BG_STOP` stops a finished one, while `BG_STOP` is `apply`. The shadow record before
+  the change: a streak of 7 clean rounds over 3 sessions, 4 of them verified, and no miss after the install of the
+  turn reading of #224 (2026-12-20T03:55Z). `BG_IDLE_WORKING=shadow` in the live config goes back.
+
 ### Fixed
 - **`worktree-janitor.sh`: a sweep checks each harness transcript's claims once, not once per tree (stima-api #13464).**
   The structured tool-call question asked every live and recent transcript in turn for each candidate tree, and each

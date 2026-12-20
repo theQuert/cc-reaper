@@ -203,8 +203,9 @@ DEFAULTS = {
     # flight or a busy session file is already kept) with no process under it and no turn in its transcript for
     # BG_IDLE_WORKING_MINUTES is waiting on nothing: 4 such workers held 1.15 GiB. `shadow` lists `would stop ... idle
     # working` and stops nothing, `apply` stops it like BG_STOP does (and only while BG_STOP is not off), `off` neither.
-    # Its own mode, never counted toward BG_STOP's promotion.
-    "BG_IDLE_WORKING": "shadow",
+    # Its own mode, never counted toward BG_STOP's promotion. stima-api#14027: `apply` since 2026-12-20, after seven clean shadow
+    # rounds over three sessions with the turn reading of #224.
+    "BG_IDLE_WORKING": "apply",
     "BG_IDLE_WORKING_MINUTES": "60",
     # stima-api#12322: a tmux session is `no-agent` only when every pane is certainly empty (dead, or bare shells and
     # `sleep` alone: _pane_empty()), whatever its name. Its first sighting is a row in NO_AGENT_STATE (empty: STATE_DIR/

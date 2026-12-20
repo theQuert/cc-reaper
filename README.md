@@ -834,8 +834,8 @@ the deployed config sets `APPLY=1`.**
   whose job state is done or failed or blocked on a usage limit, with nothing in flight (no
   background task, no queued prompt, tempo not `active`; no `inFlight` field is unknown) and an idle
   REPL session file whose pid and start time still match the roster. A `working`
-  job, or one whose only work in flight is a queued prompt, is a candidate only under `BG_IDLE_WORKING` (shadow by
-  default, promoted by a pull request only): no process under it and no turn in its transcript (the newest row that carries a `timestamp`; the file's own time is not read) for
+  job, or one whose only work in flight is a queued prompt, is a candidate only under `BG_IDLE_WORKING` (`apply` by
+  default since stima-api #14027, set by a pull request only): no process under it and no turn in its transcript (the newest row that carries a `timestamp`; the file's own time is not read) for
   `BG_IDLE_WORKING_MINUTES` (60), and no wakeup or cron pending in that transcript (`working:wakeup-pending`,
   `working:cron-pending`; a scan cut after `BG_SCAN_SECONDS` keeps the session, `unknown:scan-unread`); a name `BG_IDLE_WORKING_NAMES` holds (`mac-card *`) is judged by this rule alone,
   never stopped for done, failed or a usage-limit block; it has its own close-path row and
