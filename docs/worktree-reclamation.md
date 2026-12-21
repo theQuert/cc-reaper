@@ -603,7 +603,7 @@ A scheduled sweep also keeps each settled projection (no malformed or unsafe rel
 for the next sweep in `~/.cc-reaper/state/transcript-projection`, a 0700 directory of 0600
 files. Unlike the offset index it holds normalized tool-call input, the same text the transcript
 itself keeps at rest with the same owner and mode; in exchange the first candidate of a sweep no
-longer decodes every transcript again (stima-api#13464: 77-115 s on one tree in 6 of 58 sweeps).
+longer decodes every transcript again (stima-api#13464: the session scan of a removal phase ran over 120 s in 6 of 58 phases).
 A kept projection is reused only when the transcript's path, device, inode, size, and nanosecond
 modification time are unchanged and the whole file's digest, bound to the code that built it,
 matches; anything else is built again and replaced, never read as "does not name the tree". A
