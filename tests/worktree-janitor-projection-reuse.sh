@@ -21,6 +21,9 @@
 #       in base 10, and a kept file dated in the future is aged out.
 #   (f) Two janitor report runs: the second parses no transcript and classifies the trees the same; a claim
 #       added between runs is seen by the next one.
+#   (h) Scheduled sweeps keep projections by default under the state directory (0700); a set-empty
+#       CC_WJ_TRANSCRIPT_PROJECTION_DIR, in the environment or the config, turns that off; a path in the
+#       config is honoured and an explicit environment value wins over it; a manual run keeps nothing.
 # TAP-style; set WJ_SCRIPT to test another copy of the janitor.
 set -uo pipefail
 export CC_WJ_INSTABOX_RUNNER=/nonexistent/instabox_task_runner.py  # the real runner reaps real VMs (stima-api#8631)
@@ -437,6 +440,49 @@ run third
 same "(f) a claim added between runs is seen by the next run" \
   "$(classes third)" "wt-a=KEEP(recent-session) wt-b=KEEP(recent-session) wt-c=REMOVABLE "
 same "(f) which parses only the changed transcript" "$(parses "$T/third.query")" 1
+
+# ─── (h) the default: scheduled sweeps keep projections under the state directory ─
+
+# <case> [env arguments]: one scheduled report-only sweep of the (f) fixture.
+run_sched() {
+  local c="$1"; shift
+  env "$@" CC_WJ_LOG="$T/$c.log" CC_WJ_CLAUDE_SESSIONS="$T/sweep/sessions" CC_WJ_CLAUDE_PROJECTS="$T/sweep/projects" \
+    PATH="$STUBS:$PATH" bash "$WJ" --scheduled --repo "$T/sweep/primary" > "$T/$c.out" 2>&1
+  echo "rc=$?" >> "$T/$c.out"
+}
+kept_in() { if [ -d "$1" ]; then find "$1" -name '*.projection' | wc -l | tr -d ' '; else echo none; fi; }
+swept() { grep -c 'classification: ' "$T/$1.out" | tr -d ' '; }
+SWEPT=$((RECENT + 1))
+
+run_sched hdef -u CC_WJ_TRANSCRIPT_PROJECTION_DIR CC_WJ_STATE_DIR="$T/hdef.state"
+same "(h) unset: the scheduled sweep classifies the trees" "$(swept hdef)" 3
+same "(h) unset: it keeps a projection of every transcript under <state>/transcript-projection" \
+  "$(kept_in "$T/hdef.state/transcript-projection")" "$SWEPT"
+same "(h) unset: that directory is 0700" "$(mode_of "$T/hdef.state/transcript-projection" 2>/dev/null)" "700"
+
+run_sched hempty CC_WJ_TRANSCRIPT_PROJECTION_DIR= CC_WJ_STATE_DIR="$T/hempty.state"
+same "(h) set empty: the scheduled sweep classifies the trees" "$(swept hempty)" 3
+same "(h) set empty: no projection directory is made" "$(kept_in "$T/hempty.state/transcript-projection")" none
+
+printf 'CC_WJ_TRANSCRIPT_PROJECTION_DIR="%s"\n' "$T/hconf.store" > "$T/hconf.conf"
+run_sched hconf -u CC_WJ_TRANSCRIPT_PROJECTION_DIR CC_WJ_CONFIG="$T/hconf.conf" CC_WJ_STATE_DIR="$T/hconf.state"
+same "(h) a path in the config is where projections are kept" "$(kept_in "$T/hconf.store")" "$SWEPT"
+same "(h) and not under the state directory" "$(kept_in "$T/hconf.state/transcript-projection")" none
+
+printf 'CC_WJ_TRANSCRIPT_PROJECTION_DIR=\n' > "$T/hconfe.conf"
+run_sched hconfe -u CC_WJ_TRANSCRIPT_PROJECTION_DIR CC_WJ_CONFIG="$T/hconfe.conf" CC_WJ_STATE_DIR="$T/hconfe.state"
+same "(h) a set-empty line in the config turns it off" "$(swept hconfe) $(kept_in "$T/hconfe.state/transcript-projection")" "3 none"
+
+printf 'CC_WJ_TRANSCRIPT_PROJECTION_DIR="%s"\n' "$T/henv-conf.store" > "$T/henv.conf"
+run_sched henv CC_WJ_TRANSCRIPT_PROJECTION_DIR="$T/henv.store" CC_WJ_CONFIG="$T/henv.conf" CC_WJ_STATE_DIR="$T/henv.state"
+same "(h) an explicit environment value wins over the config" "$(kept_in "$T/henv.store")" "$SWEPT"
+same "(h) so the config's path is not used by that run" "$(kept_in "$T/henv-conf.store")" none
+
+env -u CC_WJ_TRANSCRIPT_PROJECTION_DIR CC_WJ_STATE_DIR="$T/hman.state" CC_WJ_LOG="$T/hman.log" \
+  CC_WJ_CLAUDE_SESSIONS="$T/sweep/sessions" CC_WJ_CLAUDE_PROJECTS="$T/sweep/projects" \
+  PATH="$STUBS:$PATH" bash "$WJ" --repo "$T/sweep/primary" > "$T/hman.out" 2>&1
+same "(h) a manual run classifies the trees and keeps no projection by default" \
+  "$(swept hman) $(kept_in "$T/hman.state/transcript-projection")" "3 none"
 
 if [ "$failures" -eq 0 ]; then echo "# all passed"; exit 0; fi
 echo "# $failures failed"; exit 1

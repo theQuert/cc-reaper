@@ -15,6 +15,9 @@ _CC_WJ_PRE_GRACE_SET="${CC_WJ_SESSION_GRACE_HOURS+x}"; _CC_WJ_PRE_GRACE="${CC_WJ
 _CC_WJ_PRE_SESSION_SET="${CC_WJ_SESSION_APPLY+x}"; _CC_WJ_PRE_SESSION="${CC_WJ_SESSION_APPLY-}"
 _CC_WJ_PRE_SCHEDULE_SET="${CC_WJ_SCHEDULE_APPLY+x}"; _CC_WJ_PRE_SCHEDULE="${CC_WJ_SCHEDULE_APPLY-}"
 _CC_WJ_PRE_ROOT_SET="${CC_WJ_ROOT+x}"; _CC_WJ_PRE_ROOT="${CC_WJ_ROOT-}"
+_CC_WJ_PRE_PROJ_SET="${CC_WJ_TRANSCRIPT_PROJECTION_DIR+x}"; _CC_WJ_PRE_PROJ="${CC_WJ_TRANSCRIPT_PROJECTION_DIR-}"
+_CC_WJ_PRE_PROJ_AGE_SET="${CC_WJ_TRANSCRIPT_PROJECTION_MAX_AGE_DAYS+x}"
+_CC_WJ_PRE_PROJ_AGE="${CC_WJ_TRANSCRIPT_PROJECTION_MAX_AGE_DAYS-}"
 if [ -e "$_CC_WJ_CONFIG_FILE" ]; then
   if [ ! -r "$_CC_WJ_CONFIG_FILE" ]; then
     _CC_WJ_CONFIG_ERROR="config $_CC_WJ_CONFIG_FILE is unreadable"
@@ -27,9 +30,12 @@ fi
 [ -z "$_CC_WJ_PRE_SESSION_SET" ] || CC_WJ_SESSION_APPLY="$_CC_WJ_PRE_SESSION"
 [ -z "$_CC_WJ_PRE_SCHEDULE_SET" ] || CC_WJ_SCHEDULE_APPLY="$_CC_WJ_PRE_SCHEDULE"
 [ -z "$_CC_WJ_PRE_ROOT_SET" ] || CC_WJ_ROOT="$_CC_WJ_PRE_ROOT"
+[ -z "$_CC_WJ_PRE_PROJ_SET" ] || CC_WJ_TRANSCRIPT_PROJECTION_DIR="$_CC_WJ_PRE_PROJ"
+[ -z "$_CC_WJ_PRE_PROJ_AGE_SET" ] || CC_WJ_TRANSCRIPT_PROJECTION_MAX_AGE_DAYS="$_CC_WJ_PRE_PROJ_AGE"
 unset _CC_WJ_PRE_IDLE_SET _CC_WJ_PRE_IDLE _CC_WJ_PRE_SESSION_SET _CC_WJ_PRE_SESSION
 unset _CC_WJ_PRE_GRACE_SET _CC_WJ_PRE_GRACE
 unset _CC_WJ_PRE_SCHEDULE_SET _CC_WJ_PRE_SCHEDULE _CC_WJ_PRE_ROOT_SET _CC_WJ_PRE_ROOT
+unset _CC_WJ_PRE_PROJ_SET _CC_WJ_PRE_PROJ _CC_WJ_PRE_PROJ_AGE_SET _CC_WJ_PRE_PROJ_AGE
 
 _cc_wj_usage() {
   cat <<'EOF'
@@ -116,6 +122,12 @@ Environment:
   CC_WJ_CODEX_LOCKS      Codex writer-lock registry (default: ~/.codex/thread-writer-locks)
   CC_WJ_CODEX_SESSIONS   Codex active rollout registry (default: ~/.codex/sessions)
   CC_WJ_CODEX_STATE_DB   Codex local state database (default: ~/.codex/state_5.sqlite)
+  CC_WJ_TRANSCRIPT_PROJECTION_DIR
+                         Where a scheduled sweep keeps each transcript's structured-tool projection
+                         for the next sweep, reused only while the transcript is byte-identical
+                         (default: ~/.cc-reaper/state/transcript-projection; set empty: none)
+  CC_WJ_TRANSCRIPT_PROJECTION_MAX_AGE_DAYS
+                         A kept projection older than this is built again (default: 7)
   CC_WJ_TOOL_DIRS        Directories appended to PATH when executed, for `gh` under launchd
                          (default: /opt/homebrew/bin:/usr/local/bin:~/.local/bin; empty: none)
   CC_WJ_LAUNCHD_DIRS     Colon-separated directories of launchd agent plists; every absolute path a
@@ -2451,7 +2463,8 @@ UNKNOWN_ERRORS
 _CC_WJ_TRANSCRIPT_CACHE_ROOT=""
 _CC_WJ_TRANSCRIPT_CACHE_GENERATION=0
 
-# Projections kept across session scans (stima-api#13464), opt-in: CC_WJ_TRANSCRIPT_PROJECTION_DIR.
+# Projections kept across session scans (stima-api#13464) in CC_WJ_TRANSCRIPT_PROJECTION_DIR: by
+# default <state>/transcript-projection for scheduled sweeps, like the offset index; set empty, none.
 # Each session scan starts an empty cache generation, for two reasons. A generation's offset
 # snapshot is loaded with allow_growth (_CC_WJ_TAIL_QUERY_PY, load_snapshot(cache_path, ...)), so
 # within one scan a transcript that grew keeps the ranges of its first read, and its rewritten
@@ -6053,6 +6066,11 @@ _cc_wj_run_inner() {
     esac
     if [ "${CC_WJ_TRANSCRIPT_INDEX_DIR+x}" != x ]; then
       CC_WJ_TRANSCRIPT_INDEX_DIR="${CC_WJ_STATE_DIR:-$HOME/.cc-reaper/state}/transcript-index"
+    fi
+    # Kept projections (stima-api#13464), beside the index: set-empty, in the environment or the
+    # config, keeps none.
+    if [ "${CC_WJ_TRANSCRIPT_PROJECTION_DIR+x}" != x ]; then
+      CC_WJ_TRANSCRIPT_PROJECTION_DIR="${CC_WJ_STATE_DIR:-$HOME/.cc-reaper/state}/transcript-projection"
     fi
   fi
 

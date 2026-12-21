@@ -601,6 +601,8 @@ still vetoes removal regardless of age.
 | `CC_WJ_SCHEDULE_APPLY` | `1` | `~/.cc-reaper/worktree-janitor.conf` | `0` makes scheduled sweeps report-only. |
 | `CC_DJ_TRIM_WORKTREES` | `1` | environment | `0` disables low-disk delegation from `disk-janitor --clean` to the worktree-preserving regenerable trim. |
 | `CC_WJ_ROOT` | `~/GitHub` | `~/.cc-reaper/worktree-janitor.conf` | Colon-separated ordinary source roots to inventory. Claude/Codex-owned worktree roots are discovered separately. |
+| `CC_WJ_TRANSCRIPT_PROJECTION_DIR` | `~/.cc-reaper/state/transcript-projection` | `~/.cc-reaper/worktree-janitor.conf` | Where scheduled sweeps keep each transcript's structured-tool projection for the next sweep (0700, files 0600). Set empty to keep none; every sweep then decodes every transcript again. |
+| `CC_WJ_TRANSCRIPT_PROJECTION_MAX_AGE_DAYS` | `7` | `~/.cc-reaper/worktree-janitor.conf` | A kept projection older than this is removed and built again. |
 
 An active Codex app task can create its writer lock before the matching row appears in
 `~/.codex/state_5.sqlite`. The janitor first gives a newly-created row a short bounded
@@ -678,12 +680,12 @@ other gate.
 
 The inventory indexes each live/recent transcript's current-two-user-turn byte ranges once
 per activity snapshot rather than rereading a multi-megabyte transcript for every candidate
-worktree. Its first candidate query creates a private, ephemeral projection of normalized
+worktree. Its first candidate query creates a private projection of normalized
 structured-tool inputs; later candidates use fixed-string matching without starting another
 interpreter for that transcript. Malformed relevant records fall back to the exact parser and
 remain fail closed. Filesystem bytes round-trip through surrogate escapes, and signal/exit
-cleanup removes the private projection directory. The projection is rebuilt for the
-pre-removal activity refresh. A Codex
+cleanup removes the run's private projection directory. The pre-removal activity refresh
+starts a new snapshot. A Codex
 rollout moved by archive is remapped through the current state database and becomes path-scoped
 recent-session evidence instead of an active claim on unrelated worktrees.
 
@@ -691,6 +693,16 @@ Scheduled sweeps reuse unchanged offset indexes from
 `~/.cc-reaper/state/transcript-index`. Reuse requires the same path, device, inode, size,
 and nanosecond modification time; any change rebuilds the index. These files contain only
 file identity and byte ranges, never transcript records or tool-call content.
+
+Scheduled sweeps also keep each settled projection (no malformed or unsafe relevant record) in
+`~/.cc-reaper/state/transcript-projection`, a 0700 directory of 0600 files, so the first tree of
+the next sweep does not decode every transcript again (stima-api#13464). These files do hold
+normalized tool-call input: the same text the transcript itself keeps at rest, with the same
+owner and mode. A kept projection is reused only when the transcript's identity above is
+unchanged and the whole file's digest, bound to the code that built it, matches; anything else is
+built again. It is removed when its transcript is gone, when it is older than
+`CC_WJ_TRANSCRIPT_PROJECTION_MAX_AGE_DAYS` (default 7), or when it is of another format. Set
+`CC_WJ_TRANSCRIPT_PROJECTION_DIR=` (empty) to keep none.
 
 ### Hook ownership
 
