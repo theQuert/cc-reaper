@@ -431,8 +431,8 @@ relevant record, and SHALL keep no other, in `CC_WJ_TRANSCRIPT_PROJECTION_DIR` (
 `~/.cc-reaper/state/transcript-projection`), a directory made 0700 holding 0600 files, and a later
 sweep SHALL reuse one only when the transcript is unchanged and the kept file is whole and was built
 by the same code. The kept text is the tool-call input the transcript itself holds at rest, with the
-same owner and mode; rebuilding every projection cost the first tree of a sweep 77-115 s in 6 of 58
-sweeps (stima-api#13464). `CC_WJ_TRANSCRIPT_PROJECTION_DIR` set empty, in the environment or the
+same owner and mode; rebuilding every projection put the session scan of a removal phase over 120 s
+in 6 of 58 phases (stima-api#13464). `CC_WJ_TRANSCRIPT_PROJECTION_DIR` set empty, in the environment or the
 installed config, SHALL keep none; an explicit environment value wins over the config.
 
 #### Scenario: An unchanged transcript is not decoded again
