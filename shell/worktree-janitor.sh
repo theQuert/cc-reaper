@@ -2465,13 +2465,17 @@ _CC_WJ_TRANSCRIPT_CACHE_GENERATION=0
 # Everything else is built as before.
 #
 # A kept file is "cc-wj-projection 2", the lengths of identity, offset snapshot and search text,
-# and the sha256 of those three; it is reused only when the lengths consume it exactly and the
-# digest matches, so a file that lost its tail or a byte (it is fsynced before it replaces the
+# and the sha256 of the builder id and those three; it is reused only when the lengths consume it
+# exactly and the digest matches. The builder id is the sha256 of the code that decides a
+# projection's bytes, as executed: _CC_WJ_TAIL_QUERY_PY (the only writer of .search, .identity and
+# the offset snapshot), _CC_WJ_CLAIMS_FAST_PY (how it is run, what is kept and reused) and the
+# Python version (json decoding and encoding). A janitor that builds search text differently does
+# not reuse what another one kept; it builds and overwrites it. So a file that lost its tail or a byte (it is fsynced before it replaces the
 # last one, but a crash or a disk can still damage it) is built again, never read as "does not
 # name the tree". The directory is made 0700 (a symlinked one is refused untouched) and each
 # file 0600. Once per run (the first session scan) this removes every kept file whose transcript
 # no longer exists, of another format, or older than CC_WJ_TRANSCRIPT_PROJECTION_MAX_AGE_DAYS
-# (default 7) by its mtime, which is when it was built: a reuse does not rewrite it, so an
+# (default 7, read in base 10) by its mtime, which is when it was built, or dated over an hour ahead: a reuse does not rewrite it, so an
 # unchanged transcript is built again at most once per that period. And every temporary file a
 # killed writer left behind.
 _CC_WJ_PROJECTION_PRUNE_PY='
@@ -2491,7 +2495,7 @@ for name in os.listdir(store):
             continue
         ident = b""
         with open(entry, "rb") as handle:
-            if now - os.fstat(handle.fileno()).st_mtime <= max_age:
+            if -3600 <= now - os.fstat(handle.fileno()).st_mtime <= max_age:
                 head = handle.read(len(magic) + 200)
                 lengths, sep, rest = head[len(magic):].partition(b"\n")
                 digest, sep2, _ = rest.partition(b"\n")
@@ -2508,6 +2512,8 @@ for name in os.listdir(store):
 '
 _cc_wj_projection_store() { # prints the projection directory, made 0700, or nothing
   local store="${CC_WJ_TRANSCRIPT_PROJECTION_DIR:-}"
+  # Trailing slashes would make the symlink test see the target: strip them, but not "/" itself.
+  while [ "$store" != / ] && [ "${store%/}" != "$store" ]; do store="${store%/}"; done
   [ -n "$store" ] || return 0
   # A symlink is refused before anything is made or chmodded, so its target is never touched.
   [ ! -L "$store" ] || return 0
@@ -2518,8 +2524,10 @@ _cc_wj_projection_store() { # prints the projection directory, made 0700, or not
 
 _cc_wj_projection_max_age_seconds() {
   local days="${CC_WJ_TRANSCRIPT_PROJECTION_MAX_AGE_DAYS:-7}"
-  case "$days" in ''|*[!0-9]*|0) days=7 ;; esac
+  case "$days" in ''|*[!0-9]*) days=7 ;; esac
   [ "${#days}" -le 5 ] || days=7
+  days=$((10#$days))
+  [ "$days" -gt 0 ] || days=7
   printf '%s' "$((days * 86400))"
 }
 
@@ -2698,6 +2706,11 @@ expected = int(sys.argv[4])
 tail_query = sys.argv[5] if len(sys.argv) > 5 else ""
 index = os.fsencode(sys.argv[6]) if len(sys.argv) > 6 else b""
 store = os.fsencode(sys.argv[7]) if len(sys.argv) > 7 else b""
+# The builder: the tail query this process runs, its own code (argv 8, the -c text) and Python.
+if store and len(sys.argv) > 8 and tail_query:
+    builder = hashlib.sha256(b"\0".join(x.encode("utf-8", "surrogateescape") for x in (tail_query, sys.argv[8], sys.version))).hexdigest().encode("ascii")
+else:
+    store = b""
 trace = os.environ.get("CC_WJ_TRANSCRIPT_QUERY_TRACE", "")
 rows = sys.stdin.buffer.read().split(b"\n")
 if rows and rows[-1] == b"":
@@ -2806,12 +2819,15 @@ def put(name, payload, durable=False):
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(temporary)
+def digest_of(payload):
+    return hashlib.sha256(builder + b"\0" + payload).hexdigest().encode("ascii")
 def pack(ident, snapshot, search):
     payload = ident + snapshot + search
     return (MAGIC + b"%d %d %d\n" % (len(ident), len(snapshot), len(search))
-            + hashlib.sha256(payload).hexdigest().encode("ascii") + b"\n" + payload)
+            + digest_of(payload) + b"\n" + payload)
 def unpack(blob):
-    # None unless the three lengths consume the file exactly and the digest is the payload s.
+    # None unless the three lengths consume the file exactly and the digest matches this
+    # builder and this payload.
     if not blob.startswith(MAGIC):
         return None
     lengths, sep, rest = blob[len(MAGIC):].partition(b"\n")
@@ -2822,7 +2838,7 @@ def unpack(blob):
     li, ls, lq = (int(x) for x in sizes)
     if li + ls + lq != len(payload):
         return None
-    if hashlib.sha256(payload).hexdigest().encode("ascii") != digest:
+    if digest_of(payload) != digest:
         return None
     return payload[:li], payload[li:li + ls], payload[li + ls:]
 def reuse(mode, path, key):
@@ -2914,7 +2930,7 @@ _cc_wj_claims_fast() { # <active|recent> <transcript list> <resolved target>
   fi
   store="$(_cc_wj_projection_store)"
   out="$("$python" -c "$_CC_WJ_CLAIMS_FAST_PY" "$CC_WJ_TRANSCRIPT_CACHE_DIR" "$wt" "$alt" "$n" \
-    "$_CC_WJ_TAIL_QUERY_PY" "$index" "$store" <<< "${rows%$'\n'}" 2>/dev/null)" ||
+    "$_CC_WJ_TAIL_QUERY_PY" "$index" "$store" ${store:+"$_CC_WJ_CLAIMS_FAST_PY"} <<< "${rows%$'\n'}" 2>/dev/null)" ||
     return 0
   [ "${#out}" -eq "$n" ] || return 0
   case "$out" in *[!01?]*) return 0 ;; esac

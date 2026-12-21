@@ -16,7 +16,9 @@
 #   (g) A kept projection is reused only when it is whole: a truncated tail, a flipped byte in its search
 #       text, the previous format, another transcript's projection under this one's name, or one older than
 #       CC_WJ_TRANSCRIPT_PROJECTION_MAX_AGE_DAYS (7) is built again and answered as a fresh build answers;
-#       a symlinked projection directory is refused without touching its target.
+#       a symlinked projection directory is refused without touching its target. A kept file is bound to the
+#       code that built its search text: one built by another builder is built again. The age knob is read
+#       in base 10, and a kept file dated in the future is aged out.
 #   (f) Two janitor report runs: the second parses no transcript and classifies the trees the same; a claim
 #       added between runs is seen by the next one.
 # TAP-style; set WJ_SCRIPT to test another copy of the janitor.
@@ -118,7 +120,7 @@ scan() {
   : > "$U/scan-$n.trace"
   CC_WJ_TRANSCRIPT_PROJECTION_DIR="${STORE:-$P}" CC_WJ_TRANSCRIPT_INDEX_DIR="$IDX" \
     CC_WJ_TRANSCRIPT_QUERY_TRACE="$U/scan-$n.trace" CC_WJ_TRANSCRIPT_PROJECTION_MAX_AGE_DAYS="${MAXAGE:-}" \
-    bash "$U/scan.sh" "$WJ" "$U" "$tgt" "$U/run-$n" "$@" > "$U/scan-$n.out" 2>&1
+    bash "$U/scan.sh" "${SCAN_WJ:-$WJ}" "$U" "$tgt" "$U/run-$n" "$@" > "$U/scan-$n.out" 2>&1
 }
 field() { sed -n "s/^$2=//p" "$U/scan-$1.out"; }
 built() { awk -F '\t' '{ n = split($2, p, "/"); sub(/\.jsonl$/, "", p[n]); printf "%s%s", (c++ ? " " : ""), p[n] } END { print "" }' "$U/scan-$1.trace.fast"; }
@@ -265,7 +267,7 @@ fi
 # ─── (g) only a whole, current projection is reused ──────────────────────────
 
 entry_of() { printf '%s/%s.projection' "${2:-$P}" "$(shard claude-claim "$U/t/$1.jsonl")"; }
-# The kept file is whole: magic 2, three lengths that consume it exactly, and the sha256 of the payload.
+# The kept file is whole: magic 2, three lengths that consume it exactly, and a sha256 digest.
 valid() {
   python3 - "$1" <<'PY'
 import hashlib, sys
@@ -276,7 +278,7 @@ lengths, _, rest = blob[len(magic):].partition(b"\n")
 digest, _, payload = rest.partition(b"\n")
 sizes = [int(x) for x in lengths.split(b" ")]
 assert len(sizes) == 3 and sum(sizes) == len(payload)
-assert hashlib.sha256(payload).hexdigest().encode() == digest
+assert len(digest) == 64 and all(c in b"0123456789abcdef" for c in digest)
 print("valid")
 PY
 }
@@ -344,6 +346,43 @@ STORE="$U/linked-store" scan 13 plain
 same "(g) a symlinked projection directory leaves its target's mode as it was" "$(mode_of "$U/elsewhere-store")" "755"
 same "(g) and is not used" "$(ls -A "$U/elsewhere-store" | wc -l | tr -d ' ')" "0"
 same "(g) and the transcript is answered as a fresh build answers" "$(built 13) $(field 13 fast)" "plain 0"
+STORE="$U/linked-store/" scan 14 plain
+same "(g) the same symlink given with a trailing slash leaves its target's mode as it was" "$(mode_of "$U/elsewhere-store")" "755"
+same "(g) and is not used" "$(ls -A "$U/elsewhere-store" | wc -l | tr -d ' ')" "0"
+# Another builder: a janitor whose projection leaves the tool inputs out of the search text, as an older
+# one that did not know a field would. Its kept file is not reused by this janitor.
+OLD_WJ="$U/old-builder.sh"
+python3 - "$WJ" "$OLD_WJ" <<'PY'
+import sys
+src = open(sys.argv[1]).read()
+line = 'texts.extend(searchable_texts(item.get("input", "")))'
+assert src.count(line) == 1
+open(sys.argv[2], "w").write(src.replace(line, "pass"))
+PY
+{ user_line /; tool_line / "$tgt"; } > "$U/t/builder.jsonl"
+SCAN_WJ="$OLD_WJ" scan 15 builder
+same "(g) the other builder answers from its own search text (not named)" "$(built 15) $(field 15 fast)" "builder 1"
+cp "$(entry_of builder)" "$U/builder.kept"
+scan 16 builder
+same "(g) a kept file of another builder is not reused" "$(built 16)" "builder"
+same "(g) and answered as a fresh build answers (named)" "$(field 16 fast)" "0"
+if cmp -s "$(entry_of builder)" "$U/builder.kept"; then
+  nok "(g) and rewritten by this builder"
+else
+  same "(g) and rewritten by this builder" "$(valid "$(entry_of builder)" 2>/dev/null)" "valid"
+fi
+scan 17 builder
+same "(g) which the next scan reuses" "$(built 17) $(field 17 fast)" " 0"
+# A kept file dated in the future is aged out, not kept forever.
+set_mtime_ns "$(entry_of plain)" "$((now_s + 30 * 86400))000000000"
+scan 18 plain
+same "(g) a kept file dated 30 days ahead is removed and built again" "$(built 18) $(field 18 fast)" "plain 0"
+# The age knob is read in base 10: 00 is not 0 seconds, 08 is not an octal error, 010 is ten days.
+ages="$(for d in 00 08 010; do
+  CC_WJ_TRANSCRIPT_PROJECTION_MAX_AGE_DAYS="$d" bash -c 'source "$1"; _cc_wj_projection_max_age_seconds' _ "$WJ" 2>/dev/null
+  printf ' '
+done)"
+same "(g) CC_WJ_TRANSCRIPT_PROJECTION_MAX_AGE_DAYS 00, 08, 010 are 7, 8 and 10 days" "$ages" "604800 691200 864000 "
 
 # ─── (f) two janitor runs ────────────────────────────────────────────────────
 
