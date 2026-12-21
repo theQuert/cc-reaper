@@ -13,6 +13,10 @@
 #       outgrown (one loaded with allow_growth) is never kept either.
 #   (d) The projection of a transcript that was deleted is removed at the next scan; the directory is 0700.
 #   (e) A reused projection is byte for byte the one a fresh build of the same transcript makes.
+#   (g) A kept projection is reused only when it is whole: a truncated tail, a flipped byte in its search
+#       text, the previous format, another transcript's projection under this one's name, or one older than
+#       CC_WJ_TRANSCRIPT_PROJECTION_MAX_AGE_DAYS (7) is built again and answered as a fresh build answers;
+#       a symlinked projection directory is refused without touching its target.
 #   (f) Two janitor report runs: the second parses no transcript and classifies the trees the same; a claim
 #       added between runs is seen by the next one.
 # TAP-style; set WJ_SCRIPT to test another copy of the janitor.
@@ -112,8 +116,8 @@ UNIT
 scan() {
   local n="$1"; shift
   : > "$U/scan-$n.trace"
-  CC_WJ_TRANSCRIPT_PROJECTION_DIR="$P" CC_WJ_TRANSCRIPT_INDEX_DIR="$IDX" \
-    CC_WJ_TRANSCRIPT_QUERY_TRACE="$U/scan-$n.trace" \
+  CC_WJ_TRANSCRIPT_PROJECTION_DIR="${STORE:-$P}" CC_WJ_TRANSCRIPT_INDEX_DIR="$IDX" \
+    CC_WJ_TRANSCRIPT_QUERY_TRACE="$U/scan-$n.trace" CC_WJ_TRANSCRIPT_PROJECTION_MAX_AGE_DAYS="${MAXAGE:-}" \
     bash "$U/scan.sh" "$WJ" "$U" "$tgt" "$U/run-$n" "$@" > "$U/scan-$n.out" 2>&1
 }
 field() { sed -n "s/^$2=//p" "$U/scan-$1.out"; }
@@ -197,18 +201,28 @@ same "(c) so the next scan builds it again" "$(built 4)" "stale"
 same "(c) and sees the claim the outgrown snapshot missed" "$(field 4 fast)" "0"
 
 # A kept projection that cannot be read as one (its offset snapshot is not JSON) is neither answered
-# from nor left in the way: the transcript is built as if nothing was kept.
+# from nor left in the way: the transcript is built as if nothing was kept. The file is rewritten whole in
+# its own format (with a matching digest in format 2), so only the snapshot's JSON is wrong.
 python3 - "$P/$(shard claude-claim "$U/t/plain.jsonl").projection" <<'PY'
-import sys
+import hashlib, sys
 path = sys.argv[1]
 blob = open(path, "rb").read()
-magic = b"cc-wj-projection 1\n"
-rest = blob[len(magic):]
-size, _, rest = rest.partition(b"\n")
-ident, rest = rest[:int(size)], rest[int(size):]
-size, _, rest = rest.partition(b"\n")
-search = rest[int(size):]
-open(path, "wb").write(magic + b"%d\n" % len(ident) + ident + b"1\n{" + search)
+if blob.startswith(b"cc-wj-projection 1\n"):
+    rest = blob[len(b"cc-wj-projection 1\n"):]
+    size, _, rest = rest.partition(b"\n")
+    ident, rest = rest[:int(size)], rest[int(size):]
+    size, _, rest = rest.partition(b"\n")
+    search = rest[int(size):]
+    blob = b"cc-wj-projection 1\n" + b"%d\n" % len(ident) + ident + b"1\n{" + search
+else:
+    magic = b"cc-wj-projection 2\n"
+    lengths, _, rest = blob[len(magic):].partition(b"\n")
+    _, _, payload = rest.partition(b"\n")
+    li, ls, lq = (int(x) for x in lengths.split(b" "))
+    ident, search = payload[:li], payload[li + ls:]
+    payload = ident + b"{" + search
+    blob = magic + b"%d 1 %d\n" % (li, lq) + hashlib.sha256(payload).hexdigest().encode() + b"\n" + payload
+open(path, "wb").write(blob)
 PY
 scan 5 plain
 same "(c) a kept projection whose offset snapshot is corrupt is built again" "$(built 5)" "plain"
@@ -247,6 +261,89 @@ if [ -n "$(cd "$gen2" && find . -type f)" ] && diff -r "$gen2" "$FRESH/cache" >/
 else
   nok "(e) byte for byte"
 fi
+
+# ─── (g) only a whole, current projection is reused ──────────────────────────
+
+entry_of() { printf '%s/%s.projection' "${2:-$P}" "$(shard claude-claim "$U/t/$1.jsonl")"; }
+# The kept file is whole: magic 2, three lengths that consume it exactly, and the sha256 of the payload.
+valid() {
+  python3 - "$1" <<'PY'
+import hashlib, sys
+blob = open(sys.argv[1], "rb").read()
+magic = b"cc-wj-projection 2\n"
+assert blob.startswith(magic)
+lengths, _, rest = blob[len(magic):].partition(b"\n")
+digest, _, payload = rest.partition(b"\n")
+sizes = [int(x) for x in lengths.split(b" ")]
+assert len(sizes) == 3 and sum(sizes) == len(payload)
+assert hashlib.sha256(payload).hexdigest().encode() == digest
+print("valid")
+PY
+}
+damage() { # <entry> <truncate|flip>
+  python3 - "$1" "$2" <<'PY'
+import sys
+path, how = sys.argv[1:]
+blob = open(path, "rb").read()
+if how == "truncate":
+    blob = blob[:-8]
+else:
+    at = blob.rindex(b"tree-x")
+    blob = blob[:at] + b"tree-q" + blob[at + 6:]
+open(path, "wb").write(blob)
+PY
+}
+cp "$(entry_of plain)" "$U/plain.kept"   # each damage starts from the same whole file
+damage "$(entry_of plain)" truncate
+scan 6 plain
+same "(g) a kept projection that lost its tail is built again" "$(built 6)" "plain"
+same "(g) and answered as a fresh build answers (named)" "$(field 6 fast)" "0"
+same "(g) and the kept file is rewritten whole" "$(valid "$(entry_of plain)" 2>/dev/null)" "valid"
+cp "$U/plain.kept" "$(entry_of plain)"
+damage "$(entry_of plain)" flip
+scan 7 plain
+same "(g) a kept projection with a flipped byte in its search text is built again" "$(built 7)" "plain"
+same "(g) and answered as a fresh build answers (named)" "$(field 7 fast)" "0"
+same "(g) and the kept file is rewritten whole" "$(valid "$(entry_of plain)" 2>/dev/null)" "valid"
+# The previous format: lengths for identity and offset snapshot, search text to the end, no digest.
+gen7="$(field 7 gen)"; k7="$gen7/$(shard claude-claim "$U/t/plain.jsonl").json"
+python3 - "$k7" "$(entry_of plain)" <<'PY'
+import sys
+base, entry = sys.argv[1:]
+ident, snap, search = (open(base + s, "rb").read() for s in (".identity", "", ".search"))
+open(entry, "wb").write(b"cc-wj-projection 1\n" + b"%d\n" % len(ident) + ident + b"%d\n" % len(snap) + snap + search)
+PY
+printf 'not a projection' > "$P/1-1.projection"
+scan 8 plain
+same "(g) a kept projection of the previous format is not reused" "$(built 8)" "plain"
+same "(g) and answered as a fresh build answers (named)" "$(field 8 fast)" "0"
+same "(g) and replaced by a whole one" "$(valid "$(entry_of plain)" 2>/dev/null)" "valid"
+if [ -e "$P/1-1.projection" ]; then nok "(g) a file of unknown format is removed"; else ok "(g) a file of unknown format is removed"; fi
+# Another transcript's projection under this one's name: its identity names the other path.
+cp "$(entry_of plain)" "$(entry_of nomatch)"
+scan 9 nomatch
+same "(g) another transcript's projection under this one's name is not reused" "$(built 9)" "nomatch"
+same "(g) and the answer is this transcript's own (not named)" "$(field 9 fast)" "1"
+# The age cap: by the kept file's mtime, the time it was built; a reuse does not rewrite it.
+now_s="$(date +%s)"
+set_mtime_ns "$(entry_of plain)" "$((now_s - 6 * 86400))000000000"
+scan 10 plain
+same "(g) a kept projection younger than 7 days is reused" "$(built 10)" ""
+same "(g) and a reuse leaves its age as it was" \
+  "$(python3 -c 'import os, sys; print(int(os.stat(sys.argv[1]).st_mtime) // 86400)' "$(entry_of plain)")" "$(((now_s - 6 * 86400) / 86400))"
+set_mtime_ns "$(entry_of plain)" "$((now_s - 8 * 86400))000000000"
+scan 11 plain
+same "(g) one older than 7 days is removed and built again" "$(built 11)" "plain"
+same "(g) and answered as a fresh build answers (named)" "$(field 11 fast)" "0"
+set_mtime_ns "$(entry_of plain)" "$((now_s - 2 * 86400))000000000"
+MAXAGE=1 scan 12 plain
+same "(g) CC_WJ_TRANSCRIPT_PROJECTION_MAX_AGE_DAYS=1: a 2-day-old one is built again" "$(built 12)" "plain"
+# A symlinked projection directory: refused, its target untouched, the transcript answered as before.
+mkdir -p "$U/elsewhere-store"; chmod 755 "$U/elsewhere-store"; ln -s "$U/elsewhere-store" "$U/linked-store"
+STORE="$U/linked-store" scan 13 plain
+same "(g) a symlinked projection directory leaves its target's mode as it was" "$(mode_of "$U/elsewhere-store")" "755"
+same "(g) and is not used" "$(ls -A "$U/elsewhere-store" | wc -l | tr -d ' ')" "0"
+same "(g) and the transcript is answered as a fresh build answers" "$(built 13) $(field 13 fast)" "plain 0"
 
 # ─── (f) two janitor runs ────────────────────────────────────────────────────
 

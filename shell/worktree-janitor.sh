@@ -2462,13 +2462,23 @@ _CC_WJ_TRANSCRIPT_CACHE_GENERATION=0
 # _cc_wj_claims_fast right after it built it, when the generation's offset snapshot records the
 # file's exact device, inode, size and nanosecond mtime, and it has no .fatal or .unsafe mark;
 # the next scan copies it into its own generation only while the file still has that identity.
-# Everything else is built as before. The directory is made 0700 and each file 0600; this
-# prunes, once per run (the first session scan), every kept projection whose transcript no longer exists, and every
-# temporary file a killed writer left behind.
+# Everything else is built as before.
+#
+# A kept file is "cc-wj-projection 2", the lengths of identity, offset snapshot and search text,
+# and the sha256 of those three; it is reused only when the lengths consume it exactly and the
+# digest matches, so a file that lost its tail or a byte (it is fsynced before it replaces the
+# last one, but a crash or a disk can still damage it) is built again, never read as "does not
+# name the tree". The directory is made 0700 (a symlinked one is refused untouched) and each
+# file 0600. Once per run (the first session scan) this removes every kept file whose transcript
+# no longer exists, of another format, or older than CC_WJ_TRANSCRIPT_PROJECTION_MAX_AGE_DAYS
+# (default 7) by its mtime, which is when it was built: a reuse does not rewrite it, so an
+# unchanged transcript is built again at most once per that period. And every temporary file a
+# killed writer left behind.
 _CC_WJ_PROJECTION_PRUNE_PY='
 import os, sys, time
 store = os.fsencode(sys.argv[1])
-magic = b"cc-wj-projection 1\n"
+max_age = int(sys.argv[2])
+magic = b"cc-wj-projection 2\n"
 now = time.time()
 for name in os.listdir(store):
     entry = os.path.join(store, name)
@@ -2479,13 +2489,17 @@ for name in os.listdir(store):
             continue
         if not name.endswith(b".projection"):
             continue
+        ident = b""
         with open(entry, "rb") as handle:
-            head = handle.read(len(magic) + 16)
-            size, sep, _ = head[len(magic):].partition(b"\n")
-            ident = b""
-            if head.startswith(magic) and sep and size.isdigit() and int(size) <= 65536:
-                handle.seek(len(magic) + len(size) + 1)
-                ident = handle.read(int(size))
+            if now - os.fstat(handle.fileno()).st_mtime <= max_age:
+                head = handle.read(len(magic) + 200)
+                lengths, sep, rest = head[len(magic):].partition(b"\n")
+                digest, sep2, _ = rest.partition(b"\n")
+                sizes = lengths.split(b" ")
+                if (head.startswith(magic) and sep and sep2 and len(digest) == 64
+                        and len(sizes) == 3 and all(x.isdigit() for x in sizes) and int(sizes[0]) <= 65536):
+                    handle.seek(len(magic) + len(lengths) + 1 + 65)
+                    ident = handle.read(int(sizes[0]))
         fields = ident.split(b"\0")
         if len(fields) != 3 or not fields[1] or not os.path.exists(fields[1]):
             os.unlink(entry)
@@ -2495,9 +2509,18 @@ for name in os.listdir(store):
 _cc_wj_projection_store() { # prints the projection directory, made 0700, or nothing
   local store="${CC_WJ_TRANSCRIPT_PROJECTION_DIR:-}"
   [ -n "$store" ] || return 0
-  (umask 077; mkdir -p "$store") 2>/dev/null && chmod 700 "$store" 2>/dev/null && [ -d "$store" ] &&
-    [ ! -L "$store" ] || return 0
+  # A symlink is refused before anything is made or chmodded, so its target is never touched.
+  [ ! -L "$store" ] || return 0
+  (umask 077; mkdir -p "$store") 2>/dev/null && [ ! -L "$store" ] && [ -d "$store" ] &&
+    chmod 700 "$store" 2>/dev/null || return 0
   printf '%s' "$store"
+}
+
+_cc_wj_projection_max_age_seconds() {
+  local days="${CC_WJ_TRANSCRIPT_PROJECTION_MAX_AGE_DAYS:-7}"
+  case "$days" in ''|*[!0-9]*|0) days=7 ;; esac
+  [ "${#days}" -le 5 ] || days=7
+  printf '%s' "$((days * 86400))"
 }
 
 _cc_wj_scan_active_sessions() { # <recent-session grace hours>
@@ -2513,7 +2536,7 @@ _cc_wj_scan_active_sessions() { # <recent-session grace hours>
     # Pruned once per run: the per-tree pre-removal refresh scans are not made slower.
     [ "$_CC_WJ_TRANSCRIPT_CACHE_GENERATION" -eq 1 ] && store="$(_cc_wj_projection_store)" || store=""
     if [ -n "$store" ] && python="$(command -v python3 2>/dev/null)"; then
-      "$python" -c "$_CC_WJ_PROJECTION_PRUNE_PY" "$store" 2>/dev/null || true
+      "$python" -c "$_CC_WJ_PROJECTION_PRUNE_PY" "$store" "$(_cc_wj_projection_max_age_seconds)" 2>/dev/null || true
     fi
   fi
   _CC_WJ_ACTIVE_CLAIMS=""; _CC_WJ_ACTIVE_TRANSCRIPTS=""; _CC_WJ_ACTIVE_ERROR=""; _CC_WJ_ACTIVE_NAMES=""
@@ -2669,7 +2692,7 @@ _cc_wj_transcript_claims_path() { # <harness> <transcript> <resolved target>
 # Sets _CC_WJ_CLAIMS_FAST, one character per row of $2 with a transcript, in order.
 _CC_WJ_CLAIMS_FAST=""
 _CC_WJ_CLAIMS_FAST_PY='
-import contextlib, json, os, sys, tempfile
+import contextlib, hashlib, json, os, sys, tempfile
 cache, target, alternate = (os.fsencode(a) for a in sys.argv[1:4])
 expected = int(sys.argv[4])
 tail_query = sys.argv[5] if len(sys.argv) > 5 else ""
@@ -2760,7 +2783,7 @@ def build(code, mode, path, key):
         pass
     finally:
         sys.argv = argv
-MAGIC = b"cc-wj-projection 1\n"
+MAGIC = b"cc-wj-projection 2\n"
 def exact(snapshot, mode, path):
     # The offset snapshot was made for this very file: the generation loads its own with
     # allow_growth, so only a snapshot whose size and nanosecond mtime match the file now
@@ -2771,26 +2794,37 @@ def exact(snapshot, mode, path):
             and snap.get("mode") == os.fsdecode(mode) and snap.get("path") == os.fsdecode(path)
             and snap.get("dev") == st.st_dev and snap.get("ino") == st.st_ino
             and snap.get("size") == st.st_size and snap.get("mtime_ns") == st.st_mtime_ns)
-def put(name, payload):
+def put(name, payload, durable=False):
     fd, temporary = tempfile.mkstemp(prefix=b".projection-", dir=os.path.dirname(name))
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(payload)
+            if durable:
+                handle.flush()
+                os.fsync(handle.fileno())
         os.replace(temporary, name)
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(temporary)
+def pack(ident, snapshot, search):
+    payload = ident + snapshot + search
+    return (MAGIC + b"%d %d %d\n" % (len(ident), len(snapshot), len(search))
+            + hashlib.sha256(payload).hexdigest().encode("ascii") + b"\n" + payload)
 def unpack(blob):
+    # None unless the three lengths consume the file exactly and the digest is the payload s.
     if not blob.startswith(MAGIC):
         return None
-    rest, parts = blob[len(MAGIC):], []
-    for _ in range(2):
-        size, sep, rest = rest.partition(b"\n")
-        if not sep or not size.isdigit() or len(rest) < int(size):
-            return None
-        parts.append(rest[:int(size)])
-        rest = rest[int(size):]
-    return parts[0], parts[1], rest
+    lengths, sep, rest = blob[len(MAGIC):].partition(b"\n")
+    digest, sep2, payload = rest.partition(b"\n")
+    sizes = lengths.split(b" ")
+    if not sep or not sep2 or len(sizes) != 3 or not all(x.isdigit() for x in sizes):
+        return None
+    li, ls, lq = (int(x) for x in sizes)
+    if li + ls + lq != len(payload):
+        return None
+    if hashlib.sha256(payload).hexdigest().encode("ascii") != digest:
+        return None
+    return payload[:li], payload[li:li + ls], payload[li + ls:]
 def reuse(mode, path, key):
     # A kept projection of the same file identity, copied into this generation as the build
     # would have written it: offset snapshot, search, then identity last.
@@ -2823,7 +2857,7 @@ def keep(mode, path, key):
         ident, snapshot, search = read(base + b".identity"), read(base), read(base + b".search")
         if ident != identity(mode, path) or not exact(snapshot, mode, path):
             raise LookupError
-        put(entry, MAGIC + b"%d\n" % len(ident) + ident + b"%d\n" % len(snapshot) + snapshot + search)
+        put(entry, pack(ident, snapshot, search), durable=True)
     except (LookupError, OSError, ValueError):
         with contextlib.suppress(OSError):
             os.unlink(entry)
