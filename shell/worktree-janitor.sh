@@ -2451,8 +2451,57 @@ UNKNOWN_ERRORS
 _CC_WJ_TRANSCRIPT_CACHE_ROOT=""
 _CC_WJ_TRANSCRIPT_CACHE_GENERATION=0
 
+# Projections kept across session scans (stima-api#13464), opt-in: CC_WJ_TRANSCRIPT_PROJECTION_DIR.
+# Each session scan starts an empty cache generation, for two reasons. A generation's offset
+# snapshot is loaded with allow_growth (_CC_WJ_TAIL_QUERY_PY, load_snapshot(cache_path, ...)), so
+# within one scan a transcript that grew keeps the ranges of its first read, and its rewritten
+# .identity then names the later file; a generation that outlived its scan would answer a later
+# scan from an earlier transcript. And a projection holds normalized tool-input text, which the
+# design keeps private to the run (removed at exit and on signals; the persistent offset index
+# holds byte ranges only). So a projection is kept only as one file per transcript, written by
+# _cc_wj_claims_fast right after it built it, when the generation's offset snapshot records the
+# file's exact device, inode, size and nanosecond mtime, and it has no .fatal or .unsafe mark;
+# the next scan copies it into its own generation only while the file still has that identity.
+# Everything else is built as before. The directory is made 0700 and each file 0600; this
+# prunes, once per run (the first session scan), every kept projection whose transcript no longer exists, and every
+# temporary file a killed writer left behind.
+_CC_WJ_PROJECTION_PRUNE_PY='
+import os, sys, time
+store = os.fsencode(sys.argv[1])
+magic = b"cc-wj-projection 1\n"
+now = time.time()
+for name in os.listdir(store):
+    entry = os.path.join(store, name)
+    try:
+        if name.startswith(b".projection-"):
+            if now - os.lstat(entry).st_mtime > 600:
+                os.unlink(entry)
+            continue
+        if not name.endswith(b".projection"):
+            continue
+        with open(entry, "rb") as handle:
+            head = handle.read(len(magic) + 16)
+            size, sep, _ = head[len(magic):].partition(b"\n")
+            ident = b""
+            if head.startswith(magic) and sep and size.isdigit() and int(size) <= 65536:
+                handle.seek(len(magic) + len(size) + 1)
+                ident = handle.read(int(size))
+        fields = ident.split(b"\0")
+        if len(fields) != 3 or not fields[1] or not os.path.exists(fields[1]):
+            os.unlink(entry)
+    except OSError:
+        pass
+'
+_cc_wj_projection_store() { # prints the projection directory, made 0700, or nothing
+  local store="${CC_WJ_TRANSCRIPT_PROJECTION_DIR:-}"
+  [ -n "$store" ] || return 0
+  (umask 077; mkdir -p "$store") 2>/dev/null && chmod 700 "$store" 2>/dev/null && [ -d "$store" ] &&
+    [ ! -L "$store" ] || return 0
+  printf '%s' "$store"
+}
+
 _cc_wj_scan_active_sessions() { # <recent-session grace hours>
-  local grace="${1:-0}"
+  local grace="${1:-0}" store python
   _CC_WJ_ACTIVE_GRACE_HOURS="$grace"
   if [ -n "$_CC_WJ_TRANSCRIPT_CACHE_ROOT" ]; then
     _CC_WJ_TRANSCRIPT_CACHE_GENERATION=$((_CC_WJ_TRANSCRIPT_CACHE_GENERATION + 1))
@@ -2461,6 +2510,11 @@ _cc_wj_scan_active_sessions() { # <recent-session grace hours>
       _CC_WJ_ACTIVE_ERROR="a transcript evidence snapshot could not be created"
       return 1
     }
+    # Pruned once per run: the per-tree pre-removal refresh scans are not made slower.
+    [ "$_CC_WJ_TRANSCRIPT_CACHE_GENERATION" -eq 1 ] && store="$(_cc_wj_projection_store)" || store=""
+    if [ -n "$store" ] && python="$(command -v python3 2>/dev/null)"; then
+      "$python" -c "$_CC_WJ_PROJECTION_PRUNE_PY" "$store" 2>/dev/null || true
+    fi
   fi
   _CC_WJ_ACTIVE_CLAIMS=""; _CC_WJ_ACTIVE_TRANSCRIPTS=""; _CC_WJ_ACTIVE_ERROR=""; _CC_WJ_ACTIVE_NAMES=""
   _CC_WJ_RECENT_CLAIMS=""; _CC_WJ_RECENT_TRANSCRIPTS=""; _CC_WJ_RECENT_REASON=""
@@ -2606,14 +2660,21 @@ _cc_wj_transcript_claims_path() { # <harness> <transcript> <resolved target>
 # settle (a .fatal or .unsafe projection, an exit before .identity was written) stays ?, and so
 # does every other ? above, which is never built here: a changed transcript, a missing or
 # unreadable one, a duplicate, an unknown harness.
+#
+# That build still ran for every transcript in every session scan: 6 of 58 sweeps from
+# 2026-12-20T10:20Z spent 168-342 s in `claims`, 77-115 s of it on one tree (stima-api#13464).
+# With CC_WJ_TRANSCRIPT_PROJECTION_DIR set, a missing projection is first copied from the one
+# kept for the same file identity (see _cc_wj_projection_store), and a projection built here is
+# kept when it may be; what decides both is above _CC_WJ_PROJECTION_PRUNE_PY.
 # Sets _CC_WJ_CLAIMS_FAST, one character per row of $2 with a transcript, in order.
 _CC_WJ_CLAIMS_FAST=""
 _CC_WJ_CLAIMS_FAST_PY='
-import contextlib, os, sys
+import contextlib, json, os, sys, tempfile
 cache, target, alternate = (os.fsencode(a) for a in sys.argv[1:4])
 expected = int(sys.argv[4])
 tail_query = sys.argv[5] if len(sys.argv) > 5 else ""
 index = os.fsencode(sys.argv[6]) if len(sys.argv) > 6 else b""
+store = os.fsencode(sys.argv[7]) if len(sys.argv) > 7 else b""
 trace = os.environ.get("CC_WJ_TRANSCRIPT_QUERY_TRACE", "")
 rows = sys.stdin.buffer.read().split(b"\n")
 if rows and rows[-1] == b"":
@@ -2699,17 +2760,91 @@ def build(code, mode, path, key):
         pass
     finally:
         sys.argv = argv
+MAGIC = b"cc-wj-projection 1\n"
+def exact(snapshot, mode, path):
+    # The offset snapshot was made for this very file: the generation loads its own with
+    # allow_growth, so only a snapshot whose size and nanosecond mtime match the file now
+    # describes the bytes the projection was built from.
+    snap = json.loads(snapshot)
+    st = os.stat(path)
+    return (isinstance(snap, dict) and snap.get("schema") == 2
+            and snap.get("mode") == os.fsdecode(mode) and snap.get("path") == os.fsdecode(path)
+            and snap.get("dev") == st.st_dev and snap.get("ino") == st.st_ino
+            and snap.get("size") == st.st_size and snap.get("mtime_ns") == st.st_mtime_ns)
+def put(name, payload):
+    fd, temporary = tempfile.mkstemp(prefix=b".projection-", dir=os.path.dirname(name))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+        os.replace(temporary, name)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary)
+def unpack(blob):
+    if not blob.startswith(MAGIC):
+        return None
+    rest, parts = blob[len(MAGIC):], []
+    for _ in range(2):
+        size, sep, rest = rest.partition(b"\n")
+        if not sep or not size.isdigit() or len(rest) < int(size):
+            return None
+        parts.append(rest[:int(size)])
+        rest = rest[int(size):]
+    return parts[0], parts[1], rest
+def reuse(mode, path, key):
+    # A kept projection of the same file identity, copied into this generation as the build
+    # would have written it: offset snapshot, search, then identity last.
+    # Any error is "nothing kept": the transcript is built as before.
+    if not store:
+        return False
+    try:
+        parts = unpack(read(os.path.join(store, key + b".projection")))
+        if parts is None:
+            return False
+        ident, snapshot, search = parts
+        if ident != identity(mode, path) or not exact(snapshot, mode, path):
+            return False
+        base = os.path.join(cache, key + b".json")
+        put(base, snapshot)
+        put(base + b".search", search)
+        put(base + b".identity", ident)
+        return True
+    except Exception:
+        return False
+def keep(mode, path, key):
+    # Only a projection this generation just built, of a file still exactly as its offset
+    # snapshot recorded it, and settled (no .fatal, no .unsafe), outlives the scan. Anything
+    # else removes what was kept for this shard.
+    entry = os.path.join(store, key + b".projection")
+    base = os.path.join(cache, key + b".json")
+    try:
+        if os.path.lexists(base + b".fatal") or os.path.lexists(base + b".unsafe"):
+            raise LookupError
+        ident, snapshot, search = read(base + b".identity"), read(base), read(base + b".search")
+        if ident != identity(mode, path) or not exact(snapshot, mode, path):
+            raise LookupError
+        put(entry, MAGIC + b"%d\n" % len(ident) + ident + b"%d\n" % len(snapshot) + snapshot + search)
+    except (LookupError, OSError, ValueError):
+        with contextlib.suppress(OSError):
+            os.unlink(entry)
 code = None
-if tail_query:
+if tail_query or store:
     for mode, path, key in entries:
         try:
             if not missing(mode, path, key):
+                continue
+            if reuse(mode, path, key):
+                continue
+            if not tail_query:
                 continue
             if code is None:
                 code = compile(tail_query, "<transcript-tail-query>", "exec")
         except Exception:
             continue
         build(code, mode, path, key)
+        if store:
+            with contextlib.suppress(Exception):
+                keep(mode, path, key)
 out = []
 for mode, path, key in entries:
     try:
@@ -2719,7 +2854,7 @@ for mode, path, key in entries:
 sys.stdout.write("".join(out))
 '
 _cc_wj_claims_fast() { # <active|recent> <transcript list> <resolved target>
-  local kind="$1" list="$2" wt="$3" alt python out rows="" n=0 index harness sid transcript activity claim_state
+  local kind="$1" list="$2" wt="$3" alt python out rows="" n=0 index store harness sid transcript activity claim_state
   _CC_WJ_CLAIMS_FAST=""
   [ -n "$list" ] && [ -n "${CC_WJ_TRANSCRIPT_CACHE_DIR:-}" ] && [ -d "$CC_WJ_TRANSCRIPT_CACHE_DIR" ] || return 0
   python="$(command -v python3 2>/dev/null)" || return 0
@@ -2743,8 +2878,9 @@ _cc_wj_claims_fast() { # <active|recent> <transcript list> <resolved target>
     mkdir -p "$index" 2>/dev/null || index=""
     [ -z "$index" ] || chmod 700 "$index" 2>/dev/null || true
   fi
+  store="$(_cc_wj_projection_store)"
   out="$("$python" -c "$_CC_WJ_CLAIMS_FAST_PY" "$CC_WJ_TRANSCRIPT_CACHE_DIR" "$wt" "$alt" "$n" \
-    "$_CC_WJ_TAIL_QUERY_PY" "$index" <<< "${rows%$'\n'}" 2>/dev/null)" ||
+    "$_CC_WJ_TAIL_QUERY_PY" "$index" "$store" <<< "${rows%$'\n'}" 2>/dev/null)" ||
     return 0
   [ "${#out}" -eq "$n" ] || return 0
   case "$out" in *[!01?]*) return 0 ;; esac

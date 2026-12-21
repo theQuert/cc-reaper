@@ -1,0 +1,306 @@
+#!/usr/bin/env bash
+# worktree-janitor: a projection whose transcript has not changed is reused by the next session scan
+# (stima-api#13464). Every session scan starts an empty projection cache generation, so the first tree to
+# reach the structured question built a projection for every transcript (about 720) on every scan: 6 of 58
+# sweeps from 2026-12-20T10:20Z spent 168-342 s in `claims`, one tree carrying 77-115 s of it. With
+# CC_WJ_TRANSCRIPT_PROJECTION_DIR set, a projection built from a transcript's exact file identity is kept
+# there and copied into the next scan's generation instead of being built again.
+#   (a) Two scans over unchanged transcripts: the second builds no projection and answers the same.
+#   (b) A transcript that grew, or whose mtime alone changed, or that was rewritten in place within the same
+#       second at the same size, is built again and its new content is what the second scan answers.
+#   (c) A .fatal or .unsafe projection is never kept, so the next scan answers ? and the full check fails
+#       closed as before. A projection built from a generation offset snapshot that the transcript has
+#       outgrown (one loaded with allow_growth) is never kept either.
+#   (d) The projection of a transcript that was deleted is removed at the next scan; the directory is 0700.
+#   (e) A reused projection is byte for byte the one a fresh build of the same transcript makes.
+#   (f) Two janitor report runs: the second parses no transcript and classifies the trees the same; a claim
+#       added between runs is seen by the next one.
+# TAP-style; set WJ_SCRIPT to test another copy of the janitor.
+set -uo pipefail
+export CC_WJ_INSTABOX_RUNNER=/nonexistent/instabox_task_runner.py  # the real runner reaps real VMs (stima-api#8631)
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+WJ="${WJ_SCRIPT:-$ROOT_DIR/shell/worktree-janitor.sh}"
+failures=0
+ok() { printf 'ok - %s\n' "$1"; }
+nok() { printf 'not ok - %s\n' "$1"; failures=$((failures + 1)); }
+same() { if [ "$2" = "$3" ]; then ok "$1"; else nok "$1 (got '$2', want '$3')"; fi; }
+
+T="$(cd "$(mktemp -d)" && pwd -P)"
+PIDS=""
+cleanup() { local p; for p in $PIDS; do kill "$p" 2>/dev/null; done; [ -n "${WJ_KEEP_TMP:-}" ] || rm -rf "$T"; }
+trap cleanup EXIT
+[ -z "${WJ_KEEP_TMP:-}" ] || echo "# kept: $T"
+export HOME="$T/home"; mkdir -p "$HOME"
+export GIT_CONFIG_NOSYSTEM=1
+unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
+REAL_GIT="$(command -v git)"
+G() { "$REAL_GIT" -c user.name=Fixture -c user.email=fixture@example.com "$@"; }
+
+STUBS="$T/stubs"; mkdir -p "$STUBS"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$STUBS/osascript"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$STUBS/pgrep"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$STUBS/gh"
+cat > "$STUBS/lsof" <<'STUB'
+#!/usr/bin/env bash
+case " $* " in
+  *" +D "*|*" -p "*) exit 1 ;;
+  *" -d cwd "*) printf 'p1\nn/\n' ;;
+  *) printf 'p1\nn/dev/null\n' ;;
+esac
+exit 0
+STUB
+chmod +x "$STUBS"/*
+
+export CC_WJ_CONFIG="$T/no-config" CC_WJ_ROOT="$T/no-root"
+export CC_WJ_NOTIFY_MIN_GB=0 CC_WJ_COOLDOWN_SECS=0 CC_WJ_IDLE_HOURS=0 CC_WJ_PRESSURE_FREE_GB=off
+export CC_WJ_SESSION_GRACE_HOURS=24 CC_WJ_RECHECK_FRESH_SECONDS=600
+export CC_WJ_CODEX_STATE_DB="$T/no-codex.sqlite" CC_WJ_CODEX_SESSIONS="$T/no-codex-sessions"
+export CC_WJ_ARCHIVE_DIR="$T/no-archive" CC_WJ_RECLAIM_PUSHED=0
+export CC_WJ_LAUNCHAGENTS_DIRS="$T/no-launchagents" CC_WJ_LAUNCHD_DIRS="$T/no-launchd" CC_WJ_SPOTCHECK_LOG="$T/spot.log"
+export CC_WJ_GROWTH_TARGETS="$T/no-targets" CC_WJ_GROWTH_SAMPLES="$T/no-samples" CC_WJ_ORDER=path
+export CC_WJ_CODEX_LOCKS="$T/codex-locks"; mkdir -p "$CC_WJ_CODEX_LOCKS"
+export CC_WJ_TRANSCRIPT_RETRY_SECONDS=0
+unset CC_WJ_NEW_RULES_MODE CC_WJ_SWEEP_BUDGET_SECONDS CC_WJ_SLOW_TREE_SECS CC_DJ_STATE_DIR CC_DJ_GROWTH_TARGETS
+unset CC_WJ_LSOF_TIMEOUT_SECONDS CC_WJ_INBOUND_RESCAN_SECS CC_WJ_TRANSCRIPT_INDEX_DIR CC_WJ_TRANSCRIPT_CACHE_DIR
+unset CODEX_THREAD_ID CLAUDE_CODE_SESSION_ID CC_WJ_TRANSCRIPT_QUERY_TRACE CC_WJ_TRANSCRIPT_PROJECTION_DIR
+
+user_line() { printf '{"type":"user","cwd":"%s","message":{"role":"user","content":"go on"}}\n' "$1"; }
+tool_line() {
+  printf '{"type":"assistant","cwd":"%s","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{"command":"ls %s"}}]}}\n' "$1" "$2"
+}
+count() { if [ -f "$1" ]; then wc -l < "$1" | tr -d ' '; else echo 0; fi; }
+mode_of() { stat -f '%Lp' "$1" 2>/dev/null || stat -c '%a' "$1" 2>/dev/null; }
+shard() { printf '%s\t%s' "$1" "$2" | cksum | awk '{ print $1 "-" $2 }'; }
+set_mtime_ns() { python3 -c 'import os, sys; os.utime(sys.argv[1], ns=(int(sys.argv[2]), int(sys.argv[2])))' "$1" "$2"; }
+
+# ─── units: one process per session scan, each with its own generation root ──
+
+U="$T/unit"; mkdir -p "$U/t" "$U/none/sessions" "$U/none/projects"
+P="$U/store"; IDX="$U/index"
+tgt="$U/tree-x"; other="$U/tree-y"; mkdir -p "$tgt" "$other"
+{ user_line /; tool_line / "$tgt"; } > "$U/t/plain.jsonl"
+{ user_line /; tool_line / /elsewhere; } > "$U/t/nomatch.jsonl"
+{ user_line /; tool_line / /elsewhere; } > "$U/t/grows.jsonl"
+{ user_line /; tool_line / /elsewhere; } > "$U/t/touched.jsonl"
+{ user_line /; tool_line / "$other"; } > "$U/t/inplace.jsonl"
+{ user_line /; tool_line / /elsewhere; } > "$U/t/gone.jsonl"
+{ user_line /; tool_line / "$tgt" | sed 's/]}}$//'; } > "$U/t/fatal.jsonl"
+{ user_line /; printf '{"type":"progress","note":"%s"\n' "$tgt"; } > "$U/t/unsafe.jsonl"
+NAMES="plain nomatch grows touched inplace gone fatal unsafe"
+base_s="$(($(date +%s) - 3600))"
+set_mtime_ns "$U/t/inplace.jsonl" "${base_s}000000100"
+set_mtime_ns "$U/t/touched.jsonl" "${base_s}000000000"
+
+cat > "$U/scan.sh" <<'UNIT'
+# <janitor> <unit dir> <target> <generation root> <names...>: one session scan, then the one pass.
+source "$1"; U="$2"; tgt="$(_cc_wj_realpath "$3")"; root="$4"; shift 4
+export CC_WJ_CLAUDE_SESSIONS="$U/none/sessions" CC_WJ_CLAUDE_PROJECTS="$U/none/projects"
+_CC_WJ_TRANSCRIPT_CACHE_ROOT="$root"; _CC_WJ_TRANSCRIPT_CACHE_GENERATION=0
+_cc_wj_scan_active_sessions 24 || { echo "scan=failed"; exit 1; }
+printf 'gen=%s\n' "$CC_WJ_TRANSCRIPT_CACHE_DIR"
+list=""
+for k in "$@"; do list="$list${list:+$'\n'}Claude"$'\t'"sid"$'\t'"$U/t/$k.jsonl"; done
+_cc_wj_claims_fast recent "$list" "$tgt"; printf 'fast=%s\n' "$_CC_WJ_CLAIMS_FAST"
+# The builds of the one pass; the full checks below trace their own parses.
+cp "$CC_WJ_TRANSCRIPT_QUERY_TRACE" "$CC_WJ_TRANSCRIPT_QUERY_TRACE.fast"
+for k in fatal unsafe; do
+  case " $* " in *" $k "*) _cc_wj_transcript_claims_path Claude "$U/t/$k.jsonl" "$tgt"; printf '%s=%s\n' "$k" "$?" ;; esac
+done
+UNIT
+# <n> <names...>: scan n with the persistent store; the output is $U/scan-<n>.out, the trace $U/scan-<n>.trace.
+scan() {
+  local n="$1"; shift
+  : > "$U/scan-$n.trace"
+  CC_WJ_TRANSCRIPT_PROJECTION_DIR="$P" CC_WJ_TRANSCRIPT_INDEX_DIR="$IDX" \
+    CC_WJ_TRANSCRIPT_QUERY_TRACE="$U/scan-$n.trace" \
+    bash "$U/scan.sh" "$WJ" "$U" "$tgt" "$U/run-$n" "$@" > "$U/scan-$n.out" 2>&1
+}
+field() { sed -n "s/^$2=//p" "$U/scan-$1.out"; }
+built() { awk -F '\t' '{ n = split($2, p, "/"); sub(/\.jsonl$/, "", p[n]); printf "%s%s", (c++ ? " " : ""), p[n] } END { print "" }' "$U/scan-$1.trace.fast"; }
+
+# shellcheck disable=SC2086
+scan 1 $NAMES
+# Positions: plain nomatch grows touched inplace gone fatal unsafe.
+same "scan 1 answers from fresh projections: named 0, not named 1, .fatal and .unsafe ?" "$(field 1 fast)" "011111??"
+same "scan 1 builds every projection" "$(built 1)" "$NAMES"
+
+# ─── (a) unchanged transcripts are not built again ───────────────────────────
+
+scan 2 plain nomatch
+same "(a) a second scan over unchanged transcripts builds no projection" "$(count "$U/scan-2.trace.fast")" 0
+same "(a) and answers as the first" "$(field 2 fast)" "01"
+
+# ─── (b) a changed transcript is built again and its new content answers ─────
+
+tool_line / "$tgt/src" >> "$U/t/grows.jsonl"
+set_mtime_ns "$U/t/touched.jsonl" "$((base_s + 7))000000000"
+python3 - "$U/t/inplace.jsonl" "$other" "$tgt" <<'PY'
+import sys
+path, old, new = sys.argv[1:]
+data = open(path, "rb").read()
+assert len(old) == len(new) and old.encode() in data
+with open(path, "r+b") as handle:
+    handle.write(data.replace(old.encode(), new.encode()))
+PY
+set_mtime_ns "$U/t/inplace.jsonl" "${base_s}000000200"
+rm -f "$U/t/gone.jsonl"
+# What a killed writer leaves: an old temporary file goes at the next scan, a fresh one may be a live write.
+printf 'partial' > "$P/.projection-old"; set_mtime_ns "$P/.projection-old" "${base_s}000000000"
+printf 'partial' > "$P/.projection-new"
+# shellcheck disable=SC2086
+scan 3 $NAMES
+same "(b) only the grown, touched and rewritten transcripts, the deleted one never, and the never-kept .fatal and .unsafe are built" \
+  "$(built 3)" "grows touched inplace fatal unsafe"
+# Positions: plain nomatch grows touched inplace gone.
+same "(b) answers after the change: grown names the tree, touched does not, rewritten in place names it, deleted ?" \
+  "$(field 3 fast | cut -c1-6)" "01010?"
+
+# ─── (c) what may not be kept ────────────────────────────────────────────────
+
+same "(c) .fatal and .unsafe stay ? in a later scan" "$(field 3 fast | cut -c7-8)" "??"
+same "(c) the malformed tool record naming the tree still fails closed in the full check" "$(field 3 fatal)" "2"
+same "(c) the malformed record carrying the tree's path still fails closed in the full check" "$(field 3 unsafe)" "2"
+kept_bad=""
+for k in fatal unsafe; do
+  [ -e "$P/$(shard claude-claim "$U/t/$k.jsonl").projection" ] && kept_bad="$kept_bad $k"
+done
+same "(c) no projection of a .fatal or .unsafe transcript is kept" "$kept_bad" ""
+# A generation offset snapshot is loaded with allow_growth: ranges from an earlier size of a transcript
+# that has grown since. A projection built from it describes the earlier transcript under the later
+# identity and must not outlive its scan.
+{ user_line /; tool_line / /elsewhere; } > "$U/t/stale.jsonl"
+cat > "$U/stale.sh" <<'UNIT'
+source "$1"; U="$2"; tgt="$(_cc_wj_realpath "$3")"
+export CC_WJ_CLAUDE_SESSIONS="$U/none/sessions" CC_WJ_CLAUDE_PROJECTS="$U/none/projects"
+_CC_WJ_TRANSCRIPT_CACHE_ROOT="$U/run-stale"; _CC_WJ_TRANSCRIPT_CACHE_GENERATION=0
+_cc_wj_scan_active_sessions 24 || exit 1
+_cc_wj_transcript_claims_path Claude "$U/t/stale.jsonl" "$tgt"
+key="$(printf 'claude-claim\t%s' "$U/t/stale.jsonl" | cksum | awk '{ print $1 "-" $2 }')"
+# A build that stopped after its offset snapshot: the projection files are gone, the snapshot stays.
+rm -f "$CC_WJ_TRANSCRIPT_CACHE_DIR/$key.json.search" "$CC_WJ_TRANSCRIPT_CACHE_DIR/$key.json.identity"
+printf '%s\n' "{\"type\":\"user\",\"cwd\":\"/\",\"message\":{\"role\":\"user\",\"content\":\"next\"}}" >> "$U/t/stale.jsonl"
+printf '%s\n' "{\"type\":\"assistant\",\"cwd\":\"/\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"ls $tgt\"}}]}}" >> "$U/t/stale.jsonl"
+_cc_wj_claims_fast recent "Claude"$'\t'"sid"$'\t'"$U/t/stale.jsonl" "$tgt"; printf 'fast=%s\n' "$_CC_WJ_CLAIMS_FAST"
+UNIT
+CC_WJ_TRANSCRIPT_PROJECTION_DIR="$P" CC_WJ_TRANSCRIPT_INDEX_DIR="$IDX" \
+  bash "$U/stale.sh" "$WJ" "$U" "$tgt" > "$U/stale.out" 2>&1
+same "(c) within its scan the outgrown snapshot answers as before (the generation's own semantics)" \
+  "$(sed -n 's/^fast=//p' "$U/stale.out")" "1"
+if [ -e "$P/$(shard claude-claim "$U/t/stale.jsonl").projection" ]; then
+  nok "(c) a projection built from an outgrown offset snapshot is not kept"
+else
+  ok "(c) a projection built from an outgrown offset snapshot is not kept"
+fi
+scan 4 stale
+same "(c) so the next scan builds it again" "$(built 4)" "stale"
+same "(c) and sees the claim the outgrown snapshot missed" "$(field 4 fast)" "0"
+
+# A kept projection that cannot be read as one (its offset snapshot is not JSON) is neither answered
+# from nor left in the way: the transcript is built as if nothing was kept.
+python3 - "$P/$(shard claude-claim "$U/t/plain.jsonl").projection" <<'PY'
+import sys
+path = sys.argv[1]
+blob = open(path, "rb").read()
+magic = b"cc-wj-projection 1\n"
+rest = blob[len(magic):]
+size, _, rest = rest.partition(b"\n")
+ident, rest = rest[:int(size)], rest[int(size):]
+size, _, rest = rest.partition(b"\n")
+search = rest[int(size):]
+open(path, "wb").write(magic + b"%d\n" % len(ident) + ident + b"1\n{" + search)
+PY
+scan 5 plain
+same "(c) a kept projection whose offset snapshot is corrupt is built again" "$(built 5)" "plain"
+same "(c) and answered from that build" "$(field 5 fast)" "0"
+
+# ─── (d) bounded and private ─────────────────────────────────────────────────
+
+if [ -e "$P/$(shard claude-claim "$U/t/gone.jsonl").projection" ]; then
+  nok "(d) the projection of a deleted transcript is removed at the next scan"
+else
+  ok "(d) the projection of a deleted transcript is removed at the next scan"
+fi
+same "(d) the projections of the transcripts that remain are kept" \
+  "$(for k in plain nomatch grows touched inplace; do [ -e "$P/$(shard claude-claim "$U/t/$k.jsonl").projection" ] && printf '%s ' "$k"; done)" \
+  "plain nomatch grows touched inplace "
+same "(d) a killed writer's old temporary file is removed, a fresh one is left" \
+  "$(cd "$P" && ls -A | grep '^\.projection-' | tr '\n' ' ')" ".projection-new "
+same "(d) the projection directory is 0700" "$(mode_of "$P")" "700"
+same "(d) each kept projection is 0600" \
+  "$(for f in "$P"/*.projection; do mode_of "$f"; done | sort -u | tr '\n' ' ')" "600 "
+
+# ─── (e) a reused projection is what a fresh build makes ─────────────────────
+
+gen2="$(field 2 gen)"
+FRESH="$U/fresh"; mkdir -p "$FRESH/cache"
+cat > "$U/fresh.sh" <<'UNIT'
+source "$1"; U="$2"; tgt="$(_cc_wj_realpath "$3")"
+_cc_wj_claims_fast recent "Claude"$'\t'"sid"$'\t'"$U/t/plain.jsonl"$'\n'"Claude"$'\t'"sid"$'\t'"$U/t/nomatch.jsonl" "$tgt"
+UNIT
+CC_WJ_TRANSCRIPT_CACHE_DIR="$FRESH/cache" CC_WJ_TRANSCRIPT_INDEX_DIR="$FRESH/index" \
+  bash "$U/fresh.sh" "$WJ" "$U" "$tgt" >/dev/null 2>&1
+same "(e) the reused generation holds the same projection files as a fresh build" \
+  "$(cd "$gen2" && find . -type f | sort | tr '\n' ' ')" "$(cd "$FRESH/cache" && find . -type f | sort | tr '\n' ' ')"
+if [ -n "$(cd "$gen2" && find . -type f)" ] && diff -r "$gen2" "$FRESH/cache" >/dev/null; then
+  ok "(e) byte for byte"
+else
+  nok "(e) byte for byte"
+fi
+
+# ─── (f) two janitor runs ────────────────────────────────────────────────────
+
+RECENT=6
+fixture() {
+  local r="$T/$1" k sid pid i
+  mkdir -p "$r/wts" "$r/sessions" "$r/projects/p"
+  G init -q --bare "$r/origin.git" -b main
+  G clone -q "$r/origin.git" "$r/primary" 2>/dev/null
+  echo init > "$r/primary/README.md"
+  G -C "$r/primary" add README.md
+  G -C "$r/primary" commit -qm init
+  G -C "$r/primary" push -q origin main
+  for k in a b c; do G -C "$r/primary" worktree add -q -b "$k" "$r/wts/wt-$k" main; done
+  sid="11111111-2222-4333-8444-555555555555"
+  pid="$(python3 -c 'import time; time.sleep(300)' "$sid" </dev/null >/dev/null 2>&1 & echo $!)"
+  PIDS="$PIDS $pid"
+  printf '{"pid":%s,"sessionId":"%s","cwd":"%s"}\n' "$pid" "$sid" "$r/primary" > "$r/sessions/$pid.json"
+  { user_line "$r/primary"; tool_line "$r/primary" /usr; } > "$r/projects/p/$sid.jsonl"
+  { user_line "$r/primary"; tool_line "$r/primary" "$r/wts/wt-a/src"; } > "$r/projects/p/30000000-2222-4333-8444-555555555555.jsonl"
+  for i in $(seq 1 $((RECENT - 1))); do
+    { user_line "$r/primary"; tool_line "$r/primary" "/elsewhere/$i"; } > "$r/projects/p/$(printf '4%07d' "$i")-2222-4333-8444-555555555555.jsonl"
+  done
+}
+run() {
+  local c="$1" r="$T/sweep"
+  export CC_WJ_TRANSCRIPT_QUERY_TRACE="$T/$c.query"; : > "$CC_WJ_TRANSCRIPT_QUERY_TRACE"
+  CC_WJ_LOG="$T/$c.log" CC_WJ_STATE_DIR="$T/sweep.state" CC_WJ_TRANSCRIPT_PROJECTION_DIR="$T/sweep.projections" \
+    CC_WJ_CLAUDE_SESSIONS="$r/sessions" CC_WJ_CLAUDE_PROJECTS="$r/projects" \
+    PATH="$STUBS:$PATH" bash "$WJ" --repo "$r/primary" > "$T/$c.out" 2>&1
+  echo "rc=$?" >> "$T/$c.out"
+  unset CC_WJ_TRANSCRIPT_QUERY_TRACE
+}
+classes() {
+  awk '
+    /^  WORKTREE  / { cur = $2; sub(/.*\/wts\//, "", cur) }
+    /classification: / { c = $0; sub(/.*classification: /, "", c); printf "%s=%s ", cur, c }
+  ' "$T/$1.out"
+}
+parses() { grep -c -- '-claim' "$1" | tr -d ' '; }
+
+fixture sweep
+run first
+run second
+same "(f) the first run keeps wt-a by its tool call and finds wt-b, wt-c removable" \
+  "$(classes first)" "wt-a=KEEP(recent-session) wt-b=REMOVABLE wt-c=REMOVABLE "
+same "(f) the first run parses every transcript" "$(parses "$T/first.query")" $((RECENT + 1))
+same "(f) the second run over unchanged transcripts parses none" "$(parses "$T/second.query")" 0
+same "(f) and classifies the trees the same" "$(classes second)" "$(classes first)"
+tool_line "$T/sweep/primary" "$T/sweep/wts/wt-b" >> "$T/sweep/projects/p/40000001-2222-4333-8444-555555555555.jsonl"
+run third
+same "(f) a claim added between runs is seen by the next run" \
+  "$(classes third)" "wt-a=KEEP(recent-session) wt-b=KEEP(recent-session) wt-c=REMOVABLE "
+same "(f) which parses only the changed transcript" "$(parses "$T/third.query")" 1
+
+if [ "$failures" -eq 0 ]; then echo "# all passed"; exit 0; fi
+echo "# $failures failed"; exit 1
