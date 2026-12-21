@@ -593,11 +593,26 @@ all other live Claude and Codex claims remain vetoes.
 
 Within one activity snapshot, each transcript's current-two-user-turn window is indexed
 once as byte ranges and reused across candidate worktrees. The first query also materializes
-normalized structured-tool input into a private, ephemeral search projection, so later
+normalized structured-tool input into a private search projection, so later
 candidates do not start another interpreter for the same transcript. Malformed relevant
 records bypass that fast path and retain exact fail-closed parsing. The persistent index
-contains only file identity and byte ranges; the temporary projection is discarded with the
-run, including when a scheduled sweep is interrupted. Filesystem bytes outside UTF-8 are
+contains only file identity and byte ranges; the run's own projection directory is discarded
+with the run, including when a scheduled sweep is interrupted.
+
+A scheduled sweep also keeps each settled projection (no malformed or unsafe relevant record)
+for the next sweep in `~/.cc-reaper/state/transcript-projection`, a 0700 directory of 0600
+files. Unlike the offset index it holds normalized tool-call input, the same text the transcript
+itself keeps at rest with the same owner and mode; in exchange the first candidate of a sweep no
+longer decodes every transcript again (stima-api#13464: the session scan of a removal phase ran over 120 s in 6 of 58 phases).
+A kept projection is reused only when the transcript's path, device, inode, size, and nanosecond
+modification time are unchanged and the whole file's digest, bound to the code that built it,
+matches; anything else is built again and replaced, never read as "does not name the tree". A
+run's first session scan removes kept projections whose transcript is gone, that are older than
+`CC_WJ_TRANSCRIPT_PROJECTION_MAX_AGE_DAYS` (default 7), or that are of another format.
+`CC_WJ_TRANSCRIPT_PROJECTION_DIR=` (set empty) in the installed config or the environment turns
+this off.
+
+Filesystem bytes outside UTF-8 are
 round-tripped rather than rewritten. The destructive recheck starts a fresh snapshot, so this avoids repeated decoding
 without weakening the final race gate.
 

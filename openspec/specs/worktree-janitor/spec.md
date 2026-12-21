@@ -408,7 +408,7 @@ unmappable verified-live claim SHALL make the destructive run fail closed.
 - **AND** malformed relevant evidence still uses the exact parser and fails closed
 - **AND** non-UTF-8 filesystem path bytes round-trip through normalized evidence
 - **AND** cache-key collisions and projection lookup failures cannot answer no-claim
-- **AND** normal completion or an interrupt removes the private projection directory
+- **AND** normal completion or an interrupt removes the run's private projection directory
 - **AND** interruption restores and runs the invoking Bash caller's existing signal and exit cleanup
 - **AND** a later start removes a private projection directory whose owner was force-killed
 - **AND** early-return and sourced/background invocations still recover dead-owner projections
@@ -424,6 +424,32 @@ unmappable verified-live claim SHALL make the destructive run fail closed.
 - **WHEN** the task running the janitor names a target in its own structured tool call
 - **THEN** that self-reference does not claim the target
 - **AND** the task's verified cwd still protects its actual checkout
+
+### Requirement: A settled transcript projection is kept across scheduled sweeps
+A scheduled sweep MAY keep a projection it built whose transcript has no malformed or unsafe
+relevant record, and SHALL keep no other, in `CC_WJ_TRANSCRIPT_PROJECTION_DIR` (default
+`~/.cc-reaper/state/transcript-projection`), a directory made 0700 holding 0600 files, and a later
+sweep SHALL reuse one only when the transcript is unchanged and the kept file is whole and was built
+by the same code. The kept text is the tool-call input the transcript itself holds at rest, with the
+same owner and mode; rebuilding every projection put the session scan of a removal phase over 120 s
+in 6 of 58 phases (stima-api#13464). `CC_WJ_TRANSCRIPT_PROJECTION_DIR` set empty, in the environment or the
+installed config, SHALL keep none; an explicit environment value wins over the config.
+
+#### Scenario: An unchanged transcript is not decoded again
+- **WHEN** a later scheduled sweep asks a transcript whose path, device, inode, size, and nanosecond modification time match its kept projection
+- **THEN** the kept projection answers, and the transcript window is not decoded again
+- **AND** its answer is byte for byte what a fresh build of that transcript gives
+
+#### Scenario: A kept projection that cannot vouch for itself is built again
+- **WHEN** a kept projection's transcript changed, or the file is truncated, altered, of another format, or built by different projection code, or names another transcript
+- **THEN** the transcript is built again and the kept file is replaced
+- **AND** that kept file never answers that the transcript does not name a worktree
+
+#### Scenario: Kept projections are bounded
+- **WHEN** a run starts its first session scan
+- **THEN** it removes each kept projection whose transcript no longer exists, that is older than `CC_WJ_TRANSCRIPT_PROJECTION_MAX_AGE_DAYS` (default 7) by when it was built or dated more than an hour ahead, or that is of another format
+- **AND** a projection with a malformed or unsafe relevant record is never kept
+- **AND** a symlinked projection directory is refused without touching its target
 
 ### Requirement: Installed unattended cleanup policy
 
