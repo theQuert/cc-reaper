@@ -85,34 +85,45 @@ class Footprint(unittest.TestCase):
         self.assertIsNone(self.read(0, "claude [81576]: 64-bit    Footprint: abc MB\n")[0])
 
 
+class OneRead(unittest.TestCase):
+    def test_one_read_is_given_three_seconds(self):
+        given = []
+
+        def runner(cmd, timeout=30):
+            given.append(timeout)
+            return 0, SAMPLE
+        self.assertIsNotNone(reaper.footprint_mb(81576, runner))
+        self.assertEqual(given, [3])
+
+
 class Listing(unittest.TestCase):
     def test_sessions_at_and_above_the_floor_come_largest_first_and_one_below_is_left_out(self):
         gathered = [session("a", 1), session("b", 2), session("c", 3), session("d", 4)]
-        found, floor = reaper.mem_report(gathered, CFG, sizes({1: 2500.0, 2: 3500.0, 3: 2048.0, 4: 2047.9}))
+        found, floor, _ = reaper.mem_report(gathered, CFG, sizes({1: 2500.0, 2: 3500.0, 3: 2048.0, 4: 2047.9}))
         self.assertEqual([(mb, s["tmux"]) for mb, s in found], [(3500.0, "b"), (2500.0, "a"), (2048.0, "c")])
         self.assertEqual(floor, 2048.0)
 
     def test_the_floor_is_a_key(self):
         gathered = [session("a", 1), session("b", 2)]
-        found, floor = reaper.mem_report(gathered, dict(CFG, MEM_REPORT_MIN_MB="500"), sizes({1: 600.0, 2: 400.0}))
+        found, floor, _ = reaper.mem_report(gathered, dict(CFG, MEM_REPORT_MIN_MB="500"), sizes({1: 600.0, 2: 400.0}))
         self.assertEqual(([s["tmux"] for _, s in found], floor), (["a"], 500.0))
 
     def test_an_unreadable_footprint_is_skipped_without_an_exception(self):
         gathered = [session("a", 1), session("b", 2)]
-        found, _ = reaper.mem_report(gathered, CFG, sizes({1: None, 2: 3000.0}))
+        found, _, _ = reaper.mem_report(gathered, CFG, sizes({1: None, 2: 3000.0}))
         self.assertEqual([s["tmux"] for _, s in found], ["b"])
 
     def test_floor_zero_never_runs_the_footprint_tool(self):
         def never(pid):
             raise AssertionError("the footprint tool was run")
-        self.assertEqual(reaper.mem_report([session("a", 1)], dict(CFG, MEM_REPORT_MIN_MB="0"), never), ([], 0.0))
+        self.assertEqual(reaper.mem_report([session("a", 1)], dict(CFG, MEM_REPORT_MIN_MB="0"), never), ([], 0.0, 0))
         with mock.patch.object(reaper, "run", side_effect=AssertionError("a command was run")):
-            self.assertEqual(reaper.mem_report([session("a", 1)], dict(CFG, MEM_REPORT_MIN_MB="0")), ([], 0.0))
+            self.assertEqual(reaper.mem_report([session("a", 1)], dict(CFG, MEM_REPORT_MIN_MB="0")), ([], 0.0, 0))
 
     def test_any_keep_reason_busy_or_protected_is_still_listed_a_list_is_not_a_close(self):
         gathered = [session("keep-me", 1, status="busy"), session("uiux-1", 2, claims=[("o/r", "7")]),
                     session("idle", 3, idle_min=2)]
-        found, _ = reaper.mem_report(gathered, dict(CFG, PROTECT="keep-*"), sizes({1: 3000.0, 2: 3100.0, 3: 3200.0}))
+        found, _, _ = reaper.mem_report(gathered, dict(CFG, PROTECT="keep-*"), sizes({1: 3000.0, 2: 3100.0, 3: 3200.0}))
         self.assertEqual([s["tmux"] for _, s in found], ["idle", "uiux-1", "keep-me"])
 
     def test_only_a_live_foreground_interactive_session_is_read(self):
@@ -123,15 +134,33 @@ class Listing(unittest.TestCase):
             return 3000.0
         gathered = [session("bg", 1, kind="bg"), session("detached", 2, unattached=True), session("away", 3, fg=False),
                     session("ok", 4)]
-        found, _ = reaper.mem_report(gathered, CFG, reader)
+        found, _, _ = reaper.mem_report(gathered, CFG, reader)
         self.assertEqual(([s["tmux"] for _, s in found], asked), (["ok"], [4]))
 
     def test_the_section_lines(self):
         found = [(3500.0, session("b", 2, "2", idle_min=45.4)), (2500.4, session("a", 1))]
-        self.assertEqual(reaper.mem_lines(found, 2048.0), [
-            "- b (22222222): 3500 MB, idle 45 min", "- a (11111111): 2500 MB, idle 45 min",
+        self.assertEqual(reaper.mem_lines(found, 2048.0, 0), [
+            "- b (22222222-aaaa-bbbb-cccc-222222222222): 3500 MB, idle 45 min", "- a (11111111-aaaa-bbbb-cccc-222222222222): 2500 MB, idle 45 min",
             "2 sessions at or above 2048 MB, 6000 MB in all; a person restarts one with: claude --resume <session id>"])
-        self.assertEqual(reaper.mem_lines([], 2048.0), ["no session at or above 2048 MB"])
+        self.assertEqual(reaper.mem_lines([], 2048.0, 0), ["no session at or above 2048 MB"])
+        self.assertEqual(reaper.mem_lines([], 2048.0, 2), [
+            "no session at or above 2048 MB", "2 not read: the list's 20 s for this round were spent"])
+
+    def test_the_reads_stop_at_the_time_limit_and_the_rest_are_counted_as_not_read(self):
+        now = [0.0]
+
+        def reader(pid):
+            now[0] += 8.0
+            return 3000.0
+        gathered = [session(n, i) for i, n in enumerate("abcde", 1)]
+        found, _, unread = reaper.mem_report(gathered, CFG, reader, clock=lambda: now[0], limit=20.0)
+        self.assertEqual(([s["tmux"] for _, s in found], unread), (["a", "b", "c"], 2))
+
+    def test_with_no_time_left_nothing_is_read_and_only_sessions_that_would_be_read_are_counted(self):
+        def never(pid):
+            raise AssertionError("the footprint tool was run")
+        gathered = [session("a", 1), session("bg", 2, kind="bg")]
+        self.assertEqual(reaper.mem_report(gathered, CFG, never, limit=0.0), ([], 2048.0, 1))
 
 
 class Main(unittest.TestCase):
@@ -167,7 +196,7 @@ class Main(unittest.TestCase):
         rc, report, out = self.run_main(gathered, sizes({1: 2500.0, 2: 3500.0, 3: 400.0}))
         self.assertEqual(rc, 0)
         section = report.split("## Memory\n")[1].split("\n\n")[0].splitlines()
-        self.assertEqual(section, ["- b (22222222): 3500 MB, idle 45 min", "- a (11111111): 2500 MB, idle 45 min",
+        self.assertEqual(section, ["- b (22222222-aaaa-bbbb-cccc-222222222222): 3500 MB, idle 45 min", "- a (11111111-aaaa-bbbb-cccc-222222222222): 2500 MB, idle 45 min",
                                    "2 sessions at or above 2048 MB, 6000 MB in all; a person restarts one with: "
                                    "claude --resume <session id>"])
         self.assertIn("session-reaper memory: 2 at or above 2048 MB, 6000 MB\n", out)
@@ -179,7 +208,28 @@ class Main(unittest.TestCase):
 
     def test_the_default_floor_applies_without_a_key(self):
         rc, report, _ = self.run_main([session("a", 1)], sizes({1: 3000.0}), conf_floor=False)
-        self.assertIn("- a (11111111): 3000 MB", report)
+        self.assertIn("- a (11111111-aaaa-bbbb-cccc-222222222222): 3000 MB", report)
+
+    def test_a_round_past_its_budget_reads_no_footprint_and_says_how_many_it_left(self):
+        def never(pid):
+            raise AssertionError("the footprint tool was run")
+        with mock.patch.object(reaper, "MEM_REPORT_SECONDS", 0.0):
+            rc, report, out = self.run_main([session("a", 1), session("b", 2, "2")], never)
+        self.assertEqual(rc, 0)
+        self.assertIn("## Memory\nno session at or above 2048 MB\n2 not read: the list's 0 s for this round were spent\n",
+                      report)
+        self.assertIn("session-reaper memory: 0 at or above 2048 MB, 0 MB, 2 not read\n", out)
+
+    def test_the_list_never_takes_more_than_the_round_has_left(self):
+        limits = []
+
+        def spy(gathered, cfg, footprint=None, clock=None, limit=None):
+            limits.append(limit)
+            return [], 2048.0, 0
+        with mock.patch.object(reaper, "mem_report", side_effect=spy), \
+                mock.patch.object(reaper, "budget_left", return_value=7.5):
+            self.run_main([session("a", 1)], sizes({1: 3000.0}))
+        self.assertEqual(limits, [7.5])
 
     def test_floor_zero_has_no_section_no_line_and_never_runs_the_tool(self):
         def never(pid):

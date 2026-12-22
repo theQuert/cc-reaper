@@ -6,7 +6,8 @@
 - **`session-reaper.py`: the report lists the sessions at or above `MEM_REPORT_MIN_MB` (stima-api #14336).** A
   long-lived session grows (31 days: 3,763 MB, 2,539 MB of it compressed, which `ps` rss does not show). Each round's
   report now has a `Memory` section, largest first, read with `/usr/bin/footprint`, and the log one `session-reaper
-  memory:` line; the default floor is 2048 MB and 0 turns it off. It is a list only: the reaper never closes or
+  memory:` line; the default floor is 2048 MB and 0 turns it off. The list takes at most
+  20 s of a round, never more than the round has left, and counts the sessions it did not read. It is a list only: the reaper never closes or
   restarts a session for its memory, and a person restarts one with `claude --resume <session id>`.
 
 ### Fixed

@@ -162,6 +162,7 @@ DEFAULTS = {
     # stima-api#14336: a long-lived session grows, and `ps` rss leaves out its compressed pages. Every round the report lists
     # each live foreground session whose footprint is at or above this many MB, largest first. A list only: the reaper
     # never closes or restarts a session for its memory. 0 turns the read off (the footprint tool is then never run).
+    # The list takes at most MEM_REPORT_SECONDS of a round and never more than the round has left.
     "MEM_REPORT_MIN_MB": "2048",
     "DEAD_CLAIMS": "apply",
     "DEAD_CLAIMS_HOURS": "6",
@@ -4265,11 +4266,15 @@ def stop_bg(cfg, now, apply, found, counts=None):
 # `/usr/bin/footprint` counts the compressed pages `ps` rss leaves out (pid 81576, 2026-12-22: rss 1,386 MB, footprint 2,988 MB).
 FOOTPRINT_RE = re.compile(r"\[(\d+)\]:.*?\bFootprint:\s*(\d+(?:\.\d+)?)\s*(B|KB|MB|GB)\b")
 FOOTPRINT_UNIT = {"B": 1, "KB": 1 << 10, "MB": 1 << 20, "GB": 1 << 30}
+# One read takes 0.05 to 0.45 s in a terminal and many times that under launchd at load. The list runs before the
+# dead-claim pass, which stops at the run budget, so the whole list is capped and what it left unread is counted.
+FOOTPRINT_SECONDS = 3
+MEM_REPORT_SECONDS = 20.0
 
 
 def footprint_mb(pid, runner=None):
     """A process's footprint in MB, or None when the tool fails, prints something else or names another pid."""
-    rc, out = (runner or run)(["/usr/bin/footprint", "-f", "bytes", "--noCategories", "-p", str(pid)], 10)
+    rc, out = (runner or run)(["/usr/bin/footprint", "-f", "bytes", "--noCategories", "-p", str(pid)], FOOTPRINT_SECONDS)
     m = FOOTPRINT_RE.search(out) if rc == 0 else None
     if not m or int(m.group(1)) != pid:
         return None
@@ -4277,29 +4282,35 @@ def footprint_mb(pid, runner=None):
     return mb if mb > 0 else None
 
 
-def mem_report(gathered, cfg, footprint=None):
-    """([(MB, session)] largest first, floor): every live foreground interactive session at or above the floor, whatever
-    keeps it open. A list, not a close. Floor 0: nothing is read and the footprint tool is never run."""
+def mem_report(gathered, cfg, footprint=None, clock=time.monotonic, limit=None):
+    """([(MB, session)] largest first, floor, sessions not read): every live foreground interactive session at or above
+    the floor, whatever keeps it open. A list, not a close. Floor 0: nothing is read and the footprint tool is never run.
+    No read starts once `limit` seconds are spent; the sessions left are counted, never guessed."""
     floor = float(cfg.get("MEM_REPORT_MIN_MB", DEFAULTS["MEM_REPORT_MIN_MB"]))
     if floor <= 0:
-        return [], 0.0
-    found = []
+        return [], 0.0, 0
+    limit = MEM_REPORT_SECONDS if limit is None else limit
+    found, unread, start = [], 0, clock()
     for s in gathered:
         if s.get("kind") == "bg" or s.get("unattached") or not s.get("fg"):
+            continue
+        if clock() - start >= limit:
+            unread += 1
             continue
         mb = (footprint or footprint_mb)(s["pid"])
         if mb is not None and mb >= floor:
             found.append((mb, s))
     found.sort(key=lambda x: -x[0])
-    return found, floor
+    return found, floor, unread
 
 
-def mem_lines(found, floor):
+def mem_lines(found, floor, unread):
+    left = [f"{unread} not read: the list's {MEM_REPORT_SECONDS:g} s for this round were spent"] if unread else []
     if not found:
-        return [f"no session at or above {floor:g} MB"]
-    return [*[f"- {s['tmux']} ({s['sid'][:8]}): {mb:.0f} MB, idle {s.get('idle_min') or 0:.0f} min" for mb, s in found],
+        return [f"no session at or above {floor:g} MB", *left]
+    return [*[f"- {s['tmux']} ({s['sid']}): {mb:.0f} MB, idle {s.get('idle_min') or 0:.0f} min" for mb, s in found],
             f"{len(found)} sessions at or above {floor:g} MB, {sum(mb for mb, _ in found):.0f} MB in all; "
-            "a person restarts one with: claude --resume <session id>"]
+            "a person restarts one with: claude --resume <session id>", *left]
 
 
 # ---------- close paths and alerts (stima-api#11279) ----------
@@ -4658,10 +4669,11 @@ def main(argv=None):
         swept = True
     except Exception as e:
         failures.append(f"sweep aborted: {type(e).__name__}: {e}")
-    mem_found, mem_floor = [], 0.0
+    mem_found, mem_floor, mem_unread = [], 0.0, 0
     try:  # stima-api#14336: a list for a person; a step that fails costs the round one note, never its report
         closed_now = {s["tmux"] for s, _, outcome in seen if str(outcome).startswith("reaped")}
-        mem_found, mem_floor = mem_report([s for s in gathered if s.get("tmux") not in closed_now], cfg)
+        mem_found, mem_floor, mem_unread = mem_report([s for s in gathered if s.get("tmux") not in closed_now], cfg,
+                                                      limit=min(MEM_REPORT_SECONDS, budget_left()))
     except Exception as e:
         notes.append(f"memory report: {type(e).__name__}")
     # stima-api#11279: the bare-tmux and background candidates are read (read-only) before the shadow counter, which
@@ -4775,7 +4787,7 @@ def main(argv=None):
     if paths:  # stima-api#11284: every path says whether it acts; a shadow path never reads as closing anything
         report += ["", "## Close paths (mode; candidates this round; acted)", *path_lines(paths)]
     if mem_floor > 0:
-        report += ["", "## Memory", *mem_lines(mem_found, mem_floor)]
+        report += ["", "## Memory", *mem_lines(mem_found, mem_floor, mem_unread)]
     if alerts:
         report += ["", "## Alerts", *[f"- {a}" for a in alerts]]
     if STATE_ROWS:
@@ -4797,7 +4809,7 @@ def main(argv=None):
           f"{len(failures)} verification failures; report {out}")
     if mem_floor > 0:
         print(f"session-reaper memory: {len(mem_found)} at or above {mem_floor:g} MB, "
-              f"{sum(mb for mb, _ in mem_found):.0f} MB")
+              f"{sum(mb for mb, _ in mem_found):.0f} MB" + (f", {mem_unread} not read" if mem_unread else ""))
     if paths:
         print("session-reaper paths: " + "; ".join(f"{p}={m} {c} candidates {a} acted" for p, (m, c, a) in paths.items()))
     # stima-api#12322: the report is overwritten each round, so the no-agent lines also go to the log, with the round's
