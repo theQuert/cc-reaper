@@ -841,6 +841,13 @@ the deployed config sets `APPLY=1`.**
   not read to its end keeps its session as `transcript-unread`); the dead-claim pass starts no `gh` read past
   `REAPER_RUN_BUDGET`. A launchd job at `ProcessType Background` runs 30 to 40 times slower than a terminal at
   load 95, which is why a sweep that takes 72 s in a terminal can pass 1500 s.
+- **Memory list (`MEM_REPORT_MIN_MB`, default 2048; stima-api#14336):** each round's report has a `Memory` section that
+  lists, largest first, every live foreground session whose footprint (`/usr/bin/footprint`, which counts the
+  compressed pages `ps` rss leaves out) is at or above that many MB, with its session id and idle minutes, and the launchd log gets one
+  `session-reaper memory:` line. The list takes at most 20 s of a round (3 s a read) and never more than the round has
+  left; the sessions it did not read are counted in the section and the line. It is a list for a person, who restarts one with `claude --resume <session id>`: the
+  reaper never closes or restarts a session for its memory. `MEM_REPORT_MIN_MB=0` turns it off and the footprint tool
+  is then never run.
 - **Background stop (`BG_STOP`, shadow by default):** a `claude --bg` worker in the daemon's roster
   (pid and start time must match), named by `BG_STOP_NAMES`, not attached, pinned or protected,
   whose job state is done or failed or blocked on a usage limit, with nothing in flight (no

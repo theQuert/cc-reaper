@@ -50,12 +50,24 @@ jobs:
         run: python3 tests/test_session_reaper_no_agent.py
       - name: session-reaper-done-release
         run: python3 tests/test_session_reaper_done_release.py
+      - name: session-reaper-mem-report
+        run: python3 tests/test_session_reaper_mem_report.py
       - name: gce-disk-watch
         run: python3 tests/gce-disk-watch.py
       - name: dev-server-reaper
         run: python3 tests/dev-server-reaper.py
       - name: orphan-process-reaper
         run: bash tests/orphan-process-reaper.sh
+      - name: monitor-scan-forks
+        run: bash tests/monitor-scan-forks.sh
+      - name: monitor-selection
+        run: bash tests/monitor-selection.sh
+      - name: never-kill
+        run: bash tests/never-kill.sh
+      - name: launchd-process-rules
+        run: bash tests/launchd-process-rules.sh
+      - name: cc-reaper-monitor-npm-exec
+        run: bash tests/cc-reaper-monitor-npm-exec.sh
       - name: disk-janitor
         run: bash tests/disk-janitor.sh
       - name: host-temp-reaper
