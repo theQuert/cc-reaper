@@ -3,18 +3,11 @@
 ## [Unreleased]
 
 ### Added
-- **`session-reaper.py`: `MEM_RECYCLE` recycles an idle session that grew past 2 GiB (stima-api #14336).** Measured
-  2026-12-22: a 31-day-old session held 3,763 MB (2,539 MB of it compressed) and a 15-day-old one 2,837 MB, against 64
-  to 416 MB for sessions started the same day; the grown memory lands in swap. A session idle `MEM_RECYCLE_IDLE_MINUTES`
-  (30) whose `footprint` is at least `MEM_RECYCLE_MIN_MB` (2048) and that only soft keep reasons hold (an idle wait, a
-  claim, uncommitted or unpushed work, a missing handoff file; everything else blocks, so a reason added later does
-  too) is a candidate. `shadow`, the default, lists each candidate and a `MEM_RECYCLE` row in the close paths and closes
-  nothing; `apply` closes at most `MEM_RECYCLE_MAX` (1) a round, largest first, and starts `claude --resume <id>` with
-  the old launch flags in a tmux session of the same name; an unconfirmed restart is an alert, never retried, and the
-  next round reports `recycled <name>: <before> -> <after> MB`. Permission flags are never carried to the restart: a
-  session launched with `--dangerously-skip-permissions` or `--permission-mode` is recycled only when `permissions.defaultMode`
-  in `~/.claude/settings.json` equals the mode the flag asked for, else (or with unreadable launch flags) it is listed as
-  not recycled. Only a pull request sets `apply`.
+- **`session-reaper.py`: the report lists the sessions at or above `MEM_REPORT_MIN_MB` (stima-api #14336).** A
+  long-lived session grows (31 days: 3,763 MB, 2,539 MB of it compressed, which `ps` rss does not show). Each round's
+  report now has a `Memory` section, largest first, read with `/usr/bin/footprint`, and the log one `session-reaper
+  memory:` line; the default floor is 2048 MB and 0 turns it off. It is a list only: the reaper never closes or
+  restarts a session for its memory, and a person restarts one with `claude --resume <session id>`.
 
 ### Fixed
 - **`session-reaper.py`: a stopped background session leaves its row in `closed-sessions.md` (stima-api #14027).**

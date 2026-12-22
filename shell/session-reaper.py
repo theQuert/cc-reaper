@@ -159,6 +159,10 @@ DEFAULTS = {
     # stima-api#7527: a claim whose claimant's name and id match no live tmux session and no live sessions.json entry, and
     # that is silent for DEAD_CLAIMS_HOURS, gets one `Released by` comment. `apply`: post (when the run applies);
     # `shadow`: list what it would post in the report; `off`: neither. At most DEAD_CLAIMS_MAX posts a run.
+    # stima-api#14336: a long-lived session grows, and `ps` rss leaves out its compressed pages. Every round the report lists
+    # each live foreground session whose footprint is at or above this many MB, largest first. A list only: the reaper
+    # never closes or restarts a session for its memory. 0 turns the read off (the footprint tool is then never run).
+    "MEM_REPORT_MIN_MB": "2048",
     "DEAD_CLAIMS": "apply",
     "DEAD_CLAIMS_HOURS": "6",
     "DEAD_CLAIMS_MAX": "40",
@@ -207,17 +211,6 @@ DEFAULTS = {
     # rounds over three sessions with the turn reading of #224.
     "BG_IDLE_WORKING": "apply",
     "BG_IDLE_WORKING_MINUTES": "60",
-    # stima-api#14336: a long-lived session grows (31 days: 3,763 MB, 2,539 MB of it compressed, which `ps` rss does not count),
-    # and the grown memory lands in swap. An interactive session idle MEM_RECYCLE_IDLE_MINUTES whose claude process
-    # holds MEM_RECYCLE_MIN_MB or more (`footprint`, compressed pages included) and that no keep reason other than
-    # MEM_RECYCLE_SOFT holds is closed like the idle close and started again in a tmux session of the same name and
-    # directory with `claude --resume <id>`: its context comes back in a fresh process. `shadow` (the default) lists the
-    # candidates and recycles nothing, `apply` recycles at most MEM_RECYCLE_MAX a round, largest first, `off` neither.
-    # Promoted to `apply` by a pull request only.
-    "MEM_RECYCLE": "shadow",
-    "MEM_RECYCLE_MIN_MB": "2048",
-    "MEM_RECYCLE_IDLE_MINUTES": "30",
-    "MEM_RECYCLE_MAX": "1",
     # stima-api#12322: a tmux session is `no-agent` only when every pane is certainly empty (dead, or bare shells and
     # `sleep` alone: _pane_empty()), whatever its name. Its first sighting is a row in NO_AGENT_STATE (empty: STATE_DIR/
     # no-agent-sessions.tsv); NO_AGENT_GRACE_HOURS later its claims go through the dead-claim release with a comment
@@ -1876,9 +1869,7 @@ SHADOW_SOURCES = ("STATE_DONE", "ORACLE_NOT_MINE", "DONE_GRACE", "DONE_RELEASE",
 # stima-api#12383: a not-mine candidate stays idle until its check-by by design, so a clean streak verifies nothing
 # stima-api#12453: DONE_RELEASE closes sessions whose check-by wakes them later, so a clean streak proves no more; both are
 # counted and reported, and promoted by a pull request only
-# stima-api#14336: MEM_RECYCLE has no clean-round counter (a candidate is idle by design, so a streak proves nothing); it is
-# listed here so that nothing but a pull request moves it to apply
-PR_ONLY_SOURCES = ("ORACLE_NOT_MINE", "DONE_RELEASE", "BG_IDLE_WORKING", "MEM_RECYCLE")
+PR_ONLY_SOURCES = ("ORACLE_NOT_MINE", "DONE_RELEASE", "BG_IDLE_WORKING")
 EXTERNAL_SOURCES = ("BARE_TMUX", "BG_STOP", "BG_IDLE_WORKING")
 ROUND_MIN_SECONDS = 25 * 60  # a round counts only this long after the last counted one (launchd runs every 30 min)
 ROUND_MIN_SESSIONS = 3  # distinct candidate sessions a streak must have seen before its flag flips
@@ -2939,8 +2930,7 @@ def close_info(s, cfg, now):
     thr = idle_threshold(s, cfg)
     if s.get("done_release_close"):
         thr = min(thr, float(cfg.get("DONE_RELEASE_MINUTES") or DEFAULTS["DONE_RELEASE_MINUTES"]))
-    reason = ("mem-recycle" if s.get("mem_recycle") else "state-done" if s.get("state_close")
-              else "done-release" if s.get("done_release_close")
+    reason = ("state-done" if s.get("state_close") else "done-release" if s.get("done_release_close")
               else "not-mine" if s.get("oracle_not_mine")
               else "done-grace" if thr < float(cfg["IDLE_MINUTES"]) else "idle")
     return {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "idle_min": round(float(s.get("idle_min") or 0)),
@@ -3274,11 +3264,8 @@ def recover_exiting(cfg, now):
     return notes
 
 
-def reap(s, cfg, now, recycle=False):
-    """Return (outcome, failures). outcome is reaped, or skipped:<why>. `recycle` (stima-api#14336): the session is
-    started again right after, so the close writes no closed-sessions entry and comments on no claim, and a claim stays."""
-    if recycle:
-        s["mem_recycle"] = True
+def reap(s, cfg, now):
+    """Return (outcome, failures). outcome is reaped, or skipped:<why>."""
     if s.get("kind") == "bg":
         return "skipped:kind:bg", []
     # Everything gather saw may be minutes old: re-check that nobody has touched the session.
@@ -3342,8 +3329,8 @@ def reap(s, cfg, now, recycle=False):
         mark_record(s["record"], "exception")
         raise
     claims, not_mine = close_claims(s, cfg)
-    if not recycle and not finish_close(s["tmux"], s["sid"], s["cwd"], claims, summary(s), s["pane"],
-                                        s["session_id"], alone, cfg, now, s["pid"], not_mine, close=close_info(s, cfg, now)):
+    if not finish_close(s["tmux"], s["sid"], s["cwd"], claims, summary(s), s["pane"],
+                        s["session_id"], alone, cfg, now, s["pid"], not_mine, close=close_info(s, cfg, now)):
         return "skipped:close-unconfirmed", [f"{s['tmux']}: log or issue comment not confirmed; record stays exiting"]
     # Kill only what this session owned: the whole tmux session if it was its only pane.
     # Recount just before the kill: a window opened during the exit wait must survive. A pane
@@ -4274,35 +4261,14 @@ def stop_bg(cfg, now, apply, found, counts=None):
     return notes, stopped
 
 
-# ---------- memory recycle (stima-api#14336) ----------
-# The keep reasons that do not stop a recycle: the session comes straight back with its context, so nothing a close
-# would lose is lost by them. Everything else keeps it, so a keep reason added later blocks by default.
-MEM_RECYCLE_SOFT = ("idle:", "claim-unknown", "issue-unknown:", "issue-open:", "check-by-", "open-pr", "named-claim:",
-                    "owed-step:", "uncommitted:", "unpushed:", "handoff-missing:")
+# ---------- memory report (stima-api#14336) ----------
+# `/usr/bin/footprint` counts the compressed pages `ps` rss leaves out (pid 81576, 2026-12-22: rss 1,386 MB, footprint 2,988 MB).
 FOOTPRINT_RE = re.compile(r"\[(\d+)\]:.*?\bFootprint:\s*(\d+(?:\.\d+)?)\s*(B|KB|MB|GB)\b")
 FOOTPRINT_UNIT = {"B": 1, "KB": 1 << 10, "MB": 1 << 20, "GB": 1 << 30}
-# Launch flags that take no value, and the ones that take several; a flag not named takes the one value after it. The
-# flags of an earlier resume or continue are dropped, as is any prompt argument (it would be sent again). A permission
-# flag is never carried: an unattended program does not choose a permission mode (mem_permission_block() decides
-# whether a plain resume gives the session the mode it has).
-LAUNCH_BOOL = {"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--chrome", "--no-chrome",
-               "--ide", "--brief", "--bare", "--restricted", "--strict-mcp-config", "--disable-slash-commands",
-               "-c", "--continue", "--fork-session"}
-LAUNCH_VARIADIC = {"--add-dir", "--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools",
-                   "--mcp-config", "--betas", "--file"}
-LAUNCH_DROP = {"-r", "--resume", "-c", "--continue", "--session-id", "--from-pr", "--fork-session",
-               "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--permission-mode"}
-BYPASS_FLAGS = ("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions")
-SETTINGS = HOME / ".claude" / "settings.json"
-MEM_RESTART_SECONDS = 20
-MEM_STATE_DAYS = 3
 
 
 def footprint_mb(pid, runner=None):
-    """The physical footprint of one process in MB (1 MB = 2**20 bytes), compressed pages included, from
-    `/usr/bin/footprint`; None when it fails or its output is not the shape read here. `ps` rss leaves the compressed
-    pages out, which is what grows in a long session (measured 2026-12-22: pid 81576 rss 1,386 MB, footprint 3,009 MB).
-    Measured 0.06-0.45 s a pid; `top -l 1 -pid` reads the same figure in 0.5 s."""
+    """A process's footprint in MB, or None when the tool fails, prints something else or names another pid."""
     rc, out = (runner or run)(["/usr/bin/footprint", "-f", "bytes", "--noCategories", "-p", str(pid)], 10)
     m = FOOTPRINT_RE.search(out) if rc == 0 else None
     if not m or int(m.group(1)) != pid:
@@ -4311,241 +4277,29 @@ def footprint_mb(pid, runner=None):
     return mb if mb > 0 else None
 
 
-def proc_argv(pid):
-    """The argv of a running process of this user (macOS KERN_PROCARGS2), or None. ps joins the arguments with spaces,
-    which loses a value that holds one. Never written to a report, a log or an exception."""
-    if sys.platform != "darwin":
-        return None
-    try:
-        import ctypes
-        import ctypes.util
-        libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
-        mib, size = (ctypes.c_int * 3)(1, 49, int(pid)), ctypes.c_size_t(0)
-        if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0:
-            return None
-        buf = ctypes.create_string_buffer(size.value)
-        if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
-            return None
-        raw = buf.raw[:size.value]
-        argc = int.from_bytes(raw[:4], "little")
-        args = raw[4:].partition(b"\0")[2].lstrip(b"\0").split(b"\0")[:argc]  # skip argc and the executable path
-        return [a.decode("utf-8", "replace") for a in args] if argc and len(args) == argc else None
-    except Exception:
-        return None
-
-
-def launch_args(argv):
-    """The flags of `argv` (its own argv[0] left out) a restart keeps: every flag with its value, none of the resume,
-    continue or session-id arguments, no positional prompt."""
-    out, args, i = [], list(argv[1:]), 0
-    while i < len(args):
-        a, i = args[i], i + 1
-        if a == "--":
-            break
-        if not a.startswith("-"):
-            continue
-        name, vals = a.split("=", 1)[0], []
-        if "=" not in a and name not in LAUNCH_BOOL:
-            while i < len(args) and not args[i].startswith("-"):
-                vals.append(args[i])
-                i += 1
-                if name not in LAUNCH_VARIADIC:
-                    break
-        if name not in LAUNCH_DROP:
-            out += [a, *vals]
-    return out
-
-
-def argv_permission_mode(argv):
-    """The permission mode an argv asks for: `bypassPermissions` for either dangerous flag, the value of
-    `--permission-mode` (`--permission-mode X` or `=X`), "" for none, None when the flags disagree."""
-    modes, args = set(), list(argv[1:])
-    for i, a in enumerate(args):
-        if a in BYPASS_FLAGS:
-            modes.add("bypassPermissions")
-        elif a == "--permission-mode":
-            modes.add(args[i + 1] if i + 1 < len(args) else "?")
-        elif a.startswith("--permission-mode="):
-            modes.add(a.split("=", 1)[1])
-    return next(iter(modes)) if len(modes) == 1 else "" if not modes else None
-
-
-def settings_default_mode(path=None):
-    """`permissions.defaultMode` of the person's settings file and nothing else of it; "" when unreadable or absent."""
-    try:
-        mode = json.loads(Path(path or SETTINGS).read_text()).get("permissions", {}).get("defaultMode")
-        return mode if isinstance(mode, str) else ""
-    except (OSError, ValueError, AttributeError):
-        return ""
-
-
-def mem_permission_block(argv, settings=None):
-    """"" when a plain `claude --resume` gives the session the permission mode it has now, else why not. The launch
-    flags unreadable, or asking for a mode the person's settings default is not, is a person's step."""
-    if argv is None:
-        return "launch flags unreadable"
-    mode = argv_permission_mode(argv)
-    if mode == "" or (mode is not None and mode == settings_default_mode(settings)):
-        return ""
-    return "a plain resume would change its permission mode; the default mode in settings is a person's step"
-
-
-def mem_recycle_candidates(seen, cfg, footprint=None, argv_reader=None, settings=None):
-    """[(footprint MB, session)], largest first: a foreground interactive session kept by MEM_RECYCLE_SOFT reasons alone
-    (a session nothing keeps is the idle close's), idle MEM_RECYCLE_IDLE_MINUTES, not protected or NEVER_CLOSE, alone in
-    a tmux session no client is attached to, at an empty prompt, and holding MEM_RECYCLE_MIN_MB or more. The cheap
-    filters come first; a footprint that cannot be read makes no candidate. The argv is read only for a session that
-    got here: `s["mem_flags"]` is what a restart carries, and `s["mem_blocked"]` is why it is not recycled ("" when it
-    may be)."""
-    footprint = footprint or footprint_mb
-    argv_reader = argv_reader or proc_argv
-    idle = float(cfg.get("MEM_RECYCLE_IDLE_MINUTES") or DEFAULTS["MEM_RECYCLE_IDLE_MINUTES"])
-    floor = float(cfg.get("MEM_RECYCLE_MIN_MB") or DEFAULTS["MEM_RECYCLE_MIN_MB"])
+def mem_report(gathered, cfg, footprint=None):
+    """([(MB, session)] largest first, floor): every live foreground interactive session at or above the floor, whatever
+    keeps it open. A list, not a close. Floor 0: nothing is read and the footprint tool is never run."""
+    floor = float(cfg.get("MEM_REPORT_MIN_MB", DEFAULTS["MEM_REPORT_MIN_MB"]))
+    if floor <= 0:
+        return [], 0.0
     found = []
-    for s, keep, outcome in seen:
-        if (s.get("kind") == "bg" or s.get("unattached") or outcome == "error" or not keep or s["status"] != "idle"
-                or s["idle_min"] < idle or not all(k.startswith(MEM_RECYCLE_SOFT) for k in keep)
-                or protected(cfg, s["tmux"], s.get("name")) or never_close(s, cfg) or not s.get("pane")):
+    for s in gathered:
+        if s.get("kind") == "bg" or s.get("unattached") or not s.get("fg"):
             continue
-        state = pane_state(s["pane"])
-        if not state or not state["alone"] or not empty_prompt(state) or state["session"] != s["tmux"]:
-            continue
-        rc, attached = tmux("display", "-p", "-t", s["pane"], "#{session_attached}")
-        if rc != 0 or attached.strip() != "0":
-            continue
-        mb = footprint(s["pid"])
+        mb = (footprint or footprint_mb)(s["pid"])
         if mb is not None and mb >= floor:
-            argv = argv_reader(s["pid"])
-            s["mem_blocked"] = mem_permission_block(argv, settings)
-            s["mem_flags"] = launch_args(argv) if argv is not None else []
             found.append((mb, s))
-    return sorted(found, key=lambda f: -f[0])
+    found.sort(key=lambda x: -x[0])
+    return found, floor
 
 
-def mem_restart_up(name):
-    """True when a claude process runs in the new tmux session `name` at two checks a second apart (a resume that
-    fails exits within that time)."""
-    seen = 0
-    for _ in range(MEM_RESTART_SECONDS):
-        time.sleep(1)
-        rc, out = tmux("list-panes", "-s", "-t", "=" + name, "-F", "#{pane_pid}")
-        pids = [int(x) for x in out.split() if x.isdigit()] if rc == 0 else []
-        table = ps_table() if pids else {}
-        seen = seen + 1 if any(claude_under(table, p) for p in pids) else 0
-        if seen >= 2:
-            return True
-    return False
-
-
-def _mem_mark(record, outcome, mb):
-    """What the recycle did, in the record the close wrote: `restarted`, `restart-unconfirmed` or `not-restarted`."""
-    try:
-        rec = json.loads(record.read_text())
-        rec["recycle"] = {"outcome": outcome, "before_mb": round(mb)}
-        tmp = record.with_suffix(".tmp")
-        tmp.write_text(json.dumps(rec, ensure_ascii=False, indent=1) + "\n")
-        tmp.replace(record)
-    except (OSError, ValueError):
-        pass
-
-
-def mem_recycle(s, mb, cfg, now):
-    """Close one candidate as reap() does and start it again with `claude --resume`: (closed, note, alerts). Its
-    launch flags (`s["mem_flags"]`, never a permission flag) were read when it became a candidate. A restart that is
-    not confirmed, or not made because the tmux session is still there, is an alert, never retried."""
-    global IN_REAP
-    IN_REAP = True
-    try:
-        outcome, fails = reap(s, cfg, now, recycle=True)
-        if s.get("record"):
-            mark_record(s["record"], outcome)
-        who = f"{s['tmux']} ({s['sid'][:8]})"
-        alerts = [f"mem recycle: {who}: {f}" for f in fails]
-        if outcome != "reaped":
-            return False, f"mem recycle: kept {who} ({outcome})", alerts
-        resume = shlex.join([claude_bin(), *s["mem_flags"], "--resume", s["sid"]])
-        # killed_session is False when claude's exit already took the pane (and its session) or only the pane was killed
-        # (another window or pane held the session), so the session itself is asked: gone, or still there
-        left = tmux("has-session", "-t", "=" + s["tmux"])[0] == 0
-        up = False
-        if not left:
-            cwd = ["-c", s["cwd"]] if s.get("cwd") else []
-            up = tmux("new-session", "-d", "-s", s["tmux"], *cwd, resume)[0] == 0 and mem_restart_up(s["tmux"])
-        if s.get("record"):
-            _mem_mark(s["record"], "restarted" if up else "restart-unconfirmed" if not left else "not-restarted", mb)
-        if left:
-            return True, f"mem recycle: closed {who} at {mb:.0f} MB, not restarted", [
-                *alerts, f"mem recycle: {who} was closed at {mb:.0f} MB and not restarted: its tmux session is still "
-                         f"there (another window or pane); start it by hand: claude --resume {s['sid']} in {s.get('cwd') or '?'}"]
-        if not up:
-            return True, f"mem recycle: closed {who} at {mb:.0f} MB, restart not confirmed", [
-                *alerts, f"mem recycle: {who} was closed at {mb:.0f} MB and its restart is not confirmed (not retried); "
-                         f"start it by hand: claude --resume {s['sid']} in {s.get('cwd') or '?'}"]
-        mem_state_write(cfg, {**mem_state_read(cfg), s["sid"]: {"name": s["tmux"], "pid": s["pid"], "start": s["start"],
-                                                                "mb": round(mb), "at": now}})
-        return True, f"mem recycle: recycled {who} at {mb:.0f} MB, restarted with claude --resume", alerts
-    finally:
-        IN_REAP = False
-
-
-def mem_state_path(cfg):
-    return state_dir(cfg) / "mem-recycle.json"
-
-
-def mem_state_read(cfg):
-    """{session id: {name, pid, start, mb, at}} of the recycles whose result a later round has not reported."""
-    try:
-        data = json.loads(mem_state_path(cfg).read_text())
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def mem_state_write(cfg, data):
-    path = mem_state_path(cfg)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=1) + "\n")
-    os.replace(tmp, path)
-
-
-def mem_recycled_notes(cfg, gathered, now, live, footprint=None):
-    """`recycled <name>: <before> -> <after> MB` for each earlier recycle whose session id now runs under a new pid
-    (reported once and dropped when `live`); an entry nobody saw again for MEM_STATE_DAYS is dropped."""
-    state, notes, footprint = mem_state_read(cfg), [], footprint or footprint_mb
-    for sid, e in list(state.items()):
-        again = next((s for s in gathered if s.get("sid") == sid
-                      and (s.get("pid"), s.get("start")) != (e.get("pid"), e.get("start"))), None)
-        if again is not None:
-            after = footprint(again["pid"])
-            notes.append(f"recycled {e.get('name')}: {e.get('mb')} -> {'?' if after is None else f'{after:.0f}'} MB")
-        if again is not None or now - (e.get("at") or 0) > MEM_STATE_DAYS * 86400:
-            state.pop(sid)
-    if live and len(state) != len(mem_state_read(cfg)):
-        mem_state_write(cfg, state)
-    return notes
-
-
-def mem_recycle_round(cfg, now, seen, gathered, apply, live, footprint=None, argv_reader=None, settings=None):
-    """(candidates, recycled, notes, alerts) of one round. Every candidate is a line, a non-recyclable one with its
-    reason; only MEM_RECYCLE=apply in a run that applies on the live policy closes anything, at most MEM_RECYCLE_MAX of
-    the recyclable ones, largest footprint first."""
-    mode = cfg.get("MEM_RECYCLE", DEFAULTS["MEM_RECYCLE"])
-    if mode == "off":
-        return [], 0, [], []
-    notes = mem_recycled_notes(cfg, gathered, now, live, footprint)
-    found = mem_recycle_candidates(seen, cfg, footprint, argv_reader, settings)
-    notes += [f"mem recycle: candidate {s['tmux']} {s['sid'][:8]} {mb:.0f} MB idle {s['idle_min']:.0f} min"
-              + (f" (not recycled: {s['mem_blocked']})" if s["mem_blocked"] else "") for mb, s in found]
-    cap, acted, alerts = int(cfg.get("MEM_RECYCLE_MAX") or DEFAULTS["MEM_RECYCLE_MAX"]), 0, []
-    for mb, s in [f for f in found if not f[1]["mem_blocked"]] if mode == "apply" and apply and live else ():
-        if acted >= cap:
-            break
-        closed, note, bad = mem_recycle(s, mb, cfg, now)
-        acted += closed
-        notes.append(note)
-        alerts += bad
-    return found, acted, notes, alerts
+def mem_lines(found, floor):
+    if not found:
+        return [f"no session at or above {floor:g} MB"]
+    return [*[f"- {s['tmux']} ({s['sid'][:8]}): {mb:.0f} MB, idle {s.get('idle_min') or 0:.0f} min" for mb, s in found],
+            f"{len(found)} sessions at or above {floor:g} MB, {sum(mb for mb, _ in found):.0f} MB in all; "
+            "a person restarts one with: claude --resume <session id>"]
 
 
 # ---------- close paths and alerts (stima-api#11279) ----------
@@ -4554,7 +4308,7 @@ def mem_recycle_round(cfg, now, seen, gathered, apply, live, footprint=None, arg
 ALERTS_FILE = "session-reaper-alerts.json"
 
 
-def path_rows(cfg, apply, seen, bare, bare_closed, bg, bg_stopped, exiting_closed=0, bg_idle_stopped=0, mem=(), mem_acted=0):
+def path_rows(cfg, apply, seen, bare, bare_closed, bg, bg_stopped, exiting_closed=0, bg_idle_stopped=0):
     """{path: (mode, candidates, acted)} for this round. IDLE is the base close (every gate passes: a reap);
     EXITING_SHELL is recover_exiting()'s close of the bare shell an unconfirmed `exiting` record left."""
     def mode(key):
@@ -4579,7 +4333,6 @@ def path_rows(cfg, apply, seen, bare, bare_closed, bg, bg_stopped, exiting_close
         "BG_STOP": (mode("BG_STOP"), len(bg or ()) - idle, bg_stopped - bg_idle_stopped),
         "BG_IDLE_WORKING": (idle_mode, idle, bg_idle_stopped),
         "EXITING_SHELL": ("apply" if apply else "report-only", exiting_closed, exiting_closed),
-        "MEM_RECYCLE": (mode("MEM_RECYCLE"), len(mem or ()), mem_acted),
     }
 
 
@@ -4668,9 +4421,8 @@ def round_alerts(cfg, rows, alive_done, sdir, now, persist, unknown=None):
         data = {}
     # zero-reap: the paths that act (mode apply) had candidates and closed none. A report-only row (SHADOW_VERDICT, a
     # preview) can never close anything, so it would hold the alert for good; the shadow paths have their own alert.
-    # MEM_RECYCLE counts candidates a person's step holds (a permission mode): a standing one is no failure to close
-    candidates = sum(c for p, (m, c, _) in rows.items() if m == "apply" and p != "MEM_RECYCLE")
-    acted = sum(a for p, (m, _, a) in rows.items() if m == "apply" and p != "MEM_RECYCLE")
+    candidates = sum(c for m, c, _ in rows.values() if m == "apply")
+    acted = sum(a for m, _, a in rows.values() if m == "apply")
     zero = int(data.get("zero_streak") or 0) + 1 if candidates and not acted else 0
     shadow = data.get("shadow_streak") if isinstance(data.get("shadow_streak"), dict) else {}
     shadow = {p: int(shadow.get(p) or 0) + 1 for p, (m, c, _) in rows.items()
@@ -4906,13 +4658,12 @@ def main(argv=None):
         swept = True
     except Exception as e:
         failures.append(f"sweep aborted: {type(e).__name__}: {e}")
-    mem, mem_acted, mem_alerts = [], 0, []
-    try:
-        if not args.only:
-            mem, mem_acted, got, mem_alerts = mem_recycle_round(cfg, now, seen, gathered, apply, live_run)
-            notes += got
-    except Exception as e:  # a recycle that could not be judged leaves the sessions as they are; the type only, a message may name a flag
-        notes.append(f"mem recycle: {type(e).__name__}")
+    mem_found, mem_floor = [], 0.0
+    try:  # stima-api#14336: a list for a person; a step that fails costs the round one note, never its report
+        closed_now = {s["tmux"] for s, _, outcome in seen if str(outcome).startswith("reaped")}
+        mem_found, mem_floor = mem_report([s for s in gathered if s.get("tmux") not in closed_now], cfg)
+    except Exception as e:
+        notes.append(f"memory report: {type(e).__name__}")
     # stima-api#11279: the bare-tmux and background candidates are read (read-only) before the shadow counter, which
     # counts them, and listed in previews too; only the live policy's own run acts on them, further down.
     bare = bg = bg_alive = tmux_ids = None
@@ -4992,10 +4743,9 @@ def main(argv=None):
     try:
         if not args.only:
             paths = path_rows(cfg, apply and live_run, seen, bare, bare_closed, bg, bg_stopped, exiting_closed,
-                              bg_counts.get("idle", 0), mem, mem_acted)
+                              bg_counts.get("idle", 0))
             unknown = {}
             alerts, due = round_alerts(cfg, paths, done_alive(seen, cfg, now, unknown), sdir, now, live_run, unknown)
-            alerts = alerts + mem_alerts
     except Exception as e:  # an alert that could not be judged is reported, never a reason to drop the report
         failures.append(f"alerts: {type(e).__name__}: {e}")
     try:
@@ -5024,6 +4774,8 @@ def main(argv=None):
                f"({dead} session files with no live process not listed)"]
     if paths:  # stima-api#11284: every path says whether it acts; a shadow path never reads as closing anything
         report += ["", "## Close paths (mode; candidates this round; acted)", *path_lines(paths)]
+    if mem_floor > 0:
+        report += ["", "## Memory", *mem_lines(mem_found, mem_floor)]
     if alerts:
         report += ["", "## Alerts", *[f"- {a}" for a in alerts]]
     if STATE_ROWS:
@@ -5043,6 +4795,9 @@ def main(argv=None):
     out.write_text("\n".join(report) + "\n")
     print(f"session-reaper {mode}: {len(rows)} sessions, {reaped} reaped, "
           f"{len(failures)} verification failures; report {out}")
+    if mem_floor > 0:
+        print(f"session-reaper memory: {len(mem_found)} at or above {mem_floor:g} MB, "
+              f"{sum(mb for mb, _ in mem_found):.0f} MB")
     if paths:
         print("session-reaper paths: " + "; ".join(f"{p}={m} {c} candidates {a} acted" for p, (m, c, a) in paths.items()))
     # stima-api#12322: the report is overwritten each round, so the no-agent lines also go to the log, with the round's
@@ -5057,8 +4812,6 @@ def main(argv=None):
             alert(cfg, due, "session-reaper: sessions are not being closed:")
         else:
             print("session-reaper: would alert (not the live policy run): " + "; ".join(due))
-    if mem_alerts and live_run:  # an unconfirmed restart is not "sessions are not being closed": its own title
-        alert(cfg, mem_alerts, "session-reaper: memory recycle:")
     if failures:
         alert(cfg, failures)
         return 1
