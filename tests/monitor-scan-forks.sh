@@ -8,10 +8,13 @@
 #
 # Three things are held here:
 #   1. the pids signalled over a table that walks every branch are the ones origin/main
-#      signalled (the list below was produced by the script at 1501e23 on this table);
+#      signalled (the list below was produced by the script at 1501e23 on this table), and one
+#      row is taken by the group scan alone, so a group scan that skips too much is seen;
 #   2. the number of awk, grep and ps runs does not grow with the number of processes;
-#   3. every alternative of every selector pattern contains one of the skip's words, so a
-#      pattern added later without its word fails here and not on a host.
+#   3. every alternative of every selector pattern must match one of the skip's words (a
+#      word inside a group, a class or before `?`, `*`, `{` does not count), and a selector
+#      of a shape this file cannot read fails: a pattern added later without its word
+#      fails here and not on a host.
 set -uo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -110,14 +113,23 @@ cat > "$T" <<'EOF'
 960043 4242 ? 0.0 0.1 08:00:00 npm exec mcp-qtty
 
 960044 4242 ?? 0.0 0.1 05:00:00 npm exec mcp-fresh
+960045 1 ?? 0.0 0.1 00:10 node /usr/local/bin/codex
 EOF
 
-want="960001 960003 960005 960006 960007 960008 960009 960011 960012 960014 960015 960016 960018 960019 960020 960025 960026 960028 960040 960041 960042 960043 "
+want="960001 960003 960005 960006 960007 960008 960009 960011 960012 960014 960015 960016 960018 960019 960020 960025 960026 960028 960040 960041 960042 960043 960045 "
 got="$(run_monitor "$T")"
 if [ "$got" = "$want" ]; then
   ok "the table that walks every branch signals the pids origin/main signalled"
 else
   bad "signalled pids changed: got [$got] want [$want]"
+fi
+# 960045 is a bare `codex` that leads its own group: the fallback scan rebuilds the command with a trailing
+# space, so its `$` alternative cannot match there and only the group scan takes this row. A group scan that
+# skipped every leader would leave the list above one pid short and this line out of the log.
+if grep -q 'KILL group PGID=960045 ' "$tmp/home/.cc-reaper/logs/monitor.log" 2>/dev/null; then
+  ok "the group scan, and not the fallback, took the group led by a bare codex"
+else
+  bad "no 'KILL group PGID=960045' line in the monitor's log"
 fi
 if [ ! -s "$tmp/unstubbed" ]; then
   ok "every ps call the monitor made is one the table answers"
@@ -170,22 +182,59 @@ def alternatives(pattern):
         else:
             cur += ch
     return out + [cur]
+def required(alt):
+    # The text every match of this alternative must hold, as a list of pieces: a group, a class, `.` and a
+    # letter that `?`, `*` or `{` makes optional are cut out, since a word found only there proves nothing.
+    out, cur, depth, i = [], "", 0, 0
+    while i < len(alt):
+        ch = alt[i]
+        nxt = alt[i + 1] if i + 1 < len(alt) else ""
+        if ch == "\\" and nxt:
+            if depth == 0:
+                cur += nxt
+            i += 2
+            continue
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+            out.append(cur); cur = ""
+            if nxt and nxt in "?*+{":
+                i += 1
+        elif depth == 0:
+            if nxt and nxt in "?*{":
+                out.append(cur); cur = ""
+                i += 1
+            elif ch in ".^$+|":
+                out.append(cur); cur = ""
+            else:
+                cur += ch
+        i += 1
+    return out + [cur]
+def carries(alt, names):
+    return any(w in piece for piece in required(alt) for w in names)
 def body(name):
     b = re.search(r"^%s\(\) \{\n(.*?)^\}" % re.escape(name), src, re.M | re.S)
     if not b:
         sys.exit(f"no function {name}")
     return b.group(1)
 selectors = ["is_existing_orphan_cmd", "is_agent_browser_cmd", "is_puppeteer_chrome_cmd", "is_codex_agent_cmd", "is_agent_mcp_cmd"]
-called = set(re.findall(r"\b(is_[a-z_]+_cmd)\b", body("is_cleanup_candidate")))
+candidate = body("is_cleanup_candidate")
+called = set(re.findall(r"\b(is_[a-z_]+_cmd)\b", candidate))
 if called != set(selectors) | {"is_protected_cmd"}:
     sys.exit(f"is_cleanup_candidate calls {sorted(called)}: a new selector needs its scan word and a line here")
+if re.search(r"\bgrep\b|\bhas_user_rule\b|=~", candidate):
+    sys.exit("is_cleanup_candidate selects by something other than the five selectors: the scan words do not cover it")
+SELECT = re.compile(r'  echo "\$cmd" \| grep -qE "([^"]+)"\n\Z')
+REFUSE = re.compile(r'  if echo "\$cmd" \| grep -qE "[^"]+"; then\n    return 1\n  fi\n')
 bad = []
 for name in selectors:
-    pats = re.findall(r'grep -qE "([^"]+)"', body(name))
-    if not pats:
-        sys.exit(f"{name}: no pattern found")
-    for alt in alternatives(pats[-1]):
-        if not any(w in alt for w in words):
+    text = body(name).replace("  local cmd=$1\n", "", 1)
+    got = SELECT.search(text)
+    if not got or REFUSE.sub("", text[:got.start()]):
+        sys.exit(f"{name}: not `local cmd`, refusals that return 1, then one selecting grep; this check cannot read it")
+    for alt in alternatives(got.group(1)):
+        if not carries(alt, words):
             bad.append(f"{name}: {alt}")
 leader = re.search(r'leader_cmd" \| grep -qE "([^"]+)"', src)
 if not leader:
@@ -195,8 +244,13 @@ if not lm:
     sys.exit("no _CC_MON_LEADER_RE in the monitor")
 lwords = lm.group(1).split("|")
 for alt in alternatives(leader.group(1)):
-    if not any(w in alt for w in lwords):
+    if not carries(alt, lwords):
         bad.append(f"group leader: {alt}")
+for alt, names, want in (("npx.*(mcp|foo)-server", words, False), ("codex?", words, False), ("node.*mcp*", words, False),
+                         ("[m]cp-x", words, False), ("npx.*mcp-server", words, True), ("worker-service\\.cjs", words, True),
+                         ("/codex/codex( --yolo| resume|$)", lwords, True), ("a(mcp)+b", words, False)):
+    if carries(alt, names) != want:
+        sys.exit(f"this check reads {alt!r} wrongly")
 if bad:
     sys.exit("no scan word in: " + "; ".join(bad))
 PY

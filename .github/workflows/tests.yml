@@ -58,6 +58,14 @@ jobs:
         run: bash tests/orphan-process-reaper.sh
       - name: monitor-scan-forks
         run: bash tests/monitor-scan-forks.sh
+      - name: monitor-selection
+        run: bash tests/monitor-selection.sh
+      - name: never-kill
+        run: bash tests/never-kill.sh
+      - name: launchd-process-rules
+        run: bash tests/launchd-process-rules.sh
+      - name: cc-reaper-monitor-npm-exec
+        run: bash tests/cc-reaper-monitor-npm-exec.sh
       - name: disk-janitor
         run: bash tests/disk-janitor.sh
       - name: host-temp-reaper
