@@ -3,6 +3,14 @@
 ## [Unreleased]
 
 ### Fixed
+- **`cc-reaper-monitor.sh`: a process the monitor will not signal costs no process (stima-api #14336).** The scan
+  ran seven `awk` and up to seven `grep` for every line of the process table and a `ps` plus a `grep` for every
+  orphan group leader: about 17,000 process starts a run on a host with 592 processes and 350 leaders, every
+  10 minutes, seen as 744 process starts a second system-wide. Both scans now skip, with shell builtins, each line
+  that holds none of the words a selector pattern needs (`_CC_MON_SCAN_RE`, `_CC_MON_LEADER_RE`); a line that
+  holds one goes through the unchanged selectors. `tests/monitor-scan-forks.sh`: the pids signalled over a table
+  that walks every branch are the ones signalled before, 500 daemons cost 4 `awk`, `grep` and `ps` runs (8,003
+  before), and every alternative of every selector pattern contains one of the words.
 - **`session-reaper.py`: a stopped background session leaves its row in `closed-sessions.md` (stima-api #14027).**
   `claude stop` of a background session wrote nowhere but the rewritten-every-round report, so a stop could not be
   judged afterwards and had no resume line. Each stop now appends the name, the session id, the reason as judged

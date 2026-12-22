@@ -191,6 +191,14 @@ is_existing_orphan_cmd() {
   echo "$cmd" | grep -qE "claude.*stream-json|node.*mcp-server|npx.*mcp-server|npm exec.*mcp-server|worker-service\.cjs|bun.*worker-service|node.*claude.*subagent"
 }
 
+# stima-api#14336: the words a command line must hold for a selector below to match it; every alternative of
+# every selector pattern contains one (tests/monitor-scan-forks.sh holds that, so a pattern added without its
+# word fails there). The scans skip, with shell builtins only, each line that holds none: a process the monitor
+# will not signal costs no process. Measured 2026-12-22 on 592 processes and 350 orphan group leaders: about
+# 17,000 process starts a run before, under 300 after.
+_CC_MON_SCAN_RE='stream-json|mcp|worker-service|subagent|agent-browser|puppeteer_dev_chrome_profile-|codex'
+_CC_MON_LEADER_RE='stream-json|codex'
+
 is_cleanup_candidate() {
   local ppid=$1
   local tty=$2
@@ -238,7 +246,14 @@ fi
 # Kill entire group at once — catches siblings that pattern matching might miss.
 killed_pgids=()
 orphan_pgids=$(ps -eo pid,ppid,pgid 2>/dev/null | awk '$1 == $3 && $2 == 1 {print $3}' | sort -u)
+# One read of the table names the pids whose command line holds a leader word; a group led by any other
+# pid cannot match the leader pattern below and is skipped without a `ps` of its own.
+leader_maybe=" "
+while read -r _cc_lp _cc_x _cc_x _cc_x _cc_x _cc_x _cc_lc; do
+  [[ "$_cc_lc" =~ $_CC_MON_LEADER_RE ]] && leader_maybe="$leader_maybe$_cc_lp "
+done < <(ps -eo pid=,ppid=,tty=,%cpu=,%mem=,etime=,command= 2>/dev/null)
 for pgid in $orphan_pgids; do
+  case "$leader_maybe" in *" $pgid "*) ;; *) continue ;; esac
   # SAFETY: Only kill groups whose leader is a Claude/Codex agent process.
   # Never match by group membership — that risks killing Chrome, Cursor, or other apps
   # whose process groups happen to contain a "claude" or "mcp" subprocess.
@@ -261,6 +276,7 @@ kill_pids=()
 
 while IFS= read -r line; do
   [ -z "$line" ] && continue
+  [[ "$line" =~ $_CC_MON_SCAN_RE ]] || continue
   pid=$(echo "$line" | awk '{print $1}')
   ppid=$(echo "$line" | awk '{print $2}')
   tty=$(echo "$line" | awk '{print $3}')

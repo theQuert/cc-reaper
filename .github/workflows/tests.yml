@@ -56,6 +56,8 @@ jobs:
         run: python3 tests/dev-server-reaper.py
       - name: orphan-process-reaper
         run: bash tests/orphan-process-reaper.sh
+      - name: monitor-scan-forks
+        run: bash tests/monitor-scan-forks.sh
       - name: disk-janitor
         run: bash tests/disk-janitor.sh
       - name: host-temp-reaper
