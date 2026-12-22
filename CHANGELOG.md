@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+- **`resource-watch.sh`: each snapshot line says how many pages were swapped out since the last round (stima-api
+  #14336).** `swapped_out=<pages>` follows `kzone_rate=`, from the Swapouts count the script already reads and
+  keeps; `?` on the first round, when unreadable, or after a restart. Used swap is a stock that stays high after
+  the paging stops (5 to 6 GiB all of 2026-12-22 with no swapouts in a 40-second read), so a reader that gates
+  work on memory could not tell paging from old swap out of this log; nothing here decides or alerts on it.
+
 ### Fixed
 - **`session-reaper.py`: a stopped background session leaves its row in `closed-sessions.md` (stima-api #14027).**
   `claude stop` of a background session wrote nowhere but the rewritten-every-round report, so a stop could not be
