@@ -50,6 +50,8 @@ jobs:
         run: python3 tests/test_session_reaper_no_agent.py
       - name: session-reaper-done-release
         run: python3 tests/test_session_reaper_done_release.py
+      - name: session-reaper-mem-report
+        run: python3 tests/test_session_reaper_mem_report.py
       - name: gce-disk-watch
         run: python3 tests/gce-disk-watch.py
       - name: dev-server-reaper
