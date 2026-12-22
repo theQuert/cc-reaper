@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+- **`session-reaper.py`: `MEM_RECYCLE` recycles an idle session that grew past 2 GiB (stima-api #14336).** Measured
+  2026-12-22: a 31-day-old session held 3,763 MB (2,539 MB of it compressed) and a 15-day-old one 2,837 MB, against 64
+  to 416 MB for sessions started the same day; the grown memory lands in swap. A session idle `MEM_RECYCLE_IDLE_MINUTES`
+  (30) whose `footprint` is at least `MEM_RECYCLE_MIN_MB` (2048) and that only soft keep reasons hold (an idle wait, a
+  claim, uncommitted or unpushed work, a missing handoff file; everything else blocks, so a reason added later does
+  too) is a candidate. `shadow`, the default, lists each candidate and a `MEM_RECYCLE` row in the close paths and closes
+  nothing; `apply` closes at most `MEM_RECYCLE_MAX` (1) a round, largest first, and starts `claude --resume <id>` with
+  the old launch flags in a tmux session of the same name; an unconfirmed restart is an alert, never retried, and the
+  next round reports `recycled <name>: <before> -> <after> MB`. Only a pull request sets `apply`.
+
 ### Fixed
 - **`session-reaper.py`: a stopped background session leaves its row in `closed-sessions.md` (stima-api #14027).**
   `claude stop` of a background session wrote nowhere but the rewritten-every-round report, so a stop could not be

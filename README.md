@@ -825,7 +825,7 @@ the deployed config sets `APPLY=1`.**
   does not void `SESSION-DONE`. The report marks such rows `(since last activity; system input ignored)`.
 - **Close paths:** each round's report has a `Close paths` section and the launchd log a
   `session-reaper paths:` line: every path (`IDLE`, `DONE_GRACE`, `STATE_DONE`, `ORACLE_NOT_MINE`,
-  `BARE_TMUX`, `BG_STOP`, and `EXITING_SHELL` for the bare shell an unconfirmed `exiting` record
+  `BARE_TMUX`, `BG_STOP`, `MEM_RECYCLE`, and `EXITING_SHELL` for the bare shell an unconfirmed `exiting` record
   left) with its mode, its candidates and what it acted on. A `shadow` path only
   reports. Each shadow path is promoted to `apply` by its own clean-round counter
   (`SHADOW_CLEAN_ROUNDS`): a round counts for a path that was evaluated without error, with candidates or
@@ -860,6 +860,19 @@ the deployed config sets `APPLY=1`.**
   shadow rounds, and is stopped only while both modes are `apply`. At `apply` each is judged again from a fresh roster, job state and `ps`, then
   stopped with `claude stop <short>`, at most `BG_STOP_MAX` a round; a spare is never in the roster
   and never touched. `BARE_TMUX` likewise re-reads tmux right before each close.
+- **Memory recycle (`MEM_RECYCLE`, shadow by default, stima-api#14336):** a long-lived session grows (31 days:
+  3,763 MB, 2,539 MB of it compressed, which `ps` rss does not count) and the memory lands in swap. An interactive
+  session idle `MEM_RECYCLE_IDLE_MINUTES` (30) whose claude process holds `MEM_RECYCLE_MIN_MB` (2048) or more
+  (`/usr/bin/footprint`, compressed pages included; unreadable is no candidate), alone in a tmux session no client is
+  attached to, at an empty prompt, and kept only by `idle:`, a claim (`claim-unknown`, `issue-unknown:`, `issue-open:`,
+  `check-by-`, `open-pr`, `named-claim:`, `owed-step:`), `uncommitted:`, `unpushed:` or `handoff-missing:` is a
+  candidate; any other keep reason (a subagent, shell, loop or scheduled task, a question, a protected or `NEVER_CLOSE`
+  name, a reason added later) blocks it. `shadow` lists each candidate (tmux name, short id, MB, idle minutes) and closes
+  nothing; `apply` closes at most `MEM_RECYCLE_MAX` (1) a round, largest first, the way the idle close does (record
+  first, `/exit`, tmux session killed; no claim comment, no closed-sessions entry), then starts
+  `claude --resume <id>` with its launch flags in a tmux session of the same name and directory. A restart that is not
+  confirmed (a claude under the new pane at two checks) is an alert and is never retried; the next round that sees the
+  id under a new pid reports `recycled <name>: <before> -> <after> MB`. Only a pull request sets `apply`.
 - **Alerts:** a session alive `DONE_ALERT_HOURS` after its `SESSION-DONE` with every claim closed
   (or, with no card open, one card unreadable for `DONE_ALERT_HOURS`),
   two rounds in a row in which the acting paths had candidates and closed none, or a shadow path with
