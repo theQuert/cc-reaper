@@ -31,6 +31,7 @@ NOW = 1_800_000_000.0
 SOFT = ["idle:45<60min", "claim-unknown"]
 SID = "11111111-aaaa-bbbb-cccc-222222222222"
 SID2 = "33333333-aaaa-bbbb-cccc-444444444444"
+PLAIN = ["claude", "--name", "other"]  # an argv that asks for no permission mode
 # What `/usr/bin/footprint -f bytes --noCategories -p <pid>` printed for a claude pid on this host (2026-12-22).
 SAMPLE = """======================================================================
 claude [81576]: 64-bit    Footprint: 2988052488 B (16384 bytes per page)
@@ -50,6 +51,14 @@ class Fixture(unittest.TestCase):
                         MEM_RECYCLE="apply", REAPED_DIR=str(self.d / "reaped"), CLOSED_LOG=str(self.d / "closed.md"),
                         STATE_DIR=str(self.d / "state"))
 
+    @property
+    def settings(self):
+        return self.d / "settings.json"  # the person's file: absent until a test writes the default mode
+
+    def default_mode(self, mode, extra=None):
+        self.settings.write_text(json.dumps({"permissions": {"defaultMode": mode}, "env": {"TOKEN": "SECRET-SETTINGS"},
+                                             **(extra or {})}))
+
     def session(self, **kw):
         f = self.d / f"{kw.get('tmux', 'work')}.json"
         f.write_text(json.dumps({"status": "idle", "statusUpdatedAt": 1}))
@@ -65,10 +74,13 @@ class Fixture(unittest.TestCase):
 class Host:
     """A fake tmux and ps. Sessions by pane: %9 work ($3, claude 4242 under shell 500), %10 other ($4, claude 4343 under
     shell 501). /exit ends a claude, kill-session removes its session, new-session starts one (restart: up, dies,
-    refused). `calls` is every tmux call in order, `events` the changes in order."""
+    refused, flash). `layout` "shared": another window joins the session once claude has exited, so the close kills
+    the pane only; "direct": claude is the pane's own process, so its exit takes the pane and the session with it.
+    `calls` is every tmux call in order, `events` the changes in order."""
 
-    def __init__(self, restart="up", attached="0", draft=False):
+    def __init__(self, restart="up", attached="0", draft=False, layout="shell"):
         self.calls, self.events, self.restart, self.attached, self.draft = [], [], restart, attached, draft
+        self.layout, self.gone_panes, self.new_name = layout, set(), None
         self.panes = {"%9": ["work", "$3", 500, 4242], "%10": ["other", "$4", 501, 4343]}
         self.alive = {4242: True, 4343: True}
         self.sessions = {"$3": True, "$4": True}
@@ -82,11 +94,16 @@ class Host:
         if op == "send-keys" and a[-1] == "Enter":
             self.alive[self.panes[a[2]][3]] = False
             self.events.append("exit")
+            if self.layout == "direct":
+                self.sessions[self.panes[a[2]][1]] = False
+        if op == "kill-pane":
+            self.gone_panes.add(a[2])
+            self.events.append("kill-pane")
         if op == "kill-session":
             self.sessions[a[2]] = False
             self.events.append("kill")
         if op == "new-session":
-            self.new_cmd = a[-1]
+            self.new_cmd, self.new_name = a[-1], a[a.index("-s") + 1]
             self.events.append("new-session")
             if self.restart == "refused":
                 return 1, ""
@@ -98,16 +115,18 @@ class Host:
         if op == "list-panes":
             return (0, "700\n") if self.sessions.get("$new") else (1, "")
         if op == "has-session":
-            return (0, "") if self.sessions.get(a[2]) else (1, "")
+            names = {p[0] for p in self.panes.values() if self.sessions.get(p[1])}
+            names |= {self.new_name} if self.sessions.get("$new") else set()
+            return (0, "") if (a[2][1:] in names if a[2].startswith("=") else self.sessions.get(a[2])) else (1, "")
         return 0, ""
 
     def pane_state(self, pane):
         p = self.panes.get(pane)
-        if not p or not self.sessions.get(p[1]):
+        if not p or not self.sessions.get(p[1]) or pane in self.gone_panes:
             return None
         screen = "❯ half written" if self.draft else "❯\xa0"
         return {"session": p[0], "session_id": p[1], "pane_pid": p[2], "cx": 14 if self.draft else 2, "cy": 0,
-                "alone": True, "screen": screen}
+                "alone": not (self.layout == "shared" and not self.alive[p[3]]), "screen": screen}
 
     def cursor_line(self, state):
         return "❯ /exit" if self.typed and not self.draft else state["screen"].replace("\xa0", " ").rstrip()
@@ -144,9 +163,10 @@ class Host:
 
 
 class Candidates(Fixture):
-    def found(self, seen, mb=3000.0, host=None, **cfg):
+    def found(self, seen, mb=3000.0, host=None, argv=PLAIN, **cfg):
         with (host or Host()):
-            return reaper.mem_recycle_candidates(seen, dict(self.cfg, **cfg), lambda pid: mb)
+            return reaper.mem_recycle_candidates(seen, dict(self.cfg, **cfg), lambda pid: mb, lambda pid: argv,
+                                                 self.settings)
 
     def test_a_big_idle_session_kept_by_soft_reasons_only_is_a_candidate(self):
         self.assertEqual([(mb, s["tmux"]) for mb, s in self.found(self.seen(self.session()))], [(3000.0, "work")])
@@ -223,8 +243,12 @@ class Candidates(Fixture):
         footprint = lambda pid: asked.append(pid)  # noqa: E731
         seen = self.seen(self.session(), self.session(tmux="b", pane="%10", pid=4343, idle_min=3))
         with Host():
-            self.assertEqual(reaper.mem_recycle_candidates(seen, self.cfg, footprint), [])
+            argv_asked = []
+            reader = lambda pid: argv_asked.append(pid) or PLAIN  # noqa: E731
+            self.assertEqual(reaper.mem_recycle_candidates(seen, self.cfg, footprint, reader), [])
+            self.assertEqual(reaper.mem_recycle_candidates(seen, self.cfg, lambda pid: 1000.0, reader), [])
         self.assertEqual(asked, [4242])  # the session idle 3 min never reached the reader
+        self.assertEqual(argv_asked, [])  # the argv is read for a real candidate only: past the footprint floor
 
     def test_largest_footprint_first(self):
         seen = self.seen(self.session(), self.session(tmux="other", name="other", sid=SID2, pane="%10", pid=4343))
@@ -269,17 +293,56 @@ class LaunchFlags(unittest.TestCase):
         argv = ["claude", "--dangerously-skip-permissions", "--name", "a b", "--resume", "OLD", "--model", "opus",
                 "-c", "--session-id", "X", "--effort=high", "--add-dir", "/a", "/b", "-r", "--fork-session",
                 "a prompt that is not sent again"]
-        self.assertEqual(reaper.launch_args(argv), ["--dangerously-skip-permissions", "--name", "a b", "--model",
-                                                    "opus", "--effort=high", "--add-dir", "/a", "/b"])
+        self.assertEqual(reaper.launch_args(argv), ["--name", "a b", "--model", "opus", "--effort=high", "--add-dir",
+                                                    "/a", "/b"])
         self.assertEqual(reaper.launch_args(["claude", "--resume=OLD", "--continue", "--", "x"]), [])
         self.assertEqual(reaper.launch_args(["claude"]), [])
+
+    def test_a_permission_flag_is_never_carried_whatever_the_old_argv_holds(self):
+        cases = [["--dangerously-skip-permissions"], ["--allow-dangerously-skip-permissions"],
+                 ["--permission-mode", "plan"], ["--permission-mode=acceptEdits"], ["--permission-mode", "bypassPermissions"],
+                 ["--dangerously-skip-permissions", "--permission-mode", "plan", "--allow-dangerously-skip-permissions"],
+                 ["--permission-mode"]]
+        for flags in cases:
+            for pos in (0, 1):
+                with self.subTest(flags=flags, pos=pos):
+                    mid = ["--model", "opus"]
+                    argv = ["claude", *(flags + mid if pos else mid + flags), "--name", "x"]
+                    kept = reaper.launch_args(argv)
+                    self.assertEqual(kept, ["--model", "opus", "--name", "x"])
+                    self.assertFalse([k for k in kept if "permission" in k or k in ("plan", "acceptEdits")])
+
+    def test_the_mode_an_argv_asks_for(self):
+        mode = reaper.argv_permission_mode
+        self.assertEqual(mode(["claude", "--name", "x"]), "")
+        self.assertEqual(mode(["claude", "--dangerously-skip-permissions"]), "bypassPermissions")
+        self.assertEqual(mode(["claude", "--allow-dangerously-skip-permissions"]), "bypassPermissions")
+        self.assertEqual(mode(["claude", "--permission-mode", "plan"]), "plan")
+        self.assertEqual(mode(["claude", "--permission-mode=acceptEdits"]), "acceptEdits")
+        self.assertEqual(mode(["claude", "--dangerously-skip-permissions", "--permission-mode", "bypassPermissions"]),
+                         "bypassPermissions")
+        self.assertIsNone(mode(["claude", "--dangerously-skip-permissions", "--permission-mode", "plan"]))  # disagree
+
+
+class SettingsDefault(Fixture):
+    def test_only_the_default_mode_is_read(self):
+        self.default_mode("plan")
+        self.assertEqual(reaper.settings_default_mode(self.settings), "plan")
+
+    def test_unreadable_missing_or_odd_is_no_default(self):
+        self.assertEqual(reaper.settings_default_mode(self.settings), "")
+        self.settings.write_text("{not json")
+        self.assertEqual(reaper.settings_default_mode(self.settings), "")
+        for doc in ({}, {"permissions": None}, {"permissions": []}, {"permissions": {"defaultMode": 3}}, [1]):
+            self.settings.write_text(json.dumps(doc))
+            self.assertEqual(reaper.settings_default_mode(self.settings), "", doc)
 
 
 class Round(Fixture):
     def two(self):
         return self.seen(self.session(), self.session(tmux="other", name="other", sid=SID2, pane="%10", pid=4343))
 
-    def run_round(self, host, seen, mode="apply", apply=True, live=True, sizes=None, argv=None, **cfg):
+    def run_round(self, host, seen, mode="apply", apply=True, live=True, sizes=None, argv=PLAIN, **cfg):
         sizes = sizes or {4242: 2500.0, 4343: 3500.0}
         events = host.events
         real_record = reaper.write_record
@@ -288,7 +351,6 @@ class Round(Fixture):
             events.append("record")
             return real_record(*a, **k)
         extra = [mock.patch.object(reaper, "write_record", side_effect=record),
-                 mock.patch.object(reaper, "proc_argv", return_value=argv),
                  mock.patch.object(reaper, "finish_close"), mock.patch.object(reaper, "comment"),
                  mock.patch.object(reaper, "verify", return_value=[])]
         with host:
@@ -296,8 +358,8 @@ class Round(Fixture):
             with ExitStack() as es:
                 started = [es.enter_context(m) for m in extra]
                 out = reaper.mem_recycle_round(dict(self.cfg, MEM_RECYCLE=mode, **cfg), NOW, seen, [], apply, live,
-                                               lambda pid: sizes[pid])
-            self.finish_close, self.comment = started[2], started[3]
+                                               lambda pid: sizes[pid], lambda pid: argv, self.settings)
+            self.finish_close, self.comment = started[1], started[2]
         return out
 
     def test_shadow_reports_the_candidates_and_changes_nothing(self):
@@ -339,6 +401,7 @@ class Round(Fixture):
 
     def test_apply_recycles_one_of_two_the_larger_in_the_order_record_close_restart(self):
         host = Host()
+        self.default_mode("bypassPermissions")  # the person's own default: a plain resume gives the same mode
         argv = ["claude", "--dangerously-skip-permissions", "--name", "other", "--resume", "OLD-ID", "--model", "opus",
                 "--append-system-prompt", "SECRET-ARGV-VALUE"]
         found, acted, notes, alerts = self.run_round(host, self.two(), argv=argv)
@@ -349,11 +412,11 @@ class Round(Fixture):
         self.assertFalse([c for c in host.calls if "%9" in c and c[0] != "display"], "the smaller session was touched")
         new = [c for c in host.calls if c[0] == "new-session"][0]
         self.assertEqual(new[:6], ("new-session", "-d", "-s", "other", "-c", "/w"))
-        self.assertEqual(new[-1], "/usr/local/bin/claude --dangerously-skip-permissions --name other --model opus "
+        self.assertEqual(new[-1], "/usr/local/bin/claude --name other --model opus "
                                   f"--append-system-prompt SECRET-ARGV-VALUE --resume {SID2}")
         self.assertNotIn("OLD-ID", new[-1])
-        self.assertIn(f"mem recycle: recycled other (33333333) at 3500 MB, restarted with claude --resume "
-                      "(launch flags kept)", notes)
+        self.assertNotIn("permission", new[-1])
+        self.assertIn("mem recycle: recycled other (33333333) at 3500 MB, restarted with claude --resume", notes)
         self.assertEqual(alerts, [])
         rec = json.loads((self.d / "reaped" / "other.json").read_text())
         self.assertEqual((rec["status"], rec["recycle"]["outcome"], rec["recycle"]["before_mb"], rec["claims"]),
@@ -375,19 +438,107 @@ class Round(Fixture):
         _, _, notes, alerts = self.run_round(host, self.two(), argv=argv)
         self.assertNotIn("SECRET-ARGV-VALUE", "\n".join([*notes, *alerts]))
 
-    def test_an_argv_that_cannot_be_read_restarts_with_a_plain_resume_and_says_so(self):
+    BLOCKED = "a plain resume would change its permission mode; the default mode in settings is a person's step"
+
+    def listed(self, notes, who="other 33333333 3500 MB idle 45 min"):
+        return [n for n in notes if n.startswith(f"mem recycle: candidate {who}")]
+
+    def test_the_permission_mode_rows_in_every_mode_of_the_key(self):
+        bypass, plan = ["claude", "--dangerously-skip-permissions", "--name", "o"], ["claude", "--permission-mode", "plan"]
+        rows = [  # argv, the settings default ("" none), recycled
+            ("no mode, no default", PLAIN, "", True), ("no mode, a default", PLAIN, "plan", True),
+            ("bypass flag, same default", bypass, "bypassPermissions", True),
+            ("allow flag, same default", ["claude", "--allow-dangerously-skip-permissions"], "bypassPermissions", True),
+            ("mode flag, same default", plan, "plan", True),
+            ("mode=value, same default", ["claude", "--permission-mode=plan"], "plan", True),
+            ("bypass flag, no default", bypass, "", False), ("bypass flag, another default", bypass, "plan", False),
+            ("mode flag, another default", plan, "acceptEdits", False),
+            ("flags that disagree", ["claude", "--dangerously-skip-permissions", "--permission-mode", "plan"], "plan", False)]
+        for label, argv, default, recycled in rows:
+            for mode in ("shadow", "apply"):
+                with self.subTest(label, mode=mode):
+                    shutil.rmtree(self.d / "reaped", ignore_errors=True)
+                    self.settings.unlink(missing_ok=True)
+                    if default:
+                        self.default_mode(default)
+                    host = Host()
+                    found, acted, notes, alerts = self.run_round(host, self.two(), mode=mode, argv=argv)
+                    self.assertEqual(len(found), 2)  # listed either way
+                    line = self.listed(notes)
+                    self.assertEqual(len(line), 1)
+                    self.assertEqual(line[0].endswith(f"(not recycled: {self.BLOCKED})"), not recycled, line)
+                    self.assertEqual(acted, 1 if recycled and mode == "apply" else 0)
+                    news = [c for c in host.calls if c[0] == "new-session"]
+                    self.assertEqual(len(news), 1 if recycled and mode == "apply" else 0)
+                    for n in news:
+                        self.assertNotIn("permission", n[-1])
+
+    def test_an_argv_that_cannot_be_read_is_listed_never_recycled_and_nothing_is_closed(self):
+        for mode in ("shadow", "apply"):
+            with self.subTest(mode):
+                host = Host()
+                found, acted, notes, alerts = self.run_round(host, self.two(), mode=mode, argv=None)
+                self.assertEqual((len(found), acted, alerts), (2, 0, []))
+                self.assertEqual(self.listed(notes), ["mem recycle: candidate other 33333333 3500 MB idle 45 min "
+                                                      "(not recycled: launch flags unreadable)"])
+                self.assertEqual([c for c in host.calls if c[0] in ("send-keys", "kill-session", "new-session")], [])
+                self.assertFalse(any("plain claude --resume" in n for n in notes))
+
+    def test_a_larger_candidate_that_cannot_be_recycled_does_not_use_the_rounds_one_recycle(self):
         host = Host()
-        _, acted, notes, _ = self.run_round(host, self.two(), argv=None)
+        argvs = {4242: PLAIN, 4343: ["claude", "--dangerously-skip-permissions"]}  # the larger asks for bypass, no default
+        seen = self.two()
+        sizes = {4242: 2500.0, 4343: 3500.0}
+        with host:
+            found, acted, notes, alerts = reaper.mem_recycle_round(
+                self.cfg, NOW, seen, [], True, True, lambda pid: sizes[pid], lambda pid: argvs[pid], self.settings)
+        self.assertEqual([(s["tmux"], bool(s["mem_blocked"])) for _, s in found], [("other", True), ("work", False)])
         self.assertEqual(acted, 1)
-        self.assertEqual([c for c in host.calls if c[0] == "new-session"][0][-1],
-                         f"/usr/local/bin/claude --resume {SID2}")
-        self.assertTrue(any("launch flags unreadable: plain claude --resume" in n for n in notes), notes)
+        self.assertTrue(any(n.startswith("mem recycle: recycled work (11111111)") for n in notes), notes)
+        self.assertFalse([c for c in host.calls if c[0] in ("send-keys", "kill-session", "new-session") and "%10" in c])
+        self.assertEqual(reaper.path_rows(self.cfg, True, [], [], 0, [], 0, mem=found, mem_acted=acted)["MEM_RECYCLE"],
+                         ("apply", 2, 1))
+        # only the blocked one: a candidate, acted 0
+        with Host():
+            found, acted, _, _ = reaper.mem_recycle_round(self.cfg, NOW, seen[1:], [], True, True,
+                                                          lambda pid: sizes[pid], lambda pid: argvs[4343], self.settings)
+        self.assertEqual(reaper.path_rows(self.cfg, True, [], [], 0, [], 0, mem=found, mem_acted=acted)["MEM_RECYCLE"],
+                         ("apply", 1, 0))
+
+    def test_a_standing_candidate_a_person_holds_is_not_a_zero_reap_alert(self):
+        rows = {"IDLE": ("apply", 0, 0), "MEM_RECYCLE": ("apply", 1, 0)}
+        for at in (NOW, NOW + 1800, NOW + 3600):
+            lines, due = reaper.round_alerts(self.cfg, rows, [], self.d / "alerts", at, True)
+        self.assertEqual((lines, due), ([], []))
+        rows = {"IDLE": ("apply", 1, 0)}  # the check still works for a path that should have acted
+        for at in (NOW + 7200, NOW + 9000):
+            lines, due = reaper.round_alerts(self.cfg, rows, [], self.d / "alerts", at, True)
+        self.assertEqual(len(due), 1)
+
+    def test_a_session_that_is_not_alone_at_kill_time_is_closed_not_restarted_and_that_is_an_alert(self):
+        host = Host(layout="shared")
+        found, acted, notes, alerts = self.run_round(host, self.two())
+        self.assertEqual(acted, 1)
+        self.assertEqual(host.events, ["record", "exit", "kill-pane"])
+        self.assertEqual([c for c in host.calls if c[0] in ("new-session", "kill-session")], [])
+        self.assertIn("mem recycle: closed other (33333333) at 3500 MB, not restarted", notes)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("other (33333333) was closed at 3500 MB and not restarted: its tmux session is still there", alerts[0])
+        self.assertIn(f"claude --resume {SID2}", alerts[0])
         rec = json.loads((self.d / "reaped" / "other.json").read_text())
-        self.assertEqual(rec["recycle"]["launch_flags"], "plain resume")
+        self.assertEqual((rec["status"], rec["recycle"]["outcome"]), ("reaped", "not-restarted"))
+        self.assertFalse((self.d / "state" / "mem-recycle.json").exists())
+
+    def test_a_claude_that_is_the_panes_own_process_takes_its_session_with_it_and_is_restarted(self):
+        host = Host(layout="direct")  # killed_session is False here: reap found no pane left to kill
+        found, acted, notes, alerts = self.run_round(host, self.two())
+        self.assertEqual((acted, alerts), (1, []))
+        self.assertEqual(host.events, ["record", "exit", "new-session"])
+        self.assertTrue(any(n.startswith("mem recycle: recycled other (33333333)") for n in notes), notes)
 
     def test_the_cap_is_a_key(self):
         host = Host()
-        _, acted, _, _ = self.run_round(host, self.two(), argv=None, MEM_RECYCLE_MAX="2")
+        _, acted, _, _ = self.run_round(host, self.two(), MEM_RECYCLE_MAX="2")
         # the fake host knows one restart: the second close is attempted, the cap is what stops a third
         self.assertEqual(acted, 2)
         self.assertEqual(len([c for c in host.calls if c[0] == "new-session"]), 2)
@@ -397,7 +548,7 @@ class Round(Fixture):
             with self.subTest(restart):
                 shutil.rmtree(self.d / "reaped", ignore_errors=True)
                 host = Host(restart=restart)
-                _, acted, notes, alerts = self.run_round(host, self.two(), argv=None)
+                _, acted, notes, alerts = self.run_round(host, self.two())
                 self.assertEqual(acted, 1)
                 self.assertEqual(len(alerts), 1)
                 self.assertIn(f"other (33333333) was closed at 3500 MB and its restart is not confirmed (not retried)",
@@ -413,14 +564,14 @@ class Round(Fixture):
         seen = self.two()
         with open(seen[1][0]["file"], "w") as fh:  # the larger session was prompted since gather
             json.dump({"status": "busy", "statusUpdatedAt": 2}, fh)
-        found, acted, notes, _ = self.run_round(host, seen, argv=None)
+        found, acted, notes, _ = self.run_round(host, seen)
         self.assertEqual(acted, 1)
         self.assertTrue(any(n.startswith("mem recycle: kept other (33333333) (skipped:session-changed)") for n in notes))
         self.assertTrue(any(n.startswith("mem recycle: recycled work") for n in notes))
 
     def test_the_next_round_reports_before_and_after_once(self):
         host = Host()
-        self.run_round(host, self.two(), argv=None)
+        self.run_round(host, self.two())
         again = [{"sid": SID2, "pid": 700, "start": "t1"}, {"sid": SID, "pid": 4242, "start": "t0"}]
         sizes = {700: 410.0}
         got = reaper.mem_recycled_notes(self.cfg, again, NOW + 1800, True, lambda pid: sizes[pid])
@@ -428,7 +579,7 @@ class Round(Fixture):
         self.assertEqual(reaper.mem_recycled_notes(self.cfg, again, NOW + 3600, True, lambda pid: sizes[pid]), [])
 
     def test_the_same_pid_is_not_a_recycle_and_a_preview_keeps_the_entry(self):
-        self.run_round(Host(), self.two(), argv=None)
+        self.run_round(Host(), self.two())
         same = [{"sid": SID2, "pid": 4343, "start": "t0"}]
         self.assertEqual(reaper.mem_recycled_notes(self.cfg, same, NOW + 1800, True, lambda pid: 1.0), [])
         new = [{"sid": SID2, "pid": 700, "start": "t1"}]
@@ -455,7 +606,7 @@ class Main(Fixture):
                           mock.patch.object(reaper, "prefetch"), mock.patch.object(reaper, "recover_exiting", return_value=[]),
                           mock.patch.object(reaper, "decide", return_value=list(SOFT)),
                           mock.patch.object(reaper, "confirm_close", side_effect=lambda s, cfg, keep: keep),
-                          mock.patch.object(reaper, "proc_argv", return_value=None),
+                          mock.patch.object(reaper, "proc_argv", return_value=PLAIN),
                           mock.patch.object(reaper, "footprint_mb", return_value=3500.0),
                           mock.patch.object(reaper, "verify", return_value=[]), mock.patch.object(reaper, "write_done_markers", return_value=[])]:
                     es.enter_context(m)

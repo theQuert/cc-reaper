@@ -872,7 +872,11 @@ the deployed config sets `APPLY=1`.**
   first, `/exit`, tmux session killed; no claim comment, no closed-sessions entry), then starts
   `claude --resume <id>` with its launch flags in a tmux session of the same name and directory. A restart that is not
   confirmed (a claude under the new pane at two checks) is an alert and is never retried; the next round that sees the
-  id under a new pid reports `recycled <name>: <before> -> <after> MB`. Only a pull request sets `apply`.
+  id under a new pid reports `recycled <name>: <before> -> <after> MB`. Permission flags
+  (`--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`, `--permission-mode`) are never carried to
+  the restart, so a session launched with one is recycled only when `permissions.defaultMode` in `~/.claude/settings.json`
+  (the only key read) equals the mode the flag asked for; otherwise, or when its launch flags cannot be read, it is
+  listed `not recycled` and left running, and it never uses the round's `MEM_RECYCLE_MAX`. Only a pull request sets `apply`.
 - **Alerts:** a session alive `DONE_ALERT_HOURS` after its `SESSION-DONE` with every claim closed
   (or, with no card open, one card unreadable for `DONE_ALERT_HOURS`),
   two rounds in a row in which the acting paths had candidates and closed none, or a shadow path with

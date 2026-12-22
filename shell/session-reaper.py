@@ -4282,13 +4282,18 @@ MEM_RECYCLE_SOFT = ("idle:", "claim-unknown", "issue-unknown:", "issue-open:", "
 FOOTPRINT_RE = re.compile(r"\[(\d+)\]:.*?\bFootprint:\s*(\d+(?:\.\d+)?)\s*(B|KB|MB|GB)\b")
 FOOTPRINT_UNIT = {"B": 1, "KB": 1 << 10, "MB": 1 << 20, "GB": 1 << 30}
 # Launch flags that take no value, and the ones that take several; a flag not named takes the one value after it. The
-# flags of an earlier resume or continue are dropped, as is any prompt argument (it would be sent again).
+# flags of an earlier resume or continue are dropped, as is any prompt argument (it would be sent again). A permission
+# flag is never carried: an unattended program does not choose a permission mode (mem_permission_block() decides
+# whether a plain resume gives the session the mode it has).
 LAUNCH_BOOL = {"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--chrome", "--no-chrome",
                "--ide", "--brief", "--bare", "--restricted", "--strict-mcp-config", "--disable-slash-commands",
                "-c", "--continue", "--fork-session"}
 LAUNCH_VARIADIC = {"--add-dir", "--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools",
                    "--mcp-config", "--betas", "--file"}
-LAUNCH_DROP = {"-r", "--resume", "-c", "--continue", "--session-id", "--from-pr", "--fork-session"}
+LAUNCH_DROP = {"-r", "--resume", "-c", "--continue", "--session-id", "--from-pr", "--fork-session",
+               "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--permission-mode"}
+BYPASS_FLAGS = ("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions")
+SETTINGS = HOME / ".claude" / "settings.json"
 MEM_RESTART_SECONDS = 20
 MEM_STATE_DAYS = 3
 
@@ -4351,12 +4356,49 @@ def launch_args(argv):
     return out
 
 
-def mem_recycle_candidates(seen, cfg, footprint=None):
+def argv_permission_mode(argv):
+    """The permission mode an argv asks for: `bypassPermissions` for either dangerous flag, the value of
+    `--permission-mode` (`--permission-mode X` or `=X`), "" for none, None when the flags disagree."""
+    modes, args = set(), list(argv[1:])
+    for i, a in enumerate(args):
+        if a in BYPASS_FLAGS:
+            modes.add("bypassPermissions")
+        elif a == "--permission-mode":
+            modes.add(args[i + 1] if i + 1 < len(args) else "?")
+        elif a.startswith("--permission-mode="):
+            modes.add(a.split("=", 1)[1])
+    return next(iter(modes)) if len(modes) == 1 else "" if not modes else None
+
+
+def settings_default_mode(path=None):
+    """`permissions.defaultMode` of the person's settings file and nothing else of it; "" when unreadable or absent."""
+    try:
+        mode = json.loads(Path(path or SETTINGS).read_text()).get("permissions", {}).get("defaultMode")
+        return mode if isinstance(mode, str) else ""
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def mem_permission_block(argv, settings=None):
+    """"" when a plain `claude --resume` gives the session the permission mode it has now, else why not. The launch
+    flags unreadable, or asking for a mode the person's settings default is not, is a person's step."""
+    if argv is None:
+        return "launch flags unreadable"
+    mode = argv_permission_mode(argv)
+    if mode == "" or (mode is not None and mode == settings_default_mode(settings)):
+        return ""
+    return "a plain resume would change its permission mode; the default mode in settings is a person's step"
+
+
+def mem_recycle_candidates(seen, cfg, footprint=None, argv_reader=None, settings=None):
     """[(footprint MB, session)], largest first: a foreground interactive session kept by MEM_RECYCLE_SOFT reasons alone
     (a session nothing keeps is the idle close's), idle MEM_RECYCLE_IDLE_MINUTES, not protected or NEVER_CLOSE, alone in
     a tmux session no client is attached to, at an empty prompt, and holding MEM_RECYCLE_MIN_MB or more. The cheap
-    filters come first; a footprint that cannot be read makes no candidate."""
+    filters come first; a footprint that cannot be read makes no candidate. The argv is read only for a session that
+    got here: `s["mem_flags"]` is what a restart carries, and `s["mem_blocked"]` is why it is not recycled ("" when it
+    may be)."""
     footprint = footprint or footprint_mb
+    argv_reader = argv_reader or proc_argv
     idle = float(cfg.get("MEM_RECYCLE_IDLE_MINUTES") or DEFAULTS["MEM_RECYCLE_IDLE_MINUTES"])
     floor = float(cfg.get("MEM_RECYCLE_MIN_MB") or DEFAULTS["MEM_RECYCLE_MIN_MB"])
     found = []
@@ -4373,6 +4415,9 @@ def mem_recycle_candidates(seen, cfg, footprint=None):
             continue
         mb = footprint(s["pid"])
         if mb is not None and mb >= floor:
+            argv = argv_reader(s["pid"])
+            s["mem_blocked"] = mem_permission_block(argv, settings)
+            s["mem_flags"] = launch_args(argv) if argv is not None else []
             found.append((mb, s))
     return sorted(found, key=lambda f: -f[0])
 
@@ -4392,11 +4437,11 @@ def mem_restart_up(name):
     return False
 
 
-def _mem_mark(record, outcome, mb, kept):
-    """What the recycle did, in the record the close wrote: `restarted` or `restart-unconfirmed`."""
+def _mem_mark(record, outcome, mb):
+    """What the recycle did, in the record the close wrote: `restarted`, `restart-unconfirmed` or `not-restarted`."""
     try:
         rec = json.loads(record.read_text())
-        rec["recycle"] = {"outcome": outcome, "before_mb": round(mb), "launch_flags": "kept" if kept else "plain resume"}
+        rec["recycle"] = {"outcome": outcome, "before_mb": round(mb)}
         tmp = record.with_suffix(".tmp")
         tmp.write_text(json.dumps(rec, ensure_ascii=False, indent=1) + "\n")
         tmp.replace(record)
@@ -4405,11 +4450,10 @@ def _mem_mark(record, outcome, mb, kept):
 
 
 def mem_recycle(s, mb, cfg, now):
-    """Close one candidate as reap() does and start it again with `claude --resume`: (closed, note, alerts). A restart
-    that is not confirmed is an alert, never retried. The old argv is read before the close and goes nowhere but the
-    new tmux command."""
+    """Close one candidate as reap() does and start it again with `claude --resume`: (closed, note, alerts). Its
+    launch flags (`s["mem_flags"]`, never a permission flag) were read when it became a candidate. A restart that is
+    not confirmed, or not made because the tmux session is still there, is an alert, never retried."""
     global IN_REAP
-    argv = proc_argv(s["pid"])
     IN_REAP = True
     try:
         outcome, fails = reap(s, cfg, now, recycle=True)
@@ -4419,22 +4463,27 @@ def mem_recycle(s, mb, cfg, now):
         alerts = [f"mem recycle: {who}: {f}" for f in fails]
         if outcome != "reaped":
             return False, f"mem recycle: kept {who} ({outcome})", alerts
-        kept = argv is not None
-        resume = shlex.join([claude_bin(), *(launch_args(argv) if kept else []), "--resume", s["sid"]])
+        resume = shlex.join([claude_bin(), *s["mem_flags"], "--resume", s["sid"]])
+        # killed_session is False when claude's exit already took the pane (and its session) or only the pane was killed
+        # (another window or pane held the session), so the session itself is asked: gone, or still there
+        left = tmux("has-session", "-t", "=" + s["tmux"])[0] == 0
         up = False
-        if s.get("killed_session"):
+        if not left:
             cwd = ["-c", s["cwd"]] if s.get("cwd") else []
             up = tmux("new-session", "-d", "-s", s["tmux"], *cwd, resume)[0] == 0 and mem_restart_up(s["tmux"])
         if s.get("record"):
-            _mem_mark(s["record"], "restarted" if up else "restart-unconfirmed", mb, kept)
-        flags = "launch flags kept" if kept else "launch flags unreadable: plain claude --resume"
+            _mem_mark(s["record"], "restarted" if up else "restart-unconfirmed" if not left else "not-restarted", mb)
+        if left:
+            return True, f"mem recycle: closed {who} at {mb:.0f} MB, not restarted", [
+                *alerts, f"mem recycle: {who} was closed at {mb:.0f} MB and not restarted: its tmux session is still "
+                         f"there (another window or pane); start it by hand: claude --resume {s['sid']} in {s.get('cwd') or '?'}"]
         if not up:
             return True, f"mem recycle: closed {who} at {mb:.0f} MB, restart not confirmed", [
                 *alerts, f"mem recycle: {who} was closed at {mb:.0f} MB and its restart is not confirmed (not retried); "
                          f"start it by hand: claude --resume {s['sid']} in {s.get('cwd') or '?'}"]
         mem_state_write(cfg, {**mem_state_read(cfg), s["sid"]: {"name": s["tmux"], "pid": s["pid"], "start": s["start"],
                                                                 "mb": round(mb), "at": now}})
-        return True, f"mem recycle: recycled {who} at {mb:.0f} MB, restarted with claude --resume ({flags})", alerts
+        return True, f"mem recycle: recycled {who} at {mb:.0f} MB, restarted with claude --resume", alerts
     finally:
         IN_REAP = False
 
@@ -4477,17 +4526,19 @@ def mem_recycled_notes(cfg, gathered, now, live, footprint=None):
     return notes
 
 
-def mem_recycle_round(cfg, now, seen, gathered, apply, live, footprint=None):
-    """(candidates, recycled, notes, alerts) of one round. Every candidate is a line; only MEM_RECYCLE=apply in a run
-    that applies on the live policy closes anything, at most MEM_RECYCLE_MAX, largest footprint first."""
+def mem_recycle_round(cfg, now, seen, gathered, apply, live, footprint=None, argv_reader=None, settings=None):
+    """(candidates, recycled, notes, alerts) of one round. Every candidate is a line, a non-recyclable one with its
+    reason; only MEM_RECYCLE=apply in a run that applies on the live policy closes anything, at most MEM_RECYCLE_MAX of
+    the recyclable ones, largest footprint first."""
     mode = cfg.get("MEM_RECYCLE", DEFAULTS["MEM_RECYCLE"])
     if mode == "off":
         return [], 0, [], []
     notes = mem_recycled_notes(cfg, gathered, now, live, footprint)
-    found = mem_recycle_candidates(seen, cfg, footprint)
-    notes += [f"mem recycle: candidate {s['tmux']} {s['sid'][:8]} {mb:.0f} MB idle {s['idle_min']:.0f} min" for mb, s in found]
+    found = mem_recycle_candidates(seen, cfg, footprint, argv_reader, settings)
+    notes += [f"mem recycle: candidate {s['tmux']} {s['sid'][:8]} {mb:.0f} MB idle {s['idle_min']:.0f} min"
+              + (f" (not recycled: {s['mem_blocked']})" if s["mem_blocked"] else "") for mb, s in found]
     cap, acted, alerts = int(cfg.get("MEM_RECYCLE_MAX") or DEFAULTS["MEM_RECYCLE_MAX"]), 0, []
-    for mb, s in found if mode == "apply" and apply and live else ():
+    for mb, s in [f for f in found if not f[1]["mem_blocked"]] if mode == "apply" and apply and live else ():
         if acted >= cap:
             break
         closed, note, bad = mem_recycle(s, mb, cfg, now)
@@ -4617,8 +4668,9 @@ def round_alerts(cfg, rows, alive_done, sdir, now, persist, unknown=None):
         data = {}
     # zero-reap: the paths that act (mode apply) had candidates and closed none. A report-only row (SHADOW_VERDICT, a
     # preview) can never close anything, so it would hold the alert for good; the shadow paths have their own alert.
-    candidates = sum(c for m, c, _ in rows.values() if m == "apply")
-    acted = sum(a for m, _, a in rows.values() if m == "apply")
+    # MEM_RECYCLE counts candidates a person's step holds (a permission mode): a standing one is no failure to close
+    candidates = sum(c for p, (m, c, _) in rows.items() if m == "apply" and p != "MEM_RECYCLE")
+    acted = sum(a for p, (m, _, a) in rows.items() if m == "apply" and p != "MEM_RECYCLE")
     zero = int(data.get("zero_streak") or 0) + 1 if candidates and not acted else 0
     shadow = data.get("shadow_streak") if isinstance(data.get("shadow_streak"), dict) else {}
     shadow = {p: int(shadow.get(p) or 0) + 1 for p, (m, c, _) in rows.items()

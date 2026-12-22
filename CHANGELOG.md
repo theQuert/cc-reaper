@@ -11,7 +11,10 @@
   too) is a candidate. `shadow`, the default, lists each candidate and a `MEM_RECYCLE` row in the close paths and closes
   nothing; `apply` closes at most `MEM_RECYCLE_MAX` (1) a round, largest first, and starts `claude --resume <id>` with
   the old launch flags in a tmux session of the same name; an unconfirmed restart is an alert, never retried, and the
-  next round reports `recycled <name>: <before> -> <after> MB`. Only a pull request sets `apply`.
+  next round reports `recycled <name>: <before> -> <after> MB`. Permission flags are never carried to the restart: a
+  session launched with `--dangerously-skip-permissions` or `--permission-mode` is recycled only when `permissions.defaultMode`
+  in `~/.claude/settings.json` equals the mode the flag asked for, else (or with unreadable launch flags) it is listed as
+  not recycled. Only a pull request sets `apply`.
 
 ### Fixed
 - **`session-reaper.py`: a stopped background session leaves its row in `closed-sessions.md` (stima-api #14027).**
