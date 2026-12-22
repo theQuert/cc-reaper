@@ -788,12 +788,14 @@ expect_no  "T17w: high (20.9 > 18) but calm (pressure 1, Swapouts unchanged) rem
 expect_no  "T17w: and disk-rate-high, the rate being calm" test -e "$t17w/state/disk-rate-high"
 expect_no  "T17w: and raises no ALERT:swap" grep -q 'ALERT:swap' "$t17w/resource-watch.log"
 expect_yes "T17w: the Swapouts sample is kept" grep -qx 1000 "$t17w/state/swapouts-last"
+expect_yes "T17w: the line says no page was swapped out since the last round" sh -c "tail -n 1 '$t17w/resource-watch.log' | grep -qE ' swapped_out=0( |\$)'"
 guard_case "$t17w" 100 CC_RW_SWAP_USED_GB=20.9 CC_RW_VM_PRESSURE_LEVEL=1 CC_RW_SWAPOUTS=1500
 expect_yes "T17x: high and growing (Swapouts 1000 -> 1500, pressure 1) writes swap-high" \
   grep -qE '^[0-9]+ swap=20\.9 limit=18 pressure=1 swapouts=1500$' "$t17w/state/swap-high"
 expect_yes "T17x: and disk-rate-high with swap=" grep -q 'swap=20.9' "$t17w/state/disk-rate-high"
 expect_yes "T17x: and ALERT:swap" grep -q 'ALERT:swap' "$t17w/resource-watch.log"
 expect_yes "T17x: the stored sample moves to 1500" grep -qx 1500 "$t17w/state/swapouts-last"
+expect_yes "T17x: the line says 500 pages were swapped out since the last round" sh -c "tail -n 1 '$t17w/resource-watch.log' | grep -qE ' swapped_out=500( |\$)'"
 t17y=$(rate_seed "$((t17_now - 3600)) $((80 * GB))"); echo 1000 > "$t17y/state/swapouts-last"
 guard_case "$t17y" 100 CC_RW_SWAP_USED_GB=20.9 CC_RW_VM_PRESSURE_LEVEL=2 CC_RW_SWAPOUTS=1000
 expect_yes "T17y: pressure 2 with Swapouts unchanged writes swap-high" test -f "$t17y/state/swap-high"
@@ -805,6 +807,7 @@ expect_yes "T17z: high swap with pressure and Swapouts unreadable leaves swap-hi
   test "$(cat "$t17z/state/swap-high")" = "1 swap=30 limit=18"
 expect_yes "T17z: and disk-rate-high as it was" test "$(cat "$t17z/state/disk-rate-high")" = "1 0 100 swap=30"
 expect_yes "T17z: and the stored sample" grep -qx 1000 "$t17z/state/swapouts-last"
+expect_yes "T17z: Swapouts unreadable: swapped_out=?" sh -c "tail -n 1 '$t17z/resource-watch.log' | grep -qE ' swapped_out=\\?( |\$)'"
 t17z2=$(rate_seed "$((t17_now - 3600)) $((80 * GB))")
 guard_case "$t17z2" 100 CC_RW_SWAP_USED_GB=22.5 CC_RW_VM_PRESSURE_LEVEL= CC_RW_SWAPOUTS=
 expect_no  "T17z: nor sets swap-high when there was none" test -e "$t17z2/state/swap-high"
@@ -821,10 +824,12 @@ t17f1=$(rate_seed "$((t17_now - 3600)) $((80 * GB))"); t17w_flags "$t17f1"
 guard_case "$t17f1" 100 CC_RW_SWAP_USED_GB=20.9 CC_RW_VM_PRESSURE_LEVEL=1 CC_RW_SWAPOUTS=1000
 expect_no  "T17f1: first round (no stored Swapouts) at pressure 1: growth unknown, the flag clears" test -e "$t17f1/state/swap-high"
 expect_yes "T17f1: and the first sample is stored" grep -qx 1000 "$t17f1/state/swapouts-last"
+expect_yes "T17f1: first round: swapped_out=?" sh -c "tail -n 1 '$t17f1/resource-watch.log' | grep -qE ' swapped_out=\\?( |\$)'"
 t17b1=$(rate_seed "$((t17_now - 3600)) $((80 * GB))"); t17w_flags "$t17b1"; echo 5000 > "$t17b1/state/swapouts-last"
 guard_case "$t17b1" 100 CC_RW_SWAP_USED_GB=20.9 CC_RW_VM_PRESSURE_LEVEL=1 CC_RW_SWAPOUTS=100
 expect_no  "T17b1: Swapouts below the stored count (a reboot's reset) is not growth" test -e "$t17b1/state/swap-high"
 expect_yes "T17b1: and the reset count is stored" grep -qx 100 "$t17b1/state/swapouts-last"
+expect_yes "T17b1: a count below the stored one: swapped_out=?" sh -c "tail -n 1 '$t17b1/resource-watch.log' | grep -qE ' swapped_out=\\?( |\$)'"
 t17p=$(rate_seed "$((t17_now - 3600)) $((80 * GB))"); t17w_flags "$t17p"; echo 1000 > "$t17p/state/swapouts-last"
 guard_case "$t17p" 100 CC_RW_SWAP_USED_GB=20.9 CC_RW_VM_PRESSURE_LEVEL= CC_RW_SWAPOUTS=1000
 expect_no  "T17p: pressure unreadable, Swapouts readable and unchanged: the flag clears" test -e "$t17p/state/swap-high"

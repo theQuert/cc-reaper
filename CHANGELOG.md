@@ -3,6 +3,11 @@
 ## [Unreleased]
 
 ### Added
+- **`resource-watch.sh`: each snapshot line says how many pages were swapped out since the last round (stima-api
+  #14336).** `swapped_out=<pages>` follows `kzone_rate=`, from the Swapouts count the script already reads and
+  keeps; `?` on the first round, when unreadable, or after a restart. Used swap is a stock that stays high after
+  the paging stops (5 to 6 GiB all of 2026-12-22 with no swapouts in a 40-second read), so a reader that gates
+  work on memory could not tell paging from old swap out of this log; nothing here decides or alerts on it.
 - **`session-reaper.py`: the report lists the sessions at or above `MEM_REPORT_MIN_MB` (stima-api #14336).** A
   long-lived session grows (31 days: 3,763 MB, 2,539 MB of it compressed, which `ps` rss does not show). Each round's
   report now has a `Memory` section, largest first, read with `/usr/bin/footprint`, and the log one `session-reaper
