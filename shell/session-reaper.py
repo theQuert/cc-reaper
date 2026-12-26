@@ -159,6 +159,11 @@ DEFAULTS = {
     # stima-api#7527: a claim whose claimant's name and id match no live tmux session and no live sessions.json entry, and
     # that is silent for DEAD_CLAIMS_HOURS, gets one `Released by` comment. `apply`: post (when the run applies);
     # `shadow`: list what it would post in the report; `off`: neither. At most DEAD_CLAIMS_MAX posts a run.
+    # stima-api#14336: a long-lived session grows, and `ps` rss leaves out its compressed pages. Every round the report lists
+    # each live foreground session whose footprint is at or above this many MB, largest first. A list only: the reaper
+    # never closes or restarts a session for its memory. 0 turns the read off (the footprint tool is then never run).
+    # The list takes at most MEM_REPORT_SECONDS of a round and never more than the round has left.
+    "MEM_REPORT_MIN_MB": "2048",
     "DEAD_CLAIMS": "apply",
     "DEAD_CLAIMS_HOURS": "6",
     "DEAD_CLAIMS_MAX": "40",
@@ -202,9 +207,10 @@ DEFAULTS = {
     # stima-api#13464: a `working` worker (same allowlist, never-list and gates as above, so a job with something in
     # flight or a busy session file is already kept) with no process under it and no turn in its transcript for
     # BG_IDLE_WORKING_MINUTES is waiting on nothing: 4 such workers held 1.15 GiB. `shadow` lists `would stop ... idle
-    # working` and stops nothing, `apply` stops it like BG_STOP does (and only while BG_STOP is not off), `off` neither.
-    # Its own mode, never counted toward BG_STOP's promotion.
-    "BG_IDLE_WORKING": "shadow",
+    # working` and stops nothing, `apply` stops it like BG_STOP does (and only while BG_STOP is apply), `off` neither.
+    # Its own mode, never counted toward BG_STOP's promotion. stima-api#14027: `apply` since 2026-12-20, after seven clean shadow
+    # rounds over three sessions with the turn reading of #224.
+    "BG_IDLE_WORKING": "apply",
     "BG_IDLE_WORKING_MINUTES": "60",
     # stima-api#12322: a tmux session is `no-agent` only when every pane is certainly empty (dead, or bare shells and
     # `sleep` alone: _pane_empty()), whatever its name. Its first sighting is a row in NO_AGENT_STATE (empty: STATE_DIR/
@@ -1123,36 +1129,67 @@ def quiet_since(status, status_at, facts):
     return status_at, ""
 
 
-SCAN_CACHE_VERSION = 1
+SCAN_CACHE_VERSION = 2  # 2: a cron is [created, inputs, job id, tool_use id]; a delete cancels by id
 SCAN_TAIL_CHECK = 64  # bytes before the cached offset compared with the file before the cache is trusted
 SCAN_CACHE_KEEP = 3 * 86400  # an entry nobody asked for this long is dropped
 
 
 def _scan_state():
-    return {"wake": None, "crons": [], "dels": 0}
+    return {"wake": None, "crons": []}
+
+
+# The CronCreate answer names the job a CronDelete later cancels (Claude Code 2.1.323: "Scheduled recurring job <id>
+# (...). Auto-expires after N days. ...", "Scheduled one-shot task <id> ... It will fire once then auto-delete.").
+CRON_JOB_RE = re.compile(r"\bScheduled (?:recurring job|one-shot task) ([A-Za-z0-9_-]+)")
+
+
+def cron_job_id(content):
+    """The job id in a CronCreate tool_result, or None when it cannot be read: such a cron no delete can cancel."""
+    if isinstance(content, list):
+        content = "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and isinstance(b.get("text"), str))
+    m = CRON_JOB_RE.search(content) if isinstance(content, str) else None
+    return m.group(1) if m else None
 
 
 def _scan_apply(state, line):
     """Fold one transcript line into the pending ScheduleWakeup / CronCreate / CronDelete state. The newest wakeup
-    wins; a cron is kept with only the two inputs cron_pending() reads."""
-    if b'"ScheduleWakeup"' not in line and b'"Cron' not in line:
+    wins; a cron is kept as [created, the two inputs cron_pending() reads, job id, tool_use id until its answer is
+    read]. A CronDelete cancels only the cron whose job id it names (review of 5042292: subtracting every delete let
+    the delete of a one-shot that had already fired cancel a live cron); a delete that names no cron held here, or a
+    cron whose answer gave no id, changes nothing, so a doubt counts the cron as pending."""
+    waiting = [c[3] for c in state["crons"] if c[3]]
+    if (b'"ScheduleWakeup"' not in line and b'"Cron' not in line
+            and not any(t.encode() in line for t in waiting)):
         return
     try:
         e = json.loads(line)
     except ValueError:
         return
-    if e.get("type") != "assistant" or e.get("isSidechain"):
+    if not isinstance(e, dict) or e.get("isSidechain") or not isinstance(e.get("message"), dict):
+        return
+    if e.get("type") == "user":
+        for b in blocks(e):
+            if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id") in waiting:
+                for c in state["crons"]:
+                    if c[3] == b["tool_use_id"]:
+                        c[2], c[3] = cron_job_id(b.get("content")), None
+        return
+    if e.get("type") != "assistant":
         return
     for b in blocks(e):
-        if b.get("type") != "tool_use":
+        if not isinstance(b, dict) or b.get("type") != "tool_use":
             continue
-        inp = b.get("input") or {}
+        inp = b.get("input") if isinstance(b.get("input"), dict) else {}
         if b.get("name") == "ScheduleWakeup":
             state["wake"] = [ts(e), float(inp.get("delaySeconds") or 0), bool(inp.get("stop"))]
         elif b.get("name") == "CronCreate":
-            state["crons"].append([ts(e), {k: inp[k] for k in ("recurring", "cron") if k in inp}])
+            tid = b.get("id") if isinstance(b.get("id"), str) and b.get("id") else None
+            state["crons"].append([ts(e), {k: inp[k] for k in ("recurring", "cron") if k in inp}, None, tid])
         elif b.get("name") == "CronDelete":
-            state["dels"] += 1
+            job = inp.get("id")
+            hit = next((i for i, c in enumerate(state["crons"]) if isinstance(job, str) and job and c[2] == job), None)
+            if hit is not None:
+                del state["crons"][hit]
 
 
 def _scan_entry_valid(path, st, entry):
@@ -1160,7 +1197,8 @@ def _scan_entry_valid(path, st, entry):
     before that offset are the ones the scan ended on. A transcript is append-only: anything else is read again."""
     try:
         off, tail = int(entry["off"]), bytes.fromhex(entry["tail"])
-        if entry["ino"] != st.st_ino or off < 0 or off > st.st_size or not isinstance(entry["crons"], list):
+        if entry["ino"] != st.st_ino or off < 0 or off > st.st_size or not isinstance(entry["crons"], list) \
+                or not all(isinstance(c, list) and len(c) == 4 for c in entry["crons"]):
             return False
         if not off:
             return True
@@ -1181,14 +1219,14 @@ def scan_transcript(path, now, deadline=None, cache=None):
     entry = cache.get(key) if cache is not None else None
     state, off = _scan_state(), 0
     if entry and _scan_entry_valid(path, st, entry):
-        state = {"wake": entry.get("wake"), "crons": [list(c) for c in entry["crons"]], "dels": int(entry.get("dels") or 0)}
+        state = {"wake": entry.get("wake"), "crons": [list(c) for c in entry["crons"]]}
         off = int(entry["off"])
     complete, n, final = True, 0, None
     with open(path, "rb") as f:
         f.seek(off)
         for line in f:
             if not line.endswith(b"\n"):
-                final = {"wake": state["wake"], "crons": [list(c) for c in state["crons"]], "dels": state["dels"]}
+                final = {"wake": state["wake"], "crons": [list(c) for c in state["crons"]]}
                 _scan_apply(final, line)
                 break
             _scan_apply(state, line)
@@ -1244,7 +1282,7 @@ def transcript_facts(path, now, deadline=None, cache=None):
     wake = state["wake"]
     # A wakeup that already fired left its turn; only a future one is pending.
     facts["loop"] = bool(wake) and not wake[2] and wake[0] + wake[1] > now - 120
-    facts["crons"] = sum(1 for created, inp in state["crons"] if cron_pending(inp, created, now)) - state["dels"]
+    facts["crons"] = sum(1 for created, inp, *_ in state["crons"] if cron_pending(inp, created, now))
     with open(path, "rb") as f:
         offset = max(0, path.stat().st_size - TAIL_BYTES)
         f.seek(offset)
@@ -4058,10 +4096,14 @@ def bg_judge(short, worker, job, table, attach, cfg, now):
         if status != "idle":
             return "", f"session-status:{status}"
     state = job.get("state")
-    if stale:
-        return f"{stale}, prompt queued", ""
     if not full and state != "working":  # between turns such a job is `done` and idle while it waits for CI or a merge
         return "", f"idle-working-only:state {state}"
+    # a queued prompt makes a candidate only of a state the path without one accepts: a `blocked` job waits on a person
+    # (a permission, a question) whatever its queue, and an unknown or missing state is a doubt (review of 5042292)
+    if stale:
+        accepted = state in ("done", "failed", "working") or (
+            state == "blocked" and BG_LIMIT_RE.search(f"{job.get('needs') or ''} {job.get('detail') or ''}"))
+        return (f"{stale}, prompt queued", "") if accepted else ("", f"state {state}")
     if state in ("done", "failed"):
         return f"state {state}", ""
     if state == "blocked" and BG_LIMIT_RE.search(f"{job.get('needs') or ''} {job.get('detail') or ''}"):
@@ -4140,6 +4182,8 @@ def bg_idle_working(pid, worker, sid, table, cfg, now):
         return "", "unknown:transcript"
     if facts.get("scan_unread"):
         return "", "unknown:scan-unread"
+    if facts.get("asking"):  # the last turn asks a person (AskUserQuestion) and waits for the answer
+        return "", "waiting:asking"
     if facts.get("loop"):
         return "", "working:wakeup-pending"
     if facts.get("crons", 0) > 0:
@@ -4193,6 +4237,24 @@ def claude_bin():
     return shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
 
 
+def log_bg_stop(cfg, now, short, name, sid, why):
+    """One closed-sessions row per stopped background session (stima-api#14027): the id, the name, the reason as judged
+    at stop time and the resume line. A stop that wrote nowhere left nothing to read when it was judged afterwards."""
+    log = Path(os.path.expanduser(cfg["CLOSED_LOG"]))
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
+    at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+    sid = sid if SID_RE.fullmatch(sid or "") else ""
+    who = sid or short
+    resume = f"claude --resume {sid}" if sid else f"claude --resume <sid> (roster short id {short})"
+    try:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a") as fh:
+            fh.write(f"\n## {stamp} session-reaper bg stop (resume: {resume})\n"
+                     f"- {who} {' '.join(name.split())} — {' '.join(why.split())} <!-- close: at={at} reason=bg-stop -->\n")
+    except OSError:
+        pass
+
+
 def stop_bg(cfg, now, apply, found, counts=None):
     """Stop (BG_STOP=apply on an applying live run) or list the bg_stop_candidates() sessions, at most BG_STOP_MAX.
     An `idle working` candidate while BG_IDLE_WORKING is not apply is listed only: it takes no place under the cap and
@@ -4219,7 +4281,8 @@ def stop_bg(cfg, now, apply, found, counts=None):
             continue
         # `found` was read minutes ago (the sweep and the dead-claim pass ran since): roster, job state and ps are read
         # again and the job judged again right before the stop; only a candidate still a candidate is stopped.
-        again, _ = bg_stop_candidates(cfg, time.time(), only=short)
+        ids = {}
+        again, _ = bg_stop_candidates(cfg, time.time(), only=short, judged=ids)
         if not again:
             notes.append(f"bg stop: kept {short} {name} (no longer a candidate at stop time)")
         elif idle_listed and again[0][2].startswith(BG_IDLE_PREFIX):
@@ -4228,10 +4291,62 @@ def stop_bg(cfg, now, apply, found, counts=None):
             stopped += 1
             if counts is not None and again[0][2].startswith(BG_IDLE_PREFIX):
                 counts["idle"] = counts.get("idle", 0) + 1
+            log_bg_stop(cfg, now, short, name, next(iter(ids), ""), again[0][2])
             notes.append(f"bg stop: stopped {short} {name} ({again[0][2]})")
         else:
             notes.append(f"bg stop: could not stop {short} {name} (rc {rc})")
     return notes, stopped
+
+
+# ---------- memory report (stima-api#14336) ----------
+# `/usr/bin/footprint` counts the compressed pages `ps` rss leaves out (pid 81576, 2026-12-22: rss 1,386 MB, footprint 2,988 MB).
+FOOTPRINT_RE = re.compile(r"\[(\d+)\]:.*?\bFootprint:\s*(\d+(?:\.\d+)?)\s*(B|KB|MB|GB)\b")
+FOOTPRINT_UNIT = {"B": 1, "KB": 1 << 10, "MB": 1 << 20, "GB": 1 << 30}
+# One read takes 0.05 to 0.45 s in a terminal and many times that under launchd at load. The list runs before the
+# dead-claim pass, which stops at the run budget, so the whole list is capped and what it left unread is counted.
+FOOTPRINT_SECONDS = 3
+MEM_REPORT_SECONDS = 20.0
+
+
+def footprint_mb(pid, runner=None):
+    """A process's footprint in MB, or None when the tool fails, prints something else or names another pid."""
+    rc, out = (runner or run)(["/usr/bin/footprint", "-f", "bytes", "--noCategories", "-p", str(pid)], FOOTPRINT_SECONDS)
+    m = FOOTPRINT_RE.search(out) if rc == 0 else None
+    if not m or int(m.group(1)) != pid:
+        return None
+    mb = float(m.group(2)) * FOOTPRINT_UNIT[m.group(3)] / (1 << 20)
+    return mb if mb > 0 else None
+
+
+def mem_report(gathered, cfg, footprint=None, clock=time.monotonic, limit=None):
+    """([(MB, session)] largest first, floor, sessions not read): every live foreground interactive session at or above
+    the floor, whatever keeps it open. A list, not a close. Floor 0: nothing is read and the footprint tool is never run.
+    No read starts once `limit` seconds are spent; the sessions left are counted, never guessed."""
+    floor = float(cfg.get("MEM_REPORT_MIN_MB", DEFAULTS["MEM_REPORT_MIN_MB"]))
+    if floor <= 0:
+        return [], 0.0, 0
+    limit = MEM_REPORT_SECONDS if limit is None else limit
+    found, unread, start = [], 0, clock()
+    for s in gathered:
+        if s.get("kind") == "bg" or s.get("unattached") or not s.get("fg"):
+            continue
+        if clock() - start >= limit:
+            unread += 1
+            continue
+        mb = (footprint or footprint_mb)(s["pid"])
+        if mb is not None and mb >= floor:
+            found.append((mb, s))
+    found.sort(key=lambda x: -x[0])
+    return found, floor, unread
+
+
+def mem_lines(found, floor, unread):
+    left = [f"{unread} not read: the list's {MEM_REPORT_SECONDS:g} s for this round were spent"] if unread else []
+    if not found:
+        return [f"no session at or above {floor:g} MB", *left]
+    return [*[f"- {s['tmux']} ({s['sid']}): {mb:.0f} MB, idle {s.get('idle_min') or 0:.0f} min" for mb, s in found],
+            f"{len(found)} sessions at or above {floor:g} MB, {sum(mb for mb, _ in found):.0f} MB in all; "
+            "a person restarts one with: claude --resume <session id>", *left]
 
 
 # ---------- close paths and alerts (stima-api#11279) ----------
@@ -4591,6 +4706,13 @@ def main(argv=None):
         swept = True
     except Exception as e:
         failures.append(f"sweep aborted: {type(e).__name__}: {e}")
+    mem_found, mem_floor, mem_unread = [], 0.0, 0
+    try:  # stima-api#14336: a list for a person; a step that fails costs the round one note, never its report
+        closed_now = {s["tmux"] for s, _, outcome in seen if str(outcome).startswith("reaped")}
+        mem_found, mem_floor, mem_unread = mem_report([s for s in gathered if s.get("tmux") not in closed_now], cfg,
+                                                      limit=min(MEM_REPORT_SECONDS, budget_left()))
+    except Exception as e:
+        notes.append(f"memory report: {type(e).__name__}")
     # stima-api#11279: the bare-tmux and background candidates are read (read-only) before the shadow counter, which
     # counts them, and listed in previews too; only the live policy's own run acts on them, further down.
     bare = bg = bg_alive = tmux_ids = None
@@ -4701,6 +4823,8 @@ def main(argv=None):
                f"({dead} session files with no live process not listed)"]
     if paths:  # stima-api#11284: every path says whether it acts; a shadow path never reads as closing anything
         report += ["", "## Close paths (mode; candidates this round; acted)", *path_lines(paths)]
+    if mem_floor > 0:
+        report += ["", "## Memory", *mem_lines(mem_found, mem_floor, mem_unread)]
     if alerts:
         report += ["", "## Alerts", *[f"- {a}" for a in alerts]]
     if STATE_ROWS:
@@ -4720,6 +4844,9 @@ def main(argv=None):
     out.write_text("\n".join(report) + "\n")
     print(f"session-reaper {mode}: {len(rows)} sessions, {reaped} reaped, "
           f"{len(failures)} verification failures; report {out}")
+    if mem_floor > 0:
+        print(f"session-reaper memory: {len(mem_found)} at or above {mem_floor:g} MB, "
+              f"{sum(mb for mb, _ in mem_found):.0f} MB" + (f", {mem_unread} not read" if mem_unread else ""))
     if paths:
         print("session-reaper paths: " + "; ".join(f"{p}={m} {c} candidates {a} acted" for p, (m, c, a) in paths.items()))
     # stima-api#12322: the report is overwritten each round, so the no-agent lines also go to the log, with the round's

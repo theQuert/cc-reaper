@@ -40,6 +40,8 @@ is at or above 4 million elements or growing 20,000 an hour or more (`scripts/ci
   `data_shared` zones, read with `zprint` (needs no root). Each element is 1024 bytes.
   `kzone=?` means `zprint` is missing or failed.
 - `kzone_rate=<elements/hour>`: growth since the previous run, from `<state>/kzone-last`
+- `swapped_out=<pages>`: pages swapped out since the previous run (`vm_stat` Swapouts against
+  `<state>/swapouts-last`); `0` on a host that only carries swap written earlier, `?` when unread
   (`<epoch> <count>`). `?` on the first run, after a restart (the count fell), or when
   `kzone` is unreadable.
 

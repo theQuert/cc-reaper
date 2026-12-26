@@ -721,10 +721,18 @@ class Transcript(unittest.TestCase):
         self.assertFalse(reaper.transcript_facts(fired, self.NOW)["loop"])
         self.assertFalse(reaper.transcript_facts(stopped, self.NOW)["loop"])
 
-    def test_crons_count_creates_minus_deletes(self):
-        p = self.write([self.assistant(self.tool("CronCreate")), self.assistant(self.tool("CronCreate")),
-                        self.assistant(self.tool("CronDelete"))])
-        self.assertEqual(reaper.transcript_facts(p, self.NOW)["crons"], 1)
+    def test_a_cron_delete_cancels_only_the_cron_whose_id_it_names(self):
+        def create(tid, job):
+            return [self.assistant(dict(self.tool("CronCreate"), id=tid)),
+                    {"type": "user", "timestamp": "2026-10-11T00:00:00.000Z", "message": {"content": [
+                        {"type": "tool_result", "tool_use_id": tid,
+                         "content": [{"type": "text", "text": f"Scheduled recurring job {job} (every 5 min)."}]}]}}]
+        named = self.write(create("t1", "j1") + create("t2", "j2") + [self.assistant(self.tool("CronDelete", id="j1"))])
+        self.assertEqual(reaper.transcript_facts(named, self.NOW)["crons"], 1)
+        # a delete with no id, or of an id no create gave, cancels nothing (review of 5042292)
+        unnamed = self.write([self.assistant(self.tool("CronCreate")), self.assistant(self.tool("CronCreate")),
+                              self.assistant(self.tool("CronDelete")), self.assistant(self.tool("CronDelete", id="j9"))])
+        self.assertEqual(reaper.transcript_facts(unnamed, self.NOW)["crons"], 2)
 
     def test_a_fired_one_shot_or_expired_recurring_cron_is_not_pending(self):
         def pinned(days):  # local-time cron fields for NOW + days

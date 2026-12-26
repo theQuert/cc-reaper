@@ -86,6 +86,8 @@ Environment:
   CC_RW_RECLAIM_PLIST  The reclaimer's LaunchAgent (default: ~/Library/LaunchAgents/com.cc-reaper.reclaim-byproducts.plist)
 Every snapshot line carries `swap=<gb>GB rate=<gbh>GB/h swap_hot=<1|0|?>` after disk_free (`?` when unreadable
 or unmeasured; swap_hot is this round's swap-high decision: 1 written, 0 not hot, ? left as it was).
+After kzone_rate it carries `swapped_out=<pages>`: vm_stat's Swapouts minus the count kept from the last round
+(`?` on the first round, when either is unreadable, or when the count went down, which is a restart).
 Reclaim output goes to resource-watch-act.log beside CC_RW_LOG. Each round appends
 `<epoch>\t<free KB>` to <state>/disk-free-samples.tsv (last 48 hours kept), and first of all
 writes its start epoch to <state>/resource-watch.heartbeat. A detached reclaim that is stopped
@@ -994,7 +996,7 @@ _cc_rw_snapshot() {
   # which resource-watch-judge.py reads instead of re-deriving it from the size. Seams, for tests (set = replaces the read; set but empty =
   # unreadable): CC_RW_SWAP_USED_GB, CC_RW_VM_PRESSURE_LEVEL, CC_RW_SWAPOUTS.
   local swap_gb swap_flag=false swap_limit swap_pressure swapouts swapouts_prev swap_grow=unknown
-  local swap_over=false swap_keep=false
+  local swap_over=false swap_keep=false swapped_out="?"
   if [ "${CC_RW_SWAP_USED_GB+x}" = "x" ]; then
     swap_gb=$CC_RW_SWAP_USED_GB
   else
@@ -1018,6 +1020,9 @@ _cc_rw_snapshot() {
     if [ -n "$swapouts_prev" ]; then
       # A count below the stored one is a reboot's reset: not growth.
       if [ "$swapouts" -gt "$swapouts_prev" ]; then swap_grow=yes; else swap_grow=no; fi
+      # stima-api#14336: the pages swapped out since the last round go on the snapshot line, so a reader can
+      # tell a host that is paging now from one that only carries swap written earlier.
+      [ "$swapouts" -ge "$swapouts_prev" ] && swapped_out=$((swapouts - swapouts_prev))
     fi
     printf '%s\n' "$swapouts" > "${state_dir}/swapouts-last" 2>/dev/null
   fi
@@ -1102,12 +1107,12 @@ _cc_rw_snapshot() {
   # --- write log line ---
   local ts
   ts=$(date '+%Y-%m-%dT%H:%M:%S')
-  printf '%s load=%s/%s/%s cpu_idle=%s%% mem_free=%s%% compressor=%sGB disk_free=%sGB/%s%% swap=%s rate=%s swap_hot=%s wired=%s kzone=%s kzone_rate=%s%s\n' \
+  printf '%s load=%s/%s/%s cpu_idle=%s%% mem_free=%s%% compressor=%sGB disk_free=%sGB/%s%% swap=%s rate=%s swap_hot=%s wired=%s kzone=%s kzone_rate=%s swapped_out=%s%s\n' \
     "$ts" "$load1" "$load5" "$load15" \
     "$cpu_idle" "$mem_free_pct" "$compressor_gb" \
     "$disk_free_gb" "$disk_free_pct" \
     "$(_cc_rw_val "$swap_gb" GB)" "$(_cc_rw_val "$rate_gbh" GB/h)" "$swap_hot" \
-    "$wired_txt" "${kzone:-?}" "${kzone_rate:-?}" \
+    "$wired_txt" "${kzone:-?}" "${kzone_rate:-?}" "$swapped_out" \
     "${markers:+ ${markers}}" \
     >> "$log_file" 2>/dev/null || true
 

@@ -601,6 +601,8 @@ still vetoes removal regardless of age.
 | `CC_WJ_SCHEDULE_APPLY` | `1` | `~/.cc-reaper/worktree-janitor.conf` | `0` makes scheduled sweeps report-only. |
 | `CC_DJ_TRIM_WORKTREES` | `1` | environment | `0` disables low-disk delegation from `disk-janitor --clean` to the worktree-preserving regenerable trim. |
 | `CC_WJ_ROOT` | `~/GitHub` | `~/.cc-reaper/worktree-janitor.conf` | Colon-separated ordinary source roots to inventory. Claude/Codex-owned worktree roots are discovered separately. |
+| `CC_WJ_TRANSCRIPT_PROJECTION_DIR` | `~/.cc-reaper/state/transcript-projection` | `~/.cc-reaper/worktree-janitor.conf` | Where scheduled sweeps keep each transcript's structured-tool projection for the next sweep (0700, files 0600). Set empty to keep none; every sweep then decodes every transcript again. |
+| `CC_WJ_TRANSCRIPT_PROJECTION_MAX_AGE_DAYS` | `7` | `~/.cc-reaper/worktree-janitor.conf` | A kept projection older than this is removed and built again. |
 
 An active Codex app task can create its writer lock before the matching row appears in
 `~/.codex/state_5.sqlite`. The janitor first gives a newly-created row a short bounded
@@ -678,12 +680,12 @@ other gate.
 
 The inventory indexes each live/recent transcript's current-two-user-turn byte ranges once
 per activity snapshot rather than rereading a multi-megabyte transcript for every candidate
-worktree. Its first candidate query creates a private, ephemeral projection of normalized
+worktree. Its first candidate query creates a private projection of normalized
 structured-tool inputs; later candidates use fixed-string matching without starting another
 interpreter for that transcript. Malformed relevant records fall back to the exact parser and
 remain fail closed. Filesystem bytes round-trip through surrogate escapes, and signal/exit
-cleanup removes the private projection directory. The projection is rebuilt for the
-pre-removal activity refresh. A Codex
+cleanup removes the run's private projection directory. The pre-removal activity refresh
+starts a new snapshot. A Codex
 rollout moved by archive is remapped through the current state database and becomes path-scoped
 recent-session evidence instead of an active claim on unrelated worktrees.
 
@@ -691,6 +693,16 @@ Scheduled sweeps reuse unchanged offset indexes from
 `~/.cc-reaper/state/transcript-index`. Reuse requires the same path, device, inode, size,
 and nanosecond modification time; any change rebuilds the index. These files contain only
 file identity and byte ranges, never transcript records or tool-call content.
+
+Scheduled sweeps also keep each settled projection (no malformed or unsafe relevant record) in
+`~/.cc-reaper/state/transcript-projection`, a 0700 directory of 0600 files, so the first tree of
+the next sweep does not decode every transcript again (stima-api#13464). These files do hold
+normalized tool-call input: the same text the transcript itself keeps at rest, with the same
+owner and mode. A kept projection is reused only when the transcript's identity above is
+unchanged and the whole file's digest, bound to the code that built it, matches; anything else is
+built again. It is removed when its transcript is gone, when it is older than
+`CC_WJ_TRANSCRIPT_PROJECTION_MAX_AGE_DAYS` (default 7), or when it is of another format. Set
+`CC_WJ_TRANSCRIPT_PROJECTION_DIR=` (empty) to keep none.
 
 ### Hook ownership
 
@@ -829,15 +841,28 @@ the deployed config sets `APPLY=1`.**
   not read to its end keeps its session as `transcript-unread`); the dead-claim pass starts no `gh` read past
   `REAPER_RUN_BUDGET`. A launchd job at `ProcessType Background` runs 30 to 40 times slower than a terminal at
   load 95, which is why a sweep that takes 72 s in a terminal can pass 1500 s.
+- **Memory list (`MEM_REPORT_MIN_MB`, default 2048; stima-api#14336):** each round's report has a `Memory` section that
+  lists, largest first, every live foreground session whose footprint (`/usr/bin/footprint`, which counts the
+  compressed pages `ps` rss leaves out) is at or above that many MB, with its session id and idle minutes, and the launchd log gets one
+  `session-reaper memory:` line. The list takes at most 20 s of a round (3 s a read) and never more than the round has
+  left; the sessions it did not read are counted in the section and the line. It is a list for a person, who restarts one with `claude --resume <session id>`: the
+  reaper never closes or restarts a session for its memory. `MEM_REPORT_MIN_MB=0` turns it off and the footprint tool
+  is then never run.
 - **Background stop (`BG_STOP`, shadow by default):** a `claude --bg` worker in the daemon's roster
   (pid and start time must match), named by `BG_STOP_NAMES`, not attached, pinned or protected,
   whose job state is done or failed or blocked on a usage limit, with nothing in flight (no
   background task, no queued prompt, tempo not `active`; no `inFlight` field is unknown) and an idle
   REPL session file whose pid and start time still match the roster. A `working`
-  job, or one whose only work in flight is a queued prompt, is a candidate only under `BG_IDLE_WORKING` (shadow by
-  default, promoted by a pull request only): no process under it and no turn in its transcript (the newest row that carries a `timestamp`; the file's own time is not read) for
-  `BG_IDLE_WORKING_MINUTES` (60), and no wakeup or cron pending in that transcript (`working:wakeup-pending`,
-  `working:cron-pending`; a scan cut after `BG_SCAN_SECONDS` keeps the session, `unknown:scan-unread`); a name `BG_IDLE_WORKING_NAMES` holds (`mac-card *`) is judged by this rule alone,
+  job, or one whose only work in flight is a queued prompt, is a candidate only under `BG_IDLE_WORKING` (`apply` by
+  default since stima-api #14027, set by a pull request only): no process under it and no turn in its transcript (the
+  turn is the newest `user` or `assistant` row that is not a system input and carries a UTC `...Z` timestamp; the
+  file's own time and harness rows are not read) for `BG_IDLE_WORKING_MINUTES` (60), no subagent or workflow
+  transcript of the session written in that time (`working:subagent`), the last turn not asking a person
+  (`waiting:asking`), and no wakeup or cron pending in that transcript (`working:wakeup-pending`,
+  `working:cron-pending`; a `CronDelete` cancels only the cron whose job id it names; a scan cut after
+  `BG_SCAN_SECONDS` keeps the session, `unknown:scan-unread`). A queued prompt makes a candidate only of a job whose
+  state the rule accepts without one: a permission or question wait (`blocked`) or an unknown state is kept. A name
+  `BG_IDLE_WORKING_NAMES` holds (`mac-card *`) is judged by this rule alone,
   never stopped for done, failed or a usage-limit block; it has its own close-path row and
   shadow rounds, and is stopped only while both modes are `apply`. At `apply` each is judged again from a fresh roster, job state and `ps`, then
   stopped with `claude stop <short>`, at most `BG_STOP_MAX` a round; a spare is never in the roster

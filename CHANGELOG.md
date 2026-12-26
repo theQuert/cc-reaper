@@ -2,6 +2,60 @@
 
 ## [Unreleased]
 
+### Added
+- **`resource-watch.sh`: each snapshot line says how many pages were swapped out since the last round (stima-api
+  #14336).** `swapped_out=<pages>` follows `kzone_rate=`, from the Swapouts count the script already reads and
+  keeps; `?` on the first round, when unreadable, or after a restart. Used swap is a stock that stays high after
+  the paging stops (5 to 6 GiB all of 2026-12-22 with no swapouts in a 40-second read), so a reader that gates
+  work on memory could not tell paging from old swap out of this log; nothing here decides or alerts on it.
+- **`session-reaper.py`: the report lists the sessions at or above `MEM_REPORT_MIN_MB` (stima-api #14336).** A
+  long-lived session grows (31 days: 3,763 MB, 2,539 MB of it compressed, which `ps` rss does not show). Each round's
+  report now has a `Memory` section, largest first, read with `/usr/bin/footprint`, and the log one `session-reaper
+  memory:` line; the default floor is 2048 MB and 0 turns it off. The list takes at most
+  20 s of a round, never more than the round has left, and counts the sessions it did not read. It is a list only: the reaper never closes or
+  restarts a session for its memory, and a person restarts one with `claude --resume <session id>`.
+
+### Fixed
+- **`cc-reaper-monitor.sh`: a process the monitor will not signal costs no process (stima-api #14336).** The scan
+  ran seven `awk` and up to seven `grep` for every line of the process table and a `ps` plus a `grep` for every
+  orphan group leader: about 17,000 process starts a run on a host with 592 processes and 350 leaders, every
+  10 minutes, seen as 744 process starts a second system-wide. Both scans now skip, with shell builtins, each line
+  that holds none of the words a selector pattern needs (`_CC_MON_SCAN_RE`, `_CC_MON_LEADER_RE`); a line that
+  holds one goes through the unchanged selectors. `tests/monitor-scan-forks.sh`: the pids signalled over a table
+  that walks every branch are the ones signalled before, 500 daemons cost 4 `awk`, `grep` and `ps` runs (8,003
+  before), and every alternative of every selector pattern contains one of the words.
+- **`session-reaper.py`: a stopped background session leaves its row in `closed-sessions.md` (stima-api #14027).**
+  `claude stop` of a background session wrote nowhere but the rewritten-every-round report, so a stop could not be
+  judged afterwards and had no resume line. Each stop now appends the name, the session id, the reason as judged
+  at stop time and `claude --resume <id>`. The tests' `CLOSED_LOG` points at a temp file, so no test writes the
+  real log.
+- **`worktree-janitor.sh`: an error the per-transcript check did not expect is doubt (stima-api #13464).** The
+  program caught `OSError` only; any other error left with status 1, which the caller reads as "the transcript
+  does not name the tree", an answer a tree may be removed on. A record nested deeper than `json` can load
+  (`RecursionError`) after a turn that named the tree was answered that way. Every unexpected error now answers
+  2, so the tree is kept. A `python3` that was killed or crashed (status 137, 139) was passed through and read the
+  same way; any status other than 0 or 1 is now 2.
+
+### Changed
+- **`worktree-janitor.sh`: the first tree of a session scan asks its transcripts in one process too
+  (stima-api #13464).** Each session scan starts an empty projection cache, and only the per-transcript check
+  wrote projections, so the first tree to reach the structured question asked every transcript the slow way:
+  710 recent and 12 live transcripts, 65-80 s of `claims` on one tree in the full sweeps of 2026-12-20. The one
+  pass now builds each projection that is simply missing with the per-transcript check's own program and then
+  answers from the files as before. A changed transcript, a `.fatal` or `.unsafe` projection, a missing or
+  duplicate transcript and an unknown harness still answer `?` and are asked the slow way.
+- **`session-reaper.py`: `BG_IDLE_WORKING` is `apply` by default (stima-api #14027).** A `working` background
+  session with no process under it, no turn in its transcript for `BG_IDLE_WORKING_MINUTES` and no wakeup or cron
+  pending is stopped the way `BG_STOP` stops a finished one, while `BG_STOP` is `apply`. The shadow record before
+  the change: a streak of 7 clean rounds over 3 sessions, 4 of them verified, and no miss after the install of the
+  turn reading of #224 (2026-12-20T03:55Z). `BG_IDLE_WORKING=shadow` in the live config goes back.
+  Before the promotion, two holes a review of it found are closed: a queued prompt made an idle-working candidate
+  of any job whose transcript had stopped, before its state was read, so a `blocked` permission or question wait
+  was stopped; now only a state the rule accepts without a queued prompt is, and a last turn that asks a person
+  keeps the session (`waiting:asking`). And pending crons were creates minus every `CronDelete`, so deleting a
+  one-shot that had already fired cancelled a live cron; a delete now cancels only the cron whose job id it names,
+  and a cron whose id cannot be read stays pending (transcript scan cache v2).
+
 ### Fixed
 - **`worktree-janitor.sh`: a sweep checks each harness transcript's claims once, not once per tree (stima-api #13464).**
   The structured tool-call question asked every live and recent transcript in turn for each candidate tree, and each
