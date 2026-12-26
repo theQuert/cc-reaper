@@ -383,6 +383,37 @@ def survivors(table, snapshot):
     return [(pid, start) for pid, start in snapshot if pid in table and table[pid][1] == start]
 
 
+CHILD_TERM_WAIT = 10  # seconds between TERM and KILL for a closed session's leftover commands (stima-api#14084)
+
+
+def end_children(snapshot, cfg, sleep=time.sleep):
+    """End the snapshot's pids still alive after the session's process exited: TERM, KILL after CHILD_TERM_WAIT. Only a
+    pid of the snapshot whose start time is unchanged is signalled (a reused pid is not), never a never-kill pid, and
+    no process's environment or arguments are read. Returns how many of them ended; an unreadable table raises."""
+    never = never_kill_pids(cfg)
+    left = [(p, st) for p, st in survivors(ps_table(), snapshot) if p not in never]
+    first = len(left)
+    for sig, wait in ((signal.SIGTERM, CHILD_TERM_WAIT), (signal.SIGKILL, 2)):
+        for pid, _ in left:
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+        waited = 0.0
+        while left and waited < wait:
+            sleep(0.5)
+            waited += 0.5
+            left = survivors(ps_table(), left)
+        if not left:
+            break
+    return first - len(left)
+
+
+def children_note(n, apply):
+    """The report row's words for a close's leftover commands: the count ended, or in a report-only run the count."""
+    return f" children-ended={n}" if apply else f"would-reap children={n}"
+
+
 # ---------- tmux ----------
 
 def tmux(*args):
@@ -3345,6 +3376,11 @@ def reap(s, cfg, now):
         tmux("kill-session", "-t", s["session_id"]) if still_alone else tmux("kill-pane", "-t", s["pane"])
     s["killed_session"] = still_alone
     time.sleep(1)
+    try:
+        s["children_ended"] = end_children(snapshot, cfg)
+    except Exception as e:  # ps unreadable: no further signal goes out (TERM may have), verify() below names what is left
+        s["children_ended"] = 0
+        return "reaped", [f"{s['tmux']}: leftover commands not ended: {type(e).__name__}"] + verify(s, snapshot)
     return "reaped", verify(s, snapshot)
 
 
@@ -4639,7 +4675,7 @@ def main(argv=None):
                     notes.append(f"{s['tmux']} ({s['sid']}): ORACLE_NOT_MINE shadow: {s['oracle_not_mine_error']}")
                 if s.get("done_release_error"):
                     notes.append(f"{s['tmux']} ({s['sid']}): DONE_RELEASE: {s['done_release_error']}")
-                outcome = "keep" if keep else ("reap" if apply else "would-reap")
+                outcome = "keep" if keep else ("reap" if apply else children_note(s["descendants"], False))
                 if keep:  # shadow only: the outcome label changes, nothing below acts on it
                     try:
                         sv = shadow_verdict(s, cfg, keep, now)
@@ -4661,7 +4697,8 @@ def main(argv=None):
                     reaped += outcome == "reaped"
                     failures += [f"{s['tmux']} ({s['sid']}): {f}" for f in fails]
                     if outcome == "reaped":
-                        outcome = "reaped, verified" if not fails else "reaped, VERIFY FAILED"
+                        outcome = ("reaped, verified" if not fails else "reaped, VERIFY FAILED") + children_note(
+                            s.get("children_ended", 0), True)
             except Exception as e:  # one bad session must not cost the others their report
                 failures.append(f"{s['tmux']} ({s['sid']}): {type(e).__name__}: {e}")
             rows.append(report_line(s, keep, outcome))
