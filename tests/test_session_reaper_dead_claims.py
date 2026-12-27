@@ -87,10 +87,6 @@ class Base(unittest.TestCase):
         self.cfg = dict(reaper.DEFAULTS, DEAD_CLAIMS_CACHE=str(self.d / "cache.json"), DEAD_CLAIMS="apply")
         self.tmux = {"uiux", "infra"}
         self.state = ({"uiux", "infra", "loop #7521 gate"}, {"f76f6898-fcc2-48af-8089-144073f59b81"})
-        self.checkby = {}
-        patcher = mock.patch.object(reaper, "checkby_state", side_effect=lambda repo, n, cfg: self.checkby.get(n, "CLEAR"))
-        patcher.start()
-        self.addCleanup(patcher.stop)
 
     def run_pass(self, world, apply=True, tmux="default", state="default", oracle=True):
         tm = self.tmux if tmux == "default" else tmux
@@ -274,22 +270,21 @@ class FailsClosed(Base):
 
 
 class OpenCheckBy(Base):
-    """stima-api#8959: #9633 lost its claim while its 7-day check-by was still ahead, so no session woke for it."""
+    """stima-api#15343: a dead claim is released whatever check-by its card holds. The dispatcher starts a loop for a due check-by nobody
+    claims, a claim that names a dead session hides the card from it, and a release comment answers no check-by (the oracle's rule)."""
 
-    def test_a_pending_or_unread_check_by_keeps_a_dead_claim(self):
-        for state in ("OPEN", "UNKNOWN"):
-            w = World({9633: [claim("IC_1", SID_DEAD, "release-cadence", 30, harness="claude")]})
-            self.checkby = {9633: state}
-            self.cfg["DEAD_CLAIMS_CACHE"] = str(self.d / f"{state}.json")
-            r = self.run_pass(w)
-            self.assertEqual(w.posted, [], state)
-            self.assertTrue(any("#9633" in n and "check-by" in n for n in r["notes"]), r["notes"])
-
-    def test_a_clear_check_by_still_releases(self):
+    def test_a_check_by_never_keeps_a_dead_claim_and_is_not_even_read(self):
         w = World({9633: [claim("IC_1", SID_DEAD, "release-cadence", 30, harness="claude")]})
-        self.checkby = {9633: "CLEAR"}
-        self.run_pass(w)
-        self.assertEqual(len(w.posted), 1)
+        with mock.patch.object(reaper, "checkby_state", side_effect=AssertionError("read")):
+            r = self.run_pass(w)
+        self.assertEqual([x[0] for x in r["released"]], [9633])
+        self.assertIn("its check-by are untouched", w.posted[0][1])
+        self.assertEqual(r["notes"], [])
+
+    def test_a_live_claimant_with_a_check_by_keeps_its_claim(self):
+        w = World({9633: [claim("IC_1", "f76f6898-fcc2-48af-8089-144073f59b81", "infra", 30, harness="claude")]})
+        r = self.run_pass(w)
+        self.assertEqual((w.posted, r["alive"]), ([], 1))
 
 
 class StatusSessionName(Base):

@@ -3766,7 +3766,8 @@ def release_dead_claims(cfg, now, apply, extra=((), ()), noagent=None):
     """Release, with one comment each, the claims of open issues whose claimant matches nothing alive. Returns
     {released, would, young, alive, deferred, unreadable, notes}. `apply` False (or DEAD_CLAIMS=shadow) lists what it
     would release and writes nothing to GitHub; DEAD_CLAIMS=off does nothing. A live list it cannot read (tmux,
-    sessions.json), the oracle module or the issue list releases nothing and costs one note. `noagent`
+    sessions.json), the oracle module or the issue list releases nothing and costs one note. A check-by keeps no dead claim
+    (stima-api#15343): the dispatcher starts a loop for a due one nobody claims, and a release answers none. `noagent`
     (no_agent_sessions(), stima-api#12322): a tmux session in its `due` set no longer counts as alive by its name under
     NO_AGENT_RELEASE=apply; under `shadow` its cards are listed on one note line and nothing changes."""
     mode = cfg.get("DEAD_CLAIMS", "apply")
@@ -3850,13 +3851,9 @@ def release_dead_claims(cfg, now, apply, extra=((), ()), noagent=None):
         elif "helmway" in " ".join([meta.get("title") or ""] + list(meta.get("labels") or ())).lower():
             out["notes"].append(f"no-agent release: #{d[0]} kept, a Helmway card ({d[5]})")
             due.remove(d)
-        elif na_mode != "apply":  # shadow: listed before any check-by read, never released
+        elif na_mode != "apply":  # shadow: listed, never released
             na_would.setdefault(d[5], []).append(d[0])
             due.remove(d)
-    held = [d for d in due if checkby_state(repo, d[0], cfg) != "CLEAR"]
-    for n, label, *_ in held:
-        out["notes"].append(f"dead claims: #{n} claimant {label}: check-by open or unread, claim kept for its wake")
-    due = [d for d in due if d not in held]
     for n, label, since, who, claim_id, na in due:
         if na and mode == "apply" and apply and len(out["released"]) < cap:
             if not recheck:  # minutes may have passed since the panes were read: read them again before any post
@@ -3906,7 +3903,7 @@ def release_dead_claims(cfg, now, apply, extra=((), ()), noagent=None):
         out["no_agent"] = {k: sorted(v) for k, v in na_would.items()}
         out["notes"].append(
             f"no-agent release ({na_mode}): {verb} {sum(map(len, na_would.values()))} card(s) of "
-            f"{len(na_would)} session(s), counted before check-by holds; sessions past the {grace} h grace with the cards "
+            f"{len(na_would)} session(s); sessions past the {grace} h grace with the cards "
             f"they hold: {per}; under the grace: {', '.join(sorted(noagent['young'])) or 'none'}")
     return out
 
