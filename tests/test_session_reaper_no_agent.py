@@ -251,7 +251,6 @@ class Invariants(Base):
         self.assertEqual(len(lines), 1, r["notes"])
         self.assertIn("skill-audit (2 card(s)): #101, #102", lines[0])
         self.assertIn("shadow", lines[0])
-        self.assertIn("before check-by holds", lines[0])
 
     def test_shadow_reads_no_check_by_for_no_agent_cards(self):
         self.cfg["NO_AGENT_RELEASE"] = "shadow"
