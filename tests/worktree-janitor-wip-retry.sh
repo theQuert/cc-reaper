@@ -176,6 +176,34 @@ refute "abandon, auto: never REMOVABLE(abandoned) nor archived, then removed" gr
 check "abandon, auto: the run said why it kept it" has "$T/wa-5.txt" 'wip send failed'
 refute "abandon, auto: no archive was written" bash -c '[ -n "$(find "$1" -mindepth 1 2>/dev/null | head -1)" ]' _ "$T/archive"
 
+# ─── Disk pressure and a tree with edits (stima-api#16129) ────────────────────
+# Pressure shortens the wait of finished trees. A tree somebody is editing keeps the configured one:
+# a snapshot on origin is a backup, not the place its session works in.
+
+rm -f "${ORIGIN:?}/hooks/pre-receive"   # origin takes refs/wip again
+pressed() { CC_WJ_PRESSURE_FREE_GB=99999 CC_WJ_IDLE_HOURS=24 wj --apply > "$T/pressed.txt"; }
+hours_old() { # <name> <hours>
+  local stamp
+  stamp="$(date -v-"$2"H '+%Y%m%d%H%M.%S' 2>/dev/null || date -d "$2 hours ago" '+%Y%m%d%H%M.%S')"
+  find "$T/wt-$1" "$(git -C "$T/wt-$1" rev-parse --absolute-git-dir)" -exec touch -h -t "$stamp" {} +
+}
+mkwt pe push; echo edited >> "$T/wt-pe/pe.txt"
+mkwt pn push; echo notes > "$T/wt-pn/notes.txt"
+mkwt po push; echo edited >> "$T/wt-po/po.txt"
+mkwt pc push
+G -C "$PRIMARY" worktree add -q -b pl "$T/wt-pl" main; echo edited >> "$T/wt-pl/README.md"
+for n in pe pn pc pl; do hours_old "$n" 3; done
+hours_old po 30
+pressed
+check "pressure: the run is under pressure" has "$T/pressed.txt" 'disk pressure'
+check "pressure: a pushed tree with tracked edits 3 h old is kept" test -d "$T/wt-pe"
+check "pressure: so is one with an untracked file" test -d "$T/wt-pn"
+check "pressure: so is one whose commit is on main" test -d "$T/wt-pl"
+check "pressure: none of them was sent to refs/wip" test -z "$(wip_of pe)$(wip_of pn)$(wip_of pl)"
+check "pressure: a clean pushed tree 3 h old still goes" test ! -d "$T/wt-pc"
+check "pressure: an edited tree past the configured window still goes" test ! -d "$T/wt-po"
+check "pressure: after its snapshot reached origin" test "$(wip_of po | grep -c .)" = 1
+
 echo
 if [ "$failures" -eq 0 ]; then echo "worktree-janitor-wip-retry: all passed"; else echo "worktree-janitor-wip-retry: $failures failed"; fi
 [ "$failures" -eq 0 ]

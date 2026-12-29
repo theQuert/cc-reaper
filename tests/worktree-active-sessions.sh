@@ -360,6 +360,66 @@ run_wj --apply >/dev/null 2>&1
 check "a historical Claude tool call outside the current two user turns does not pin a worktree" test ! -d "$WT"
 kill "$claude_pid" 2>/dev/null; wait "$claude_pid" 2>/dev/null || true
 
+# Claude Code writes a compaction summary as a `type: user` record. It is not a turn of the
+# person: a session compacted twice still works in the tree it named before that (stima-api#16129).
+new_fixture claude-compacted-session
+age_worktree 72
+sid=adadadad-bbbb-4ccc-8ddd-eeeeeeeeeeee
+python3 -c 'import time; time.sleep(120)' "$sid" </dev/null >/dev/null 2>&1 & claude_pid=$!
+printf '{"pid":%s,"sessionId":"%s","cwd":"%s"}\n' "$claude_pid" "$sid" "$PRIMARY" > "$CLAUDE_SESSIONS/$claude_pid.json"
+mkdir -p "$CLAUDE_PROJECTS/project"
+transcript="$CLAUDE_PROJECTS/project/$sid.jsonl"
+tool_record="$(printf '{"type":"assistant","message":{"content":[{"type":"tool_use","input":{"workdir":"%s"}}]}}' "$WT")"
+turn_record='{"type":"user","message":{"content":"go on"}}'
+summary_record='{"type":"user","isCompactSummary":true,"message":{"content":"This session is being continued"}}'
+summary_parts='{"type":"user","isCompactSummary":true,"message":{"content":[{"type":"text","text":"This session is being continued"}]}}'
+printf '%s\n' "$tool_record" "$summary_record" "$turn_record" "$summary_parts" > "$transcript"
+run_wj --apply >/dev/null 2>&1
+check "two compaction summaries after a Claude tool call do not end its claim on the worktree" test -d "$WT"
+kill "$claude_pid" 2>/dev/null; wait "$claude_pid" 2>/dev/null || true
+
+# 0 named, 1 not named, 2 cannot tell: the parsed read, then the raw read of a transcript
+# whose session record could not be parsed.
+claude_claim() {
+  CC_WJ_CONFIG="$CASE/no-config" bash -c \
+    'source "$1"; _cc_wj_transcript_claims_path Claude "$2" "$3"; printf "%s\n" "$?"' _ "$WJ" "$1" "$WT"
+}
+claude_raw() {
+  CC_WJ_CONFIG="$CASE/no-config" bash -c \
+    'source "$1"; _cc_wj_unknown_tail_names Claude "$2" "$3"; printf "%s\n" "$?"' _ "$WJ" "$1" "$WT"
+}
+check "  the parsed window reaches back past both summaries" test "$(claude_claim "$transcript")" = 0
+check "  and so does the raw window" test "$(claude_raw "$transcript")" = 0
+ended="$CASE/ended.jsonl"
+printf '%s\n' "$tool_record" "$turn_record" "$summary_record" "$turn_record" > "$ended"
+check "  two turns of the person still end the parsed window" test "$(claude_claim "$ended")" = 1
+check "  and the raw one" test "$(claude_raw "$ended")" = 1
+
+# An offset index stored by a janitor that counted the summaries holds a window that begins too
+# late. Same file, same size and time, so only its schema tells it apart.
+stale_index="$CASE/stale-index"
+index_claim() { # <generation>
+  CC_WJ_TRANSCRIPT_CACHE_DIR="$CASE/stale-cache-$1" CC_WJ_TRANSCRIPT_INDEX_DIR="$stale_index" claude_claim "$transcript"
+}
+stale_entry() { # <schema, or keep>: the stored entry with a window that names no tool call
+  python3 - "$stale_index" "$1" <<'PY'
+import json, pathlib, sys
+entries = list(pathlib.Path(sys.argv[1]).glob("*.json"))
+if len(entries) != 1:
+    raise SystemExit(f"{len(entries)} index entries")
+entry = json.loads(entries[0].read_text())
+entry["ranges"] = entry["ranges"][:0]
+if sys.argv[2] != "keep":
+    entry["schema"] = int(sys.argv[2])
+entries[0].write_text(json.dumps(entry))
+PY
+}
+check "a stored offset index answers as the transcript does" test "$(index_claim one)" = 0
+check "  (the entry can be rewritten)" stale_entry keep
+check "  and an entry of this janitor is read back, not rebuilt" test "$(index_claim two)" = 1
+check "  (the entry can be rewritten)" stale_entry 2
+check "  while one stored by the janitor that counted summaries is built again" test "$(index_claim three)" = 0
+
 new_fixture claude-unlanded-skips-tool-transcript
 printf 'unlanded\n' > "$WT/unlanded.txt"
 git -C "$WT" add unlanded.txt

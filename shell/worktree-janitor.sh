@@ -78,7 +78,8 @@ Environment:
   CC_WJ_PRESSURE_FREE_GB  Below this many GB free, the disk pressure tier applies
                           (default: 100; off or 0 disables it)
   CC_WJ_PRESSURE_IDLE_HOURS, CC_WJ_PRESSURE_SESSION_GRACE_HOURS
-                          The idle window and session lease under pressure (default: 2)
+                          The idle window and session lease under pressure (default: 2).
+                          A worktree with uncommitted files keeps CC_WJ_IDLE_HOURS
   CC_WJ_TRIM_DIRTY_IDLE_HOURS
                           A worktree with uncommitted files is trimmed only after this many
                           hours untouched (default: 168; 0 never trims a dirty worktree)
@@ -1103,7 +1104,7 @@ def load_snapshot(snapshot_path, stat, allow_growth):
         )
         mtime_matches = allow_growth or candidate.get("mtime_ns") == stat.st_mtime_ns
         if (
-            candidate.get("schema") == 2
+            candidate.get("schema") == 3
             and candidate.get("path") == path
             and candidate.get("mode") == mode
             and candidate.get("dev") == stat.st_dev
@@ -1203,7 +1204,8 @@ try:
                             elif isinstance(event, dict) and mode == "claude-claim":
                                 message = event.get("message")
                                 content = message.get("content") if isinstance(message, dict) else None
-                                is_user = event.get("type") == "user" and (
+                                # A compaction summary is a `user` record nobody typed.
+                                is_user = event.get("type") == "user" and not event.get("isCompactSummary") and (
                                     isinstance(content, str)
                                     or (
                                         isinstance(content, list)
@@ -1219,7 +1221,7 @@ try:
                                 break
                         end = newline if newline >= 0 else 0
                     snapshot = {
-                        "schema": 2,
+                        "schema": 3,
                         "path": path,
                         "mode": mode,
                         "dev": stat.st_dev,
@@ -2197,7 +2199,8 @@ CODEX_TAILS
 # The byte offset where the current two human user turns of transcript $2 begin, the window the
 # readable path searches for structured tool calls. A record that does not parse never ends the
 # window, so this window holds at least the readable one; with fewer than two turns it is the
-# whole file.
+# whole file. A compaction summary (isCompactSummary) is stored as a user record but is no turn:
+# counting it ended the claim of a session that compacted twice (stima-api#16129).
 _cc_wj_tail_window_start() { # <Claude|Codex> <transcript>
   local python
   python="$(command -v python3 2>/dev/null)" || return 2
@@ -2223,7 +2226,7 @@ def is_user(event):
         )
     message = event.get("message")
     content = message.get("content") if isinstance(message, dict) else None
-    return event.get("type") == "user" and (
+    return event.get("type") == "user" and not event.get("isCompactSummary") and (
         isinstance(content, str)
         or (
             isinstance(content, list)
@@ -2816,7 +2819,7 @@ def exact(snapshot, mode, path):
     # describes the bytes the projection was built from.
     snap = json.loads(snapshot)
     st = os.stat(path)
-    return (isinstance(snap, dict) and snap.get("schema") == 2
+    return (isinstance(snap, dict) and snap.get("schema") == 3
             and snap.get("mode") == os.fsdecode(mode) and snap.get("path") == os.fsdecode(path)
             and snap.get("dev") == st.st_dev and snap.get("ino") == st.st_ino
             and snap.get("size") == st.st_size and snap.get("mtime_ns") == st.st_mtime_ns)
@@ -6079,7 +6082,7 @@ _cc_wj_run_inner() {
     return 2
   fi
 
-  local idle_hours session_grace_hours abandon_hours wip_retry wf_head wf_row wf_age wip_note status_timeout fetch_timeout sweep_budget phase_start knob
+  local idle_hours full_idle_hours session_grace_hours abandon_hours wip_retry wf_head wf_row wf_age wip_note status_timeout fetch_timeout sweep_budget phase_start knob
   phase_start="$(date +%s)"
   _cc_wj_tm_reset "$apply"
   if ! idle_hours="$(_cc_wj_idle_hours)"; then
@@ -6134,6 +6137,8 @@ _cc_wj_run_inner() {
 
   # Under disk pressure a finished tree waits CC_WJ_PRESSURE_IDLE_HOURS and
   # CC_WJ_PRESSURE_SESSION_GRACE_HOURS (default 2 each) instead, never longer than configured.
+  # A tree with uncommitted files is not finished: it keeps the configured window.
+  full_idle_hours="$idle_hours"
   local pressure p_idle p_grace trim_idle_window=""
   if pressure="$(_cc_wj_disk_pressure)"; then
     p_idle="${CC_WJ_PRESSURE_IDLE_HOURS:-2}"; p_grace="${CC_WJ_PRESSURE_SESSION_GRACE_HOURS:-2}"
@@ -6676,7 +6681,7 @@ DEFERRED_LINE
                     fi
                   fi
                   if [ -z "$wip_note" ]; then
-                    wip="yes"; wip_dirty="$dirty"; dirty=0
+                    wip="yes"; wip_dirty="$dirty"; dirty=0; wt_idle_hours="$full_idle_hours"
                     wip_name="$(basename "$wt_path")"; wip_name="${wip_name//[^A-Za-z0-9._-]/-}"
                     wip_name="$(printf '%s' "$wip_name" | sed 's/^[.-]*//')"
                     wip_ref="refs/wip/${CC_WJ_WIP_LABEL:-macmini}/${wip_name}-$(date -u +%Y%m%dT%H%M%SZ)"
