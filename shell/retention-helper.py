@@ -6,9 +6,11 @@ four rules whose predicate is too long for shell and needs an exact answer:
 
   projects   ~/.claude/projects/<encoded cwd> directories whose worktree no longer exists
   evidence   ~/.codex/helmway-evidence/<dated dir> and ~/handoffs/i<N>* directories whose
-             issue is CLOSED (handoffs also quiet for N days), plus ~/.codex/worktrees entries
-             that are clean with every commit on a remote and ~/.codex/archived_sessions entries,
-             both only when no process holds anything in them
+             issue is CLOSED (handoffs also quiet for N days), that hold no compiled program and
+             that no reference file names, plus ~/.codex/worktrees entries that are clean with
+             every commit on a remote and ~/.codex/archived_sessions entries, both only when no
+             process holds anything in them. A worktree entry is deleted; everything else moves
+             to a holding area with a list of its files and is deleted there after --hold-days
   subagents  ~/.claude/projects/<project>/<session id>/subagents/* older than cleanupPeriodDays whose
              parent session is named and not protected, held by no process (stima-api#12756)
   devprocs   long-running dev servers (next dev, proxy.mjs, ...) in a merged or idle worktree
@@ -25,6 +27,7 @@ right before the action; they print one line per item and a last `SUMMARY` line.
 """
 
 import argparse
+import calendar
 import json
 import os
 import re
@@ -171,6 +174,135 @@ def safe_unlink(root, path):
         os.unlink(leaf, dir_fd=fd)
     finally:
         os.close(fd)
+
+
+PROGRAM_MAGIC = (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf")
+HELD_NAME = re.compile(r"^(\d{8}T\d{6}Z)-(?:helmway|handoffs|archived)-.")
+HELD_LIST = ".files.tsv"
+REF_SKIP_DIRS = (".git", "node_modules")
+REF_MAX_BYTES = 8 * 1024 * 1024
+
+
+def files_under(path):
+    """(relative path, lstat) of every entry that is not a directory, without following a symlink.
+    A read error raises."""
+    def stop(e):
+        raise e
+    for dirpath, _, filenames in os.walk(path, followlinks=False, onerror=stop):
+        for n in sorted(filenames):
+            full = os.path.join(dirpath, n)
+            yield os.path.relpath(full, path), os.lstat(full)
+
+
+def program_in(path):
+    """The relative path of one compiled, executable file under `path`, or None."""
+    for rel, st in files_under(path):
+        if stat.S_ISREG(st.st_mode) and st.st_mode & 0o111:
+            with open(os.path.join(path, rel), "rb") as f:
+                if f.read(4) in PROGRAM_MAGIC:
+                    return rel
+    return None
+
+
+def references(paths, refs, deadline):
+    """{path: file} for each of `paths` that a file under `refs` names as <parent>/<name>. The paths
+    themselves are not read, so none keeps itself or another. An error or a spent budget raises."""
+    def stop(e):
+        raise e
+    wanted = {}
+    for p in paths:
+        wanted.setdefault(os.fsencode("/".join(p.split("/")[-2:])), []).append(p)
+    if not wanted:
+        return {}
+    names = b"|".join(re.escape(w) for w in sorted(wanted, key=len, reverse=True))
+    pattern = re.compile(b"(" + names + b")(?![A-Za-z0-9_-])")
+    found = {}
+
+    def read(f):
+        if time.time() >= deadline:
+            raise OSError("time budget spent")
+        try:
+            st = os.stat(f)
+        except FileNotFoundError:
+            return
+        if stat.S_ISREG(st.st_mode) and st.st_size <= REF_MAX_BYTES:
+            with open(f, "rb") as h:
+                for w in pattern.findall(h.read()):
+                    for p in wanted[w]:
+                        found.setdefault(p, f)
+
+    for ref in refs:
+        ref = os.path.realpath(ref)
+        if os.path.isfile(ref):
+            read(ref)
+        elif os.path.isdir(ref):
+            for dirpath, dirnames, filenames in os.walk(ref, followlinks=False, onerror=stop):
+                dirnames[:] = [d for d in dirnames if d not in REF_SKIP_DIRS and os.path.join(dirpath, d) not in paths]
+                for n in filenames:
+                    read(os.path.join(dirpath, n))
+    return found
+
+
+def holding_area(path, roots):
+    """The canonical holding area, created when missing. Raises OSError when it cannot be trusted or
+    lies inside a root this rule cleans."""
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    real = real_root(path)
+    if real is None:
+        raise OSError("it is a symlink, or not owned by us / writable by others")
+    if any(real == r or real.startswith(r + "/") for r in roots):
+        raise OSError("it lies inside a root this rule cleans")
+    return real
+
+
+def hold(root, path, area, kind, why):
+    """Move `path` into the holding area beside a list of its files, and return the new path. The move
+    is one rename between two open directories: it follows no symlink and never copies, so an area
+    on another filesystem fails and the original stays."""
+    name = "%s-%s-%s" % (time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()), kind, os.path.basename(path))
+    target, listing = os.path.join(area, name), os.path.join(area, name + HELD_LIST)
+    if os.path.lexists(target):
+        raise OSError("%s exists" % target)
+    lfd = os.open(listing, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(lfd, "w", encoding="utf-8", errors="surrogateescape") as f:
+            f.write("# from\t%s\n# why\t%s\n" % (path, why))
+            for rel, st in ([(os.path.basename(path), os.lstat(path))] if os.path.isfile(path) else files_under(path)):
+                f.write("%s\t%d\t%d\n" % (rel, st.st_size, st.st_mtime))
+        fd, leaf = _open_parent(root, path)
+        try:
+            afd = os.open(area, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                mode = os.stat(leaf, dir_fd=fd, follow_symlinks=False).st_mode
+                if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                    raise OSError("is neither a directory nor a regular file")
+                os.rename(leaf, name, src_dir_fd=fd, dst_dir_fd=afd)
+            finally:
+                os.close(afd)
+        finally:
+            os.close(fd)
+    except BaseException:
+        os.unlink(listing)
+        raise
+    return target
+
+
+def expired(area, days):
+    """Entries of the holding area whose name says they came in more than `days` days ago. The file
+    lists, symlinks and every name without a readable date stay."""
+    out = []
+    for n in sorted(os.listdir(area)):
+        p = os.path.join(area, n)
+        m = HELD_NAME.match(n)
+        if not m or n.endswith(HELD_LIST) or os.path.islink(p):
+            continue
+        try:
+            since = calendar.timegm(time.strptime(m.group(1), "%Y%m%dT%H%M%SZ"))
+        except ValueError:
+            continue
+        if time.time() - since > days * 86400:
+            out.append(p)
+    return out
 
 
 def prune_empty_parents(root, path):
@@ -464,11 +596,14 @@ def codex_archived_verdict(p):
 
 def cmd_evidence(a):
     """Evidence and codex leftovers, one rule: handoffs `i<N>` and helmway-evidence directories whose
-    issue is closed (handoffs also quiet for --days, helmway-evidence for --codex-days, 0 = no age),
-    plus ~/.codex/worktrees entries that are clean with every commit on a remote, and
-    ~/.codex/archived_sessions entries (never an sqlite file); the last two only when no process
-    holds anything in them. Prints one line per directory and a SUMMARY."""
+    issue is closed (handoffs also quiet for --days, helmway-evidence for --codex-days, 0 = no age)
+    and that hold no program and are named in no reference, plus ~/.codex/worktrees entries that are
+    clean with every commit on a remote, and ~/.codex/archived_sessions entries (never an sqlite
+    file); the last two only when no process holds anything in them. A worktree entry is deleted,
+    its content being on a remote; the rest moves to the holding area, and what has been there
+    for --hold-days is deleted. Prints one line per directory and a SUMMARY."""
     apply = a.mode == "apply"
+    deadline = time.time() + a.seconds
     roots = []
     for spec in a.root:
         kind, _, path = spec.partition(":")
@@ -561,8 +696,25 @@ def cmd_evidence(a):
             print("KEEP\t%s\t0\tissue not closed (%s)" % (p, ",".join("#%d" % n for n in still)))
             continue
         ds = days_of(kind)
+        try:
+            program = program_in(p)
+        except OSError as e:
+            print("KEEP\t%s\t0\tcannot look for programs in it (%s)" % (p, e))
+            continue
+        if program:
+            print("KEEP\t%s\t%d\tholds a program (%s)" % (p, disk_bytes(p), program))
+            continue
         cands.append((kind, root, p, "closed %s%s" % (",".join("#%d" % n for n in sorted(nums)),
                                                    ", quiet for %s+ days" % ds if ds > 0 else "")))
+    try:
+        named, unread = references([c[2] for c in cands], a.ref, deadline), None
+    except OSError as e:
+        named, unread = {}, e
+    for c in list(cands):
+        if unread or c[2] in named:
+            cands.remove(c)
+            print("KEEP\t%s\t%d\t%s" % (c[2], disk_bytes(c[2]), "cannot read every reference (%s)" % unread if unread
+                                       else "named in %s" % named[c[2]]))
     if units:
         held = held_paths([r for _, r, _, _ in units])      # taken after the slow git work
         for kind, root, p, why in units:
@@ -572,8 +724,30 @@ def cmd_evidence(a):
                 print("KEEP\t%s\t0\theld open by a process" % p)
             else:
                 cands.append((kind, root, p, why))
-    cand = total = removed = 0
+    cand = total = removed = held_n = 0
+    area = None
+    if apply or os.path.isdir(a.hold):
+        try:
+            area = holding_area(a.hold, [r for _, r in roots])
+        except OSError as e:
+            print("ERR\tholding area %s cannot be used (%s); nothing is moved or deleted there" % (a.hold, e))
+    for p in expired(area, a.hold_days) if area else []:
+        b, why = disk_bytes(p), "in the holding area for more than %d days" % a.hold_days
+        cand += 1
+        total += b
+        if not apply:
+            print("WOULD-REMOVE\t%s\t%d\t%s" % (p, b, why))
+            continue
+        try:
+            (safe_rmtree if os.path.isdir(p) else safe_unlink)(area, p)
+            removed += 1
+            print("REMOVED\t%s\t%d\t%s" % (p, b, why))
+        except OSError as e:
+            print("ERR\tremoving %s failed (%s)" % (p, e))
     for kind, root, p, label in cands:
+        if apply and area is None and kind != "worktrees":
+            print("KEEP\t%s\t0\tno holding area" % p)
+            continue
         b = disk_bytes(p)
         cand += 1
         total += b
@@ -592,15 +766,17 @@ def cmd_evidence(a):
             if changed or not inside(root, p) or os.path.islink(p):
                 print("KEEP\t%s\t0\tchanged since it was listed" % p)
                 continue
-            if os.path.isdir(p):
+            if kind == "worktrees":
                 safe_rmtree(root, p)
+                removed += 1
+                print("REMOVED\t%s\t%d\t%s" % (p, b, label))
             else:
-                safe_unlink(root, p)
-            removed += 1
-            print("REMOVED\t%s\t%d\t%s" % (p, b, label))
+                target = hold(root, p, area, kind, label)
+                held_n += 1
+                print("HELD\t%s\t%d\t%s, now %s" % (p, b, label, target))
         except (OSError, subprocess.SubprocessError) as e:
             print("ERR\tremoving %s failed (%s)" % (p, e))
-    print("SUMMARY\tcandidates=%d bytes=%d removed=%d" % (cand, total, removed))
+    print("SUMMARY\tcandidates=%d bytes=%d removed=%d held=%d" % (cand, total, removed, held_n))
     return 0
 
 
@@ -1035,6 +1211,10 @@ def main(argv=None):
     e.add_argument("--repo", default="theQuert/stima-api")
     e.add_argument("--gh", default="gh")
     e.add_argument("--limit", type=int, default=20000)
+    e.add_argument("--hold", required=True, help="the directory entries move to before they are deleted")
+    e.add_argument("--hold-days", type=int, default=30)
+    e.add_argument("--ref", action="append", default=[], help="a file or directory whose text keeps what it names")
+    e.add_argument("--seconds", type=float, default=900)
     e.set_defaults(fn=cmd_evidence)
     t = sub.add_parser("subagents")
     t.add_argument("--mode", choices=["shadow", "apply"], default="shadow")

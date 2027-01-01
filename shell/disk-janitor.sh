@@ -191,6 +191,9 @@ CC_DJ_RET_GOCACHE_INTERVAL_SECONDS="${CC_DJ_RET_GOCACHE_INTERVAL_SECONDS:-86400}
 CC_DJ_RET_EVIDENCE_MODE="${CC_DJ_RET_EVIDENCE_MODE:-shadow}"
 CC_DJ_RET_EVIDENCE_DAYS="${CC_DJ_RET_EVIDENCE_DAYS:-7}"
 CC_DJ_RET_EVIDENCE_REPO="${CC_DJ_RET_EVIDENCE_REPO:-theQuert/stima-api}"
+CC_DJ_RET_EVIDENCE_HOLD_DIR="${CC_DJ_RET_EVIDENCE_HOLD_DIR:-$HOME/.cc-reaper/held}"
+CC_DJ_RET_EVIDENCE_HOLD_DAYS="${CC_DJ_RET_EVIDENCE_HOLD_DAYS:-30}"
+CC_DJ_RET_EVIDENCE_REFS="${CC_DJ_RET_EVIDENCE_REFS:-$HOME/.claude/CLAUDE.md:$HOME/.claude/settings.json:$HOME/.claude/hooks:$HOME/Library/LaunchAgents}"
 CC_DJ_RET_CODEX_DAYS="${CC_DJ_RET_CODEX_DAYS:-0}"
 CC_DJ_RET_HELMWAY_DIR="${CC_DJ_RET_HELMWAY_DIR:-$HOME/.codex/helmway-evidence}"
 CC_DJ_RET_CODEX_WORKTREES_DIR="${CC_DJ_RET_CODEX_WORKTREES_DIR:-$HOME/.codex/worktrees}"
@@ -1080,8 +1083,11 @@ _cc_dj_alert() {
 #                    CC_RW_DISK_ACT_GB, 40) and no run in CC_DJ_RET_GOCACHE_INTERVAL_SECONDS (86400)
 #   evidence         ~/handoffs/i<N>* quiet for CC_DJ_RET_EVIDENCE_DAYS (7) and ~/.codex/helmway-evidence/*
 #                    (no age: CC_DJ_RET_CODEX_DAYS, 0), whose every named issue is CLOSED (one gh read per
-#                    run); ~/.codex/worktrees/* clean with every commit on a remote; ~/.codex/archived_sessions/*
+#                    run), that hold no compiled program and that no file of CC_DJ_RET_EVIDENCE_REFS
+#                    (colon-separated files and directories) names; ~/.codex/worktrees/* clean with every commit on a remote; ~/.codex/archived_sessions/*
 #                    (never an sqlite file); the last two only when no process holds anything in them.
+#                    A worktree is deleted; the rest moves to CC_DJ_RET_EVIDENCE_HOLD_DIR with a list of
+#                    its files and is deleted there after CC_DJ_RET_EVIDENCE_HOLD_DAYS (30).
 #                    Nothing else under ~/.codex is a root: auth.json, config.toml, packages, plugins, sessions.
 #   dev-processes    next dev / proxy.mjs / ... running CC_DJ_RET_DEV_MIN_AGE_HOURS (168)+ in a merged
 #                    or idle worktree whose Claude session is gone; SIGTERM, then SIGKILL
@@ -1414,7 +1420,7 @@ _cc_dj_ret_go_running() {
 
 # The python rules print one line per item; the log gets the totals and every stop.
 _cc_dj_ret_helper_rule() {  # <rule> <mode> <helper args...>
-  local rule="$1" mode="$2" helper out line kind rest cand=0 bytes=0 removed=0 b
+  local rule="$1" mode="$2" helper out line kind rest cand=0 bytes=0 removed=0 held=0 b
   shift 2
   helper="${CC_DJ_RET_HELPER:-$(dirname "${BASH_SOURCE[0]}")/retention-helper.py}"
   if [ ! -r "$helper" ] || ! command -v python3 >/dev/null 2>&1; then
@@ -1425,9 +1431,10 @@ _cc_dj_ret_helper_rule() {  # <rule> <mode> <helper args...>
     [ -n "$line" ] || continue
     kind="${line%%$'\t'*}"; rest="${line#*$'\t'}"
     case "$kind" in
-      WOULD-REMOVE|REMOVED)
+      WOULD-REMOVE|REMOVED|HELD)
         b="$(printf '%s' "$rest" | awk -F'\t' '{print $2}')"; case "$b" in ''|*[!0-9]*) b=0 ;; esac
-        cand=$((cand + 1)); bytes=$((bytes + b)); [ "$kind" = REMOVED ] && removed=$((removed + 1))
+        cand=$((cand + 1)); bytes=$((bytes + b))
+        case "$kind" in REMOVED) removed=$((removed + 1)) ;; HELD) held=$((held + 1)) ;; esac
         _cc_dj_ret_spot "$rule" "$kind $(printf '%s' "$rest" | tr '\t' ' ')" ;;
       WOULD-STOP|STOPPED)
         cand=$((cand + 1)); [ "$kind" = STOPPED ] && removed=$((removed + 1))
@@ -1437,18 +1444,22 @@ _cc_dj_ret_helper_rule() {  # <rule> <mode> <helper args...>
       ERR) _cc_dj_log "retention: rule=$rule $rest" ;;
     esac
   done <<< "$out"
-  _cc_dj_ret_report "$rule" "$mode" "$cand" "$bytes" "$removed"
+  _cc_dj_ret_report "$rule" "$mode" "$cand" "$bytes" "$removed" "$([ "$rule" = evidence ] && echo "held=$held")"
 }
 
 _cc_dj_ret_evidence() {
-  local mode days cdays
+  local mode days cdays hdays left ref refs=()
   mode="$(_cc_dj_ret_mode "$CC_DJ_RET_EVIDENCE_MODE")"; [ "$mode" = off ] && return 0
   days="$(_cc_dj_ret_num CC_DJ_RET_EVIDENCE_DAYS "$CC_DJ_RET_EVIDENCE_DAYS" 1)" || return 0
   cdays="$(_cc_dj_ret_num CC_DJ_RET_CODEX_DAYS "$CC_DJ_RET_CODEX_DAYS" 0)" || return 0
+  hdays="$(_cc_dj_ret_num CC_DJ_RET_EVIDENCE_HOLD_DAYS "$CC_DJ_RET_EVIDENCE_HOLD_DAYS" 1)" || return 0
+  left=$(( ${_CC_DJ_RET_DEADLINE:-0} - SECONDS )); [ "$left" -ge 1 ] || left=1
+  while IFS= read -r ref; do [ -n "$ref" ] && refs+=(--ref "$ref"); done <<< "${CC_DJ_RET_EVIDENCE_REFS//:/$'\n'}"
   _cc_dj_ret_helper_rule evidence "$mode" evidence --mode "$([ "$mode" = apply ] && echo apply || echo shadow)" \
     --days "$days" --codex-days "$cdays" --repo "$CC_DJ_RET_EVIDENCE_REPO" --gh "${CC_DJ_RET_GH:-gh}" \
     --root "helmway:$CC_DJ_RET_HELMWAY_DIR" --root "handoffs:$CC_DJ_RET_HANDOFFS_DIR" \
-    --root "worktrees:$CC_DJ_RET_CODEX_WORKTREES_DIR" --root "archived:$CC_DJ_RET_CODEX_ARCHIVED_DIR"
+    --root "worktrees:$CC_DJ_RET_CODEX_WORKTREES_DIR" --root "archived:$CC_DJ_RET_CODEX_ARCHIVED_DIR" \
+    --hold "$CC_DJ_RET_EVIDENCE_HOLD_DIR" --hold-days "$hdays" --seconds "$left" ${refs[@]+"${refs[@]}"}
 }
 
 _cc_dj_ret_subagents() {

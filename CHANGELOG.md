@@ -16,6 +16,15 @@
   restarts a session for its memory, and a person restarts one with `claude --resume <session id>`.
 
 ### Fixed
+- **`disk-janitor.sh`, evidence rule: nothing is deleted on the day its issue closes (stima-api #14518).** The rule
+  deleted a directory for good once every issue it named was closed and it had been quiet for a week; one such
+  directory held the only copy of a tool that scripts elsewhere still ran. Now a directory that holds a compiled
+  program stays, and so does one that a file of `CC_DJ_RET_EVIDENCE_REFS` names (the `KEEP` line gives its size and the
+  reason). Everything else, archived sessions included, moves to `CC_DJ_RET_EVIDENCE_HOLD_DIR` (`~/.cc-reaper/held`)
+  beside a list of its files and is deleted there after `CC_DJ_RET_EVIDENCE_HOLD_DAYS` (30); `mv` puts it back. A
+  reference that cannot be read, or a holding area that cannot be used, keeps everything. A clean worktree whose
+  commits are all on a remote is still deleted at once. The report line gains `held=<n>`; disk space comes back
+  only when an entry leaves the holding area.
 - **`cc-reaper-monitor.sh`: a process the monitor will not signal costs no process (stima-api #14336).** The scan
   ran seven `awk` and up to seven `grep` for every line of the process table and a `ps` plus a `grep` for every
   orphan group leader: about 17,000 process starts a run on a host with 592 processes and 350 leaders, every

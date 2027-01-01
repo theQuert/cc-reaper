@@ -72,7 +72,9 @@ begin() {  # sets T, FH and the env every case runs under
     CC_DJ_RET_SCRATCH_ROOT="$T/none/scratch" CC_DJ_RET_PROJECTS_DIR="$T/none/projects"
     CC_DJ_RET_GOCACHE_DIR="$T/none/gocache" CC_DJ_RET_HELMWAY_DIR="$T/none/helmway"
     CC_DJ_RET_HANDOFFS_DIR="$T/none/handoffs" CC_DJ_RET_CODEX_WORKTREES_DIR="$T/none/cwt"
-    CC_DJ_RET_CODEX_ARCHIVED_DIR="$T/none/carch")
+    CC_DJ_RET_CODEX_ARCHIVED_DIR="$T/none/carch" CC_DJ_RET_EVIDENCE_REFS="$T/none/refs"
+    CC_DJ_RET_EVIDENCE_HOLD_DIR="$T/hold")
+  HOLD="$T/hold"
 }
 
 jr() { env "${BASE_ENV[@]}" "$@"; }       # jr K=V ... bash script args
@@ -471,6 +473,111 @@ t_evidence() {
   return $r
 }
 
+# The incident (stima-api#14518): a closed issue's directory held the only copy of a tool that
+# scripts elsewhere still ran, and the rule deleted it for good.
+t_evidence_keeps_programs() {
+  local sd="$1" r=0 H
+  begin; H="$T/handoffs"; mkdir -p "$H/i100/dr/bin" "$H/i101" "$H/i102" "$H/i103"
+  printf '\317\372\355\376rest' > "$H/i100/dr/bin/tool"; chmod 755 "$H/i100/dr/bin/tool"
+  printf '\177ELFrest' > "$H/i101/tool"; chmod 755 "$H/i101/tool"
+  printf '\177ELFrest' > "$H/i102/core.dat"; printf '#!/bin/sh\n' > "$H/i103/run.sh"; chmod 755 "$H/i103/run.sh"
+  age "$H" 20; printf '100\n101\n102\n103\n' > "$T/gh.closed"
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H"
+  [ -f "$H/i100/dr/bin/tool" ] || { echo "  a directory holding a Mach-O program was taken"; r=1; }
+  [ -f "$H/i101/tool" ] || { echo "  a directory holding an ELF program was taken"; r=1; }
+  [ ! -d "$H/i102" ] || { echo "  a data file that only starts like a program kept its directory"; r=1; }
+  [ ! -d "$H/i103" ] || { echo "  a script kept its directory"; r=1; }
+  grep -q 'KEEP .*i100 [1-9][0-9]* holds a program (dr/bin/tool)' "$T/spot.log" || { echo "  no KEEP line with the size and the program"; r=1; }
+  return $r
+}
+
+t_evidence_keeps_referenced() {
+  local sd="$1" r=0 H R
+  begin; H="$T/handoffs"; R="$T/refs"; mkdir -p "$R/sub" "$R/node_modules" "$R/.git"
+  local n; for n in 100 101 101-old 102 103 104 105; do mkdir -p "$H/i$n"; echo x > "$H/i$n/f"; done
+  echo "see ~/handoffs/i100/receipt.json" > "$R/sub/doc.md"
+  echo "handoffs/i101-old, handoffs/i1020 and handoffs/i102_b are other directories" > "$R/a.txt"
+  echo "handoffs/i103" > "$H/i103/self.md"; echo "handoffs/i104" > "$R/node_modules/x.js"
+  echo "TOOL=$H/i105." > "$T/one.conf"
+  age "$H" 20; printf '100\n101\n102\n103\n104\n105\n' > "$T/gh.closed"
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H" CC_DJ_RET_EVIDENCE_REFS="$R:$T/none/missing:$T/one.conf:$H"
+  [ -d "$H/i100" ] || { echo "  a directory a document names was taken"; r=1; }
+  [ -d "$H/i101-old" ] || { echo "  a directory a text file names was taken"; r=1; }
+  [ -d "$H/i105" ] || { echo "  a directory a single reference file names was taken"; r=1; }
+  [ ! -d "$H/i101" ] && [ ! -d "$H/i102" ] || { echo "  a longer name kept a shorter one"; r=1; }
+  [ ! -d "$H/i103" ] || { echo "  a directory kept itself"; r=1; }
+  [ ! -d "$H/i104" ] || { echo "  node_modules was read"; r=1; }
+  grep -q 'KEEP .*i100 [1-9][0-9]* named in .*/refs/sub/doc.md' "$T/spot.log" || { echo "  no KEEP line with the size and the file"; r=1; }
+  return $r
+}
+
+t_evidence_refs_unknown_keeps() {
+  local sd="$1" r=0 H
+  begin; H="$T/handoffs"; mkdir -p "$H/i100" "$T/refs/shut"; echo x > "$H/i100/f"; echo y > "$T/refs/shut/f"
+  age "$H" 20; printf '100\n' > "$T/gh.closed"; chmod 000 "$T/refs/shut"
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H" CC_DJ_RET_EVIDENCE_REFS="$T/refs"
+  chmod 755 "$T/refs/shut"
+  [ -d "$H/i100" ] || { echo "  taken although the references could not be read"; r=1; }
+  grep -q 'KEEP .*i100 .*cannot read every reference' "$T/spot.log" || { echo "  no KEEP line"; r=1; }
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H" CC_DJ_RET_EVIDENCE_REFS="$T/refs"
+  [ ! -d "$H/i100" ] || { echo "  control: kept although every reference was read"; r=1; }
+  return $r
+}
+
+held() { find "$HOLD" -mindepth 1 -maxdepth 1 -name "*-$1" ! -name '*.files.tsv' | head -1; }
+
+t_evidence_hold() {
+  local sd="$1" r=0 H A h l
+  begin; H="$T/handoffs"; A="$T/arch"; mkdir -p "$H/i100/sub" "$A"; echo body > "$H/i100/sub/f"; ln -s /etc "$H/i100/out"; echo s > "$A/a.jsonl"
+  age "$H" 20; age "$A" 20; printf '100\n' > "$T/gh.closed"
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=shadow CC_DJ_RET_HANDOFFS_DIR="$H" CC_DJ_RET_CODEX_ARCHIVED_DIR="$A"
+  [ -d "$H/i100" ] && [ ! -e "$HOLD" ] || { echo "  shadow moved something"; r=1; }
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H" CC_DJ_RET_CODEX_ARCHIVED_DIR="$A"
+  [ ! -e "$H/i100" ] && [ ! -e "$A/a.jsonl" ] || { echo "  the originals stayed"; r=1; }
+  h="$(held handoffs-i100)"; l="$h.files.tsv"
+  [ "$(cat "$h/sub/f" 2>/dev/null)" = body ] && [ -L "$h/out" ] || { echo "  the content is not in the holding area"; r=1; }
+  [ -f "$(held archived-a.jsonl)" ] || { echo "  an archived session was deleted, not held"; r=1; }
+  grep -q "^# from	$H/i100$" "$l" && grep -q '^sub/f	5	' "$l" || { echo "  no file list with the origin, path and size"; r=1; }
+  has 'rule=evidence mode=apply candidates=2 .* removed=0 held=2' || { echo "  the report does not say held"; r=1; }
+  # Younger than the window: a second run leaves it, shadow or apply.
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H"
+  [ -d "$h" ] || { echo "  deleted before the window ended"; r=1; }
+  return $r
+}
+
+t_evidence_hold_expiry() {
+  local sd="$1" r=0 old new
+  begin; mkdir -p "$HOLD" "$T/outside/k"; chmod 700 "$HOLD"; echo keep > "$T/outside/k/f"
+  old="$(date -u -v-31d '+%Y%m%dT%H%M%SZ' 2>/dev/null || date -u -d '31 days ago' '+%Y%m%dT%H%M%SZ')"
+  new="$(date -u -v-29d '+%Y%m%dT%H%M%SZ' 2>/dev/null || date -u -d '29 days ago' '+%Y%m%dT%H%M%SZ')"
+  mkdir "$HOLD/$old-handoffs-i1" "$HOLD/$new-handoffs-i2" "$HOLD/notes" "$HOLD/99999999T999999Z-handoffs-i3"; echo x > "$HOLD/$old-handoffs-i1/f"
+  echo x > "$HOLD/$old-archived-a.jsonl"; echo l > "$HOLD/$old-handoffs-i1.files.tsv"; ln -s "$T/outside/k" "$HOLD/$old-handoffs-i4"
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=shadow
+  [ -d "$HOLD/$old-handoffs-i1" ] || { echo "  shadow deleted from the holding area"; r=1; }
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply
+  [ ! -e "$HOLD/$old-handoffs-i1" ] && [ ! -e "$HOLD/$old-archived-a.jsonl" ] || { echo "  an entry past the window stayed"; r=1; }
+  [ -d "$HOLD/$new-handoffs-i2" ] || { echo "  an entry inside the window was deleted"; r=1; }
+  [ -f "$HOLD/$old-handoffs-i1.files.tsv" ] || { echo "  the file list of a deleted entry is gone"; r=1; }
+  [ -d "$HOLD/notes" ] && [ -d "$HOLD/99999999T999999Z-handoffs-i3" ] || { echo "  a name without a readable date was deleted"; r=1; }
+  [ -L "$HOLD/$old-handoffs-i4" ] && [ -f "$T/outside/k/f" ] || { echo "  a symlink was followed or removed"; r=1; }
+  has 'rule=evidence mode=apply candidates=2 .* removed=2 held=0' || { echo "  the report does not count the deletions"; r=1; }
+  return $r
+}
+
+t_evidence_hold_unusable_keeps() {
+  local sd="$1" r=0 H
+  begin; H="$T/handoffs"; mkdir -p "$H/i100" "$HOLD"; echo x > "$H/i100/f"; age "$H" 20; printf '100\n' > "$T/gh.closed"; chmod 777 "$HOLD"
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H"
+  [ -f "$H/i100/f" ] || { echo "  moved into a holding area others can write, or deleted"; r=1; }
+  has 'rule=evidence .*holding area' || { echo "  nothing in the log"; r=1; }
+  chmod 700 "$HOLD"
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H" CC_DJ_RET_EVIDENCE_HOLD_DIR="$H/held"
+  [ -f "$H/i100/f" ] || { echo "  used a holding area inside a root it cleans"; r=1; }
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H"
+  [ ! -e "$H/i100" ] || { echo "  control: not moved with a usable holding area"; r=1; }
+  return $r
+}
+
 t_evidence_gh_failure() {
   local sd="$1" r=0 H
   begin; H="$T/handoffs"; mkdir -p "$H/i100"; echo x > "$H/i100/f"; age "$H" 20
@@ -659,8 +766,8 @@ t_bad_mode_is_shadow() {
 t_defaults() {
   local sd="$1" r=0 out
   begin
-  out="$(env HOME="$FH" CC_DJ_CONFIG=/dev/null bash -c 'unset CC_RW_DISK_ACT_GB; . "$1"; echo "$CC_DJ_RET_GCLOUD_MODE $CC_DJ_RET_RELEASE_MODE $CC_DJ_RET_GOCACHE_MODE $CC_DJ_RET_SCRATCH_MODE $CC_DJ_RET_PROJECTS_MODE $CC_DJ_RET_EVIDENCE_MODE $CC_DJ_RET_DEV_MODE $CC_DJ_RET_GOCACHE_ACT_GB $CC_DJ_RET_GCLOUD_DAYS $CC_DJ_RET_RELEASE_KEEP $CC_DJ_RET_SCRATCH_DAYS $CC_DJ_RET_PROJECTS_DAYS $CC_DJ_RET_EVIDENCE_DAYS $CC_DJ_RET_DEV_MIN_AGE_HOURS $CC_DJ_RET_CODEX_DAYS"' _ "$sd/disk-janitor.sh" 2>&1)"
-  [ "$out" = "apply apply apply shadow shadow shadow shadow 40 14 5 3 7 7 168 0" ] || { echo "  defaults are: $out"; r=1; }
+  out="$(env HOME="$FH" CC_DJ_CONFIG=/dev/null bash -c 'unset CC_RW_DISK_ACT_GB; . "$1"; echo "$CC_DJ_RET_GCLOUD_MODE $CC_DJ_RET_RELEASE_MODE $CC_DJ_RET_GOCACHE_MODE $CC_DJ_RET_SCRATCH_MODE $CC_DJ_RET_PROJECTS_MODE $CC_DJ_RET_EVIDENCE_MODE $CC_DJ_RET_DEV_MODE $CC_DJ_RET_GOCACHE_ACT_GB $CC_DJ_RET_GCLOUD_DAYS $CC_DJ_RET_RELEASE_KEEP $CC_DJ_RET_SCRATCH_DAYS $CC_DJ_RET_PROJECTS_DAYS $CC_DJ_RET_EVIDENCE_DAYS $CC_DJ_RET_DEV_MIN_AGE_HOURS $CC_DJ_RET_CODEX_DAYS $CC_DJ_RET_EVIDENCE_HOLD_DAYS ${CC_DJ_RET_EVIDENCE_HOLD_DIR#"$HOME"/}"' _ "$sd/disk-janitor.sh" 2>&1)"
+  [ "$out" = "apply apply apply shadow shadow shadow shadow 40 14 5 3 7 7 168 0 30 .cc-reaper/held" ] || { echo "  defaults are: $out"; r=1; }
   out="$(env HOME="$FH" CC_DJ_CONFIG=/dev/null CC_RW_DISK_ACT_GB=33 bash -c '. "$1"; echo "$CC_DJ_RET_GOCACHE_ACT_GB"' _ "$sd/disk-janitor.sh" 2>&1)"
   [ "$out" = 33 ] || { echo "  go-cache threshold does not follow CC_RW_DISK_ACT_GB ($out)"; r=1; }
   return $r
@@ -874,7 +981,7 @@ t_codex() {
   [ -L "$x/lnk" ] && [ -f "$T/outside/f" ] || { echo "  a symlink in archived_sessions was followed or removed"; r=1; }
   [ -f "$C/auth.json" ] && [ -f "$C/config.toml" ] && [ -f "$C/packages/p/f" ] && [ -f "$C/plugins/q/f" ] \
     && [ -f "$C/state.sqlite" ] && [ -f "$C/sessions/rollout.jsonl" ] || { echo "  something outside the three roots was touched"; r=1; }
-  has 'rule=evidence mode=apply candidates=4 .* removed=4' || { echo "  apply report wrong"; r=1; }
+  has 'rule=evidence mode=apply candidates=4 .* removed=1 held=3' || { echo "  apply report wrong"; r=1; }
   : > "$T/dj.log"; codexrun "$sd" apply
   has 'candidates=0 .* removed=0' || { echo "  second run is not a no-op"; r=1; }
   return $r
@@ -1125,7 +1232,7 @@ t_codex_linked_worktrees() {
 
 CASES="t_subagents t_subagents_settings t_subagents_root_symlink t_subagents_gate t_prune_parents t_evidence_year_names t_evidence_weak_keeps t_codex_linked_worktrees t_gcloud t_gcloud_root_symlink t_gcloud_default_apply t_release t_scratch t_scratch_unknown_keeps
 t_scratch_lsof_unknown_keeps t_scratch_default_shadow t_projects t_projects_default_shadow t_gocache
-t_evidence t_evidence_gh_failure t_dev t_dev_sigkill t_dev_young_keeps t_dev_active_worktree_keeps
+t_evidence t_evidence_keeps_programs t_evidence_keeps_referenced t_evidence_refs_unknown_keeps t_evidence_hold t_evidence_hold_expiry t_evidence_hold_unusable_keeps t_evidence_gh_failure t_dev t_dev_sigkill t_dev_young_keeps t_dev_active_worktree_keeps
 t_dev_merged_worktree_stops t_dev_primary_keeps t_dev_live_session_keeps t_dev_claude_ancestor_keeps
 t_dev_never_kill_keeps t_dev_unknown_keeps t_dev_match_default t_report_forces_shadow t_bad_mode_is_shadow t_defaults t_remove_guards
 t_wired_into_check t_retention_off t_root_mode t_root_uid t_safe_rmtree t_swap_after_listing t_codex t_codex_lsof_unknown_keeps t_evidence_date_names t_codex_days t_codex_worktree_shapes t_evidence_bare_names t_evidence_bare_numbers_keep t_evidence_default_shadow t_codex_nested_repo"
@@ -1199,6 +1306,23 @@ mutant "evidence: open issue does not keep" $H '        if still:' '        if F
 mutant "evidence: a directory naming no issue goes" $H '        if not strong:' '        if False:' t_evidence t_evidence_bare_numbers_keep
 mutant "evidence: recent files do not keep" $H '                if days_of(kind) > 0 and newest_within(p, days_of(kind) * 86400):' '                if False:' t_evidence
 mutant "evidence: unknown issue state counts as closed" $H 'closed = closed_issues(a.repo, a.gh, a.limit)' 'closed = closed_issues(a.repo, a.gh, a.limit) or set(range(10**6))' t_evidence_gh_failure
+mutant "evidence: a program does not keep" $H '        if program:' '        if False:' t_evidence_keeps_programs
+mutant "evidence: a data file counts as a program" $H 'if stat.S_ISREG(st.st_mode) and st.st_mode & 0o111:' 'if stat.S_ISREG(st.st_mode):' t_evidence_keeps_programs
+mutant "evidence: a script counts as a program" $H 'if f.read(4) in PROGRAM_MAGIC:' 'if f.read(4):' t_evidence_keeps_programs
+mutant "evidence: a reference does not keep" $H 'if unread or c[2] in named:' 'if unread:' t_evidence_keeps_referenced
+mutant "evidence: an unread reference does not keep" $H 'if unread or c[2] in named:' 'if c[2] in named:' t_evidence_refs_unknown_keeps
+mutant "evidence: a longer name keeps a shorter one" $H 'b")(?![A-Za-z0-9_-])"' 'b")"' t_evidence_keeps_referenced
+mutant "evidence: a directory keeps itself" $H ' and os.path.join(dirpath, d) not in paths]' ']' t_evidence_keeps_referenced
+mutant "evidence: node_modules is read" $H 'REF_SKIP_DIRS = (".git", "node_modules")' 'REF_SKIP_DIRS = (".git",)' t_evidence_keeps_referenced
+mutant "evidence: entries are deleted, not held" $H 'target = hold(root, p, area, kind, label)' 'target = (safe_rmtree if os.path.isdir(p) else safe_unlink)(root, p)' t_evidence_hold
+mutant "evidence: held entries go at once" $H 'if time.time() - since > days * 86400:' 'if time.time() - since > -5:' t_evidence_hold t_evidence_hold_expiry
+mutant "evidence: held entries never go" $H 'if time.time() - since > days * 86400:' 'if False:' t_evidence_hold_expiry
+mutant "evidence: the file list goes with its entry" $H 'if not m or n.endswith(HELD_LIST) or os.path.islink(p):' 'if not m or os.path.islink(p):' t_evidence_hold_expiry
+mutant "evidence: the holding area may be writable by others" $H '        raise OSError("it is a symlink, or not owned by us / writable by others")' '        real = os.path.realpath(path)' t_evidence_hold_unusable_keeps
+mutant "evidence: the holding area may lie in a cleaned root" $H 'if any(real == r or real.startswith(r + "/") for r in roots):' 'if False:' t_evidence_hold_unusable_keeps
+mutant "evidence: shadow deletes from the holding area" $H '        if not apply:
+            print("WOULD-REMOVE\t%s\t%d\t%s" % (p, b, why))
+            continue' '        pass' t_evidence_hold_expiry
 mutant "evidence: default mode is apply" $J 'CC_DJ_RET_EVIDENCE_MODE:-shadow' 'CC_DJ_RET_EVIDENCE_MODE:-apply' t_evidence_default_shadow t_defaults
 # F1 issue names
 mutant "evidence: the old entry regex reads a date as an issue" $H 'ENTRY_ISSUE = re.compile(r"^(?:i|issue-?|#)" + _NUM)' 'ENTRY_ISSUE = re.compile(r"^(?:i)?(\d{3,6})(?:[-_.]|$)")' t_evidence_date_names
