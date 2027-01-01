@@ -59,7 +59,7 @@ STUB
 
 begin() {  # sets T, FH and the env every case runs under
   T="$(cd "$(mktemp -d "$WORK/case.XXXXXX")" && pwd -P)"
-  FH="$T/home"; mkdir -p "$FH" "$T/state" "$T/sessions" "$T/outside"
+  FH="$T/home"; mkdir -p "$FH" "$T/state" "$T/sessions" "$T/outside" "$T/no-refs"
   mkstubs "$T/bin"
   : > "$T/go.calls"; : > "$T/gh.calls"; : > "$T/gh.closed"
   BASE_ENV=(HOME="$FH" PATH="$T/bin:$PATH" CC_DJ_CONFIG=/dev/null CC_DJ_LOG="$T/dj.log"
@@ -72,7 +72,9 @@ begin() {  # sets T, FH and the env every case runs under
     CC_DJ_RET_SCRATCH_ROOT="$T/none/scratch" CC_DJ_RET_PROJECTS_DIR="$T/none/projects"
     CC_DJ_RET_GOCACHE_DIR="$T/none/gocache" CC_DJ_RET_HELMWAY_DIR="$T/none/helmway"
     CC_DJ_RET_HANDOFFS_DIR="$T/none/handoffs" CC_DJ_RET_CODEX_WORKTREES_DIR="$T/none/cwt"
-    CC_DJ_RET_CODEX_ARCHIVED_DIR="$T/none/carch")
+    CC_DJ_RET_CODEX_ARCHIVED_DIR="$T/none/carch" CC_DJ_RET_EVIDENCE_REFS="$T/no-refs"
+    CC_DJ_RET_EVIDENCE_HOLD_DIR="$T/hold")
+  HOLD="$T/hold"
 }
 
 jr() { env "${BASE_ENV[@]}" "$@"; }       # jr K=V ... bash script args
@@ -471,6 +473,230 @@ t_evidence() {
   return $r
 }
 
+# The incident (stima-api#14518): a closed issue's directory held the only copy of a tool that
+# scripts elsewhere still ran, and the rule deleted it for good.
+t_evidence_keeps_programs() {
+  local sd="$1" r=0 H
+  begin; H="$T/handoffs"; mkdir -p "$H/i100/dr/bin" "$H/i101" "$H/i102" "$H/i103"
+  printf '\317\372\355\376rest' > "$H/i100/dr/bin/tool"; chmod 755 "$H/i100/dr/bin/tool"
+  printf '\177ELFrest' > "$H/i101/tool"; chmod 755 "$H/i101/tool"
+  printf '\177ELFrest' > "$H/i102/core.dat"; printf '#!/bin/sh\n' > "$H/i103/run.sh"; chmod 755 "$H/i103/run.sh"
+  age "$H" 20; printf '100\n101\n102\n103\n' > "$T/gh.closed"
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H"
+  [ -f "$H/i100/dr/bin/tool" ] || { echo "  a directory holding a Mach-O program was taken"; r=1; }
+  [ -f "$H/i101/tool" ] || { echo "  a directory holding an ELF program was taken"; r=1; }
+  [ ! -d "$H/i102" ] || { echo "  a data file that only starts like a program kept its directory"; r=1; }
+  [ ! -d "$H/i103" ] || { echo "  a script kept its directory"; r=1; }
+  grep -q 'KEEP .*i100 [1-9][0-9]* holds a program (dr/bin/tool)' "$T/spot.log" || { echo "  no KEEP line with the size and the program"; r=1; }
+  return $r
+}
+
+t_evidence_keeps_referenced() {
+  local sd="$1" r=0 H R n
+  begin; H="$T/handoffs"; R="$T/refs"; mkdir -p "$R/sub" "$R/node_modules" "$R/.git" "$T/elsewhere"
+  for n in 100 101 101-old 102 103 104 105 106 107 "108 a" "109 b" 110 111; do mkdir -p "$H/i$n"; echo x > "$H/i$n/f"; done
+  echo "see ~/handoffs/i100/receipt.json" > "$R/sub/doc.md"
+  echo "handoffs/i101-old, handoffs/i1020 and handoffs/i102_b are other directories" > "$R/a.txt"
+  echo "handoffs/i103" > "$H/i103/self.md"; echo "handoffs/i104" > "$R/node_modules/x.js"
+  echo "TOOL=$H/i105." > "$T/one.conf"
+  # Large files are read whole: one name across the edge of a read, one longer name cut by it.
+  python3 -I - "$R/big.log" <<'PY'
+import sys
+chunk = 4 * 1024 * 1024
+text = bytearray(b"." * (3 * chunk))
+text[chunk - 9:chunk - 9 + 13] = b"handoffs/i106"
+text[2 * chunk - 13:2 * chunk + 1] = b"handoffs/i1010"
+open(sys.argv[1], "wb").write(text)
+PY
+  echo "handoffs/i107" > "$T/elsewhere/h.sh"; ln -s "$T/elsewhere" "$R/linked"; ln -s "$R" "$R/sub/up"; ln -s loop "$R/loop"; ln -s "$T/none/x" "$R/dangling"
+  printf '%s\n' 'cat handoffs/i108\ a/f' 'file:///x/handoffs/i109%20b/f' > "$R/escaped.txt"
+  ln -s "$H/i110/f" "$R/hook.sh"; ln -s "$H/i111" "$R/tools"
+  age "$H" 20; printf '%s\n' 100 101 102 103 104 105 106 107 108 109 110 111 > "$T/gh.closed"
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H" CC_DJ_RET_EVIDENCE_REFS="$R:$T/one.conf:$H"
+  [ -d "$H/i100" ] || { echo "  a directory a document names was taken"; r=1; }
+  [ -d "$H/i101-old" ] || { echo "  a directory a text file names was taken"; r=1; }
+  [ -d "$H/i105" ] || { echo "  a directory a single reference file names was taken"; r=1; }
+  [ ! -d "$H/i101" ] && [ ! -d "$H/i102" ] || { echo "  a longer name kept a shorter one"; r=1; }
+  [ -d "$H/i106" ] || { echo "  a name across the edge of a read was missed"; r=1; }
+  [ -d "$H/i107" ] || { echo "  a symlinked directory was not read"; r=1; }
+  [ -d "$H/i108 a" ] && [ -d "$H/i109 b" ] || { echo "  an escaped name was missed"; r=1; }
+  [ -d "$H/i110" ] && [ -d "$H/i111" ] || { echo "  a directory a symlink leads to was taken"; r=1; }
+  [ ! -d "$H/i103" ] || { echo "  a directory kept itself"; r=1; }
+  [ ! -d "$H/i104" ] || { echo "  node_modules was read"; r=1; }
+  grep -q 'KEEP .*i100 [1-9][0-9]* named in .*/refs/sub/doc.md' "$T/spot.log" || { echo "  no KEEP line with the size and the file"; r=1; }
+  return $r
+}
+
+t_evidence_refs_unknown_keeps() {
+  local sd="$1" r=0 H
+  begin; H="$T/handoffs"; mkdir -p "$H/i100" "$T/refs/shut"; echo x > "$H/i100/f"; echo y > "$T/refs/shut/f"
+  age "$H" 20; printf '100\n' > "$T/gh.closed"; chmod 000 "$T/refs/shut"
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H" CC_DJ_RET_EVIDENCE_REFS="$T/refs"
+  chmod 755 "$T/refs/shut"
+  [ -d "$H/i100" ] || { echo "  taken although the references could not be read"; r=1; }
+  grep -q 'KEEP .*i100 .*cannot read every reference' "$T/spot.log" || { echo "  no KEEP line"; r=1; }
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H" CC_DJ_RET_EVIDENCE_REFS="$T/refs"
+  [ ! -d "$H/i100" ] || { echo "  control: kept although every reference was read"; r=1; }
+  has 'rule=evidence cannot read every reference' || { echo "  nothing in the log"; r=1; }
+  # A configured reference that is not there, a typo or an unmounted volume, is no empty one.
+  : > "$T/dj.log"; mkdir -p "$H/i100"; echo x > "$H/i100/f"; age "$H" 20
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H" CC_DJ_RET_EVIDENCE_REFS="$T/refs:~/typo"
+  [ -d "$H/i100" ] && has 'rule=evidence cannot read every reference (no file or directory ~/typo)' || { echo "  a missing reference was passed over"; r=1; }
+  # Unset, the defaults that exist are read; on a host with none of them the rule still works.
+  mkdir -p "$FH/.claude"; echo "handoffs/i100" > "$FH/.claude/CLAUDE.md"
+  BASE_ENV=("${BASE_ENV[@]/CC_DJ_RET_EVIDENCE_REFS=*/UNSET=1}")
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H"
+  [ -d "$H/i100" ] && grep -q 'KEEP .*i100 .*named in .*CLAUDE.md' "$T/spot.log" || { echo "  a default reference was not read"; r=1; }
+  : > "$T/spot.log"; run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H" CC_DJ_RET_EVIDENCE_REFS=
+  [ -d "$H/i100" ] && grep -q 'KEEP .*i100 .*named in .*CLAUDE.md' "$T/spot.log" || { echo "  an empty setting turned the references off"; r=1; }
+  # A default that is a link to nothing is there, and cannot be read.
+  echo none > "$FH/.claude/CLAUDE.md"; ln -s "$T/none/x" "$FH/.claude/settings.json"
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H"
+  [ -d "$H/i100" ] && has 'rule=evidence cannot read every reference (no file or directory .*settings.json)' || { echo "  a default that leads nowhere was passed over"; r=1; }
+  return $r
+}
+
+# What a case cannot build: a spent budget and a holding area on another filesystem.
+t_evidence_units() {
+  local sd="$1" r=0 out
+  begin; mkdir -p "$T/root/i100" "$T/area" "$T/refs"; chmod 700 "$T/root" "$T/area"; echo x > "$T/root/i100/f"; echo none > "$T/refs/f"
+  out="$(python3 -I - "$sd/retention-helper.py" "$T" <<'PY' 2>&1
+import errno, importlib.util, os, sys, time
+spec = importlib.util.spec_from_file_location("rh", sys.argv[1])
+rh = importlib.util.module_from_spec(spec); spec.loader.exec_module(rh)
+t = sys.argv[2]
+p = t + "/root/i100"
+errs = []
+try:
+    rh.references([p], [t + "/refs"], time.time() - 1)
+    errs.append("a spent budget read as no reference")
+except OSError:
+    pass
+if rh.references([p], [t + "/refs"], time.time() + 60) != {}:
+    errs.append("control: a reference where there is none")
+class Clock:
+    now = 0
+    def time(self):
+        self.now += 1
+        return self.now
+real_time, rh.time, real_chunk, rh.REF_CHUNK = rh.time, Clock(), rh.REF_CHUNK, 1
+try:
+    rh.references([p], [t + "/refs/f"], 4)
+    errs.append("the budget is not looked at inside a file")
+except OSError:
+    pass
+rh.time, rh.REF_CHUNK = real_time, real_chunk
+def exdev(*a, **k):
+    raise OSError(errno.EXDEV, "Cross-device link")
+rename, os.rename = os.rename, exdev
+try:
+    rh.hold(t + "/root", p, t + "/area", "handoffs", "why")
+    errs.append("hold said it moved")
+except OSError:
+    pass
+os.rename = rename
+if not os.path.isfile(p + "/f") or os.listdir(t + "/area"):
+    errs.append("a failed move lost the original or left a list: %s" % os.listdir(t + "/area"))
+os.chmod(t + "/area", 0o777)
+try:
+    rh.hold(t + "/root", p, t + "/area", "handoffs", "why")
+    errs.append("hold moved into an area others can write")
+except OSError:
+    pass
+os.chmod(t + "/area", 0o700)
+steps, fsync = [], os.fsync
+def synced(fd):
+    steps.append("sync %d" % (os.fstat(fd).st_size > 0))
+    fsync(fd)
+def renamed(*a, **k):
+    steps.append("move")
+    return rename(*a, **k)
+os.fsync, os.rename = synced, renamed
+if not os.path.isfile(rh.hold(t + "/root", p, t + "/area", "handoffs", "why") + "/f"):
+    errs.append("control: the move failed")
+if steps != ["sync 1", "move"]:
+    errs.append("the whole list is not on disk before the move: %s" % steps)
+print("; ".join(errs) if errs else "OK")
+PY
+)"
+  [ "$out" = OK ] || { echo "  $out"; r=1; }
+  return $r
+}
+
+# A name that would break a line of the log or of a list stays, and so does what changed after it was listed.
+t_evidence_odd_names_and_late_changes() {
+  local sd="$1" r=0 H A E nl=$'\n'
+  begin; H="$T/handoffs"; A="$T/arch"; E="$T/helm"; mkdir -p "$H/i100${nl}x" "$H/i101" "$A" "$E/2026-11-01-a/100-x"
+  echo x > "$H/i100${nl}x/f"; echo x > "$H/i101/a${nl}b"; echo x > "$A/a.files.tsv"; echo x > "$A/b.jsonl"; echo x > "$E/2026-11-01-a/100-x/f"
+  age "$H" 20; printf '100\n101\n' > "$T/gh.closed"
+  cat > "$T/bin/lsof-late" <<EOS
+#!/bin/bash
+printf '\317\372\355\376' > "$E/2026-11-01-a/tool"; chmod 755 "$E/2026-11-01-a/tool"
+exec "$T/bin/lsof-stub" "\$@"
+EOS
+  chmod 755 "$T/bin/lsof-late"
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H" CC_DJ_RET_CODEX_ARCHIVED_DIR="$A" CC_DJ_RET_HELMWAY_DIR="$E" CC_DJ_RET_LSOF="$T/bin/lsof-late"
+  [ -d "$H/i100${nl}x" ] || { echo "  a name with a newline was taken"; r=1; }
+  [ -f "$A/a.files.tsv" ] || { echo "  a name that reads as a file list was taken"; r=1; }
+  [ -f "$E/2026-11-01-a/tool" ] || { echo "  a directory that got a program after it was listed was taken"; r=1; }
+  [ ! -e "$A/b.jsonl" ] && grep -q "^'a.nb'	2	" "$(held handoffs-i101).files.tsv" || { echo "  control: the plain entries were not held, or a file name broke its list"; r=1; }
+  return $r
+}
+
+held() { find "$HOLD" -mindepth 1 -maxdepth 1 -name "*-$1" ! -name '*.files.tsv' | head -1; }
+
+t_evidence_hold() {
+  local sd="$1" r=0 H A h l
+  begin; H="$T/handoffs"; A="$T/arch"; mkdir -p "$H/i100/sub" "$A"; echo body > "$H/i100/sub/f"; ln -s /etc "$H/i100/out"; echo s > "$A/a.jsonl"
+  age "$H" 20; age "$A" 20; printf '100\n' > "$T/gh.closed"
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=shadow CC_DJ_RET_HANDOFFS_DIR="$H" CC_DJ_RET_CODEX_ARCHIVED_DIR="$A"
+  [ -d "$H/i100" ] && [ ! -e "$HOLD" ] || { echo "  shadow moved something"; r=1; }
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H" CC_DJ_RET_CODEX_ARCHIVED_DIR="$A"
+  [ ! -e "$H/i100" ] && [ ! -e "$A/a.jsonl" ] || { echo "  the originals stayed"; r=1; }
+  h="$(held handoffs-i100)"; l="$h.files.tsv"
+  [ "$(cat "$h/sub/f" 2>/dev/null)" = body ] && [ -L "$h/out" ] && grep -q '^out	' "$l" || { echo "  the content is not in the holding area"; r=1; }
+  [ -f "$(held archived-a.jsonl)" ] || { echo "  an archived session was deleted, not held"; r=1; }
+  grep -q "^# from	$H/i100$" "$l" && grep -q '^sub/f	5	' "$l" || { echo "  no file list with the origin, path and size"; r=1; }
+  has 'rule=evidence mode=apply candidates=2 .* removed=0 held=2' || { echo "  the report does not say held"; r=1; }
+  # Younger than the window: a second run leaves it.
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H"
+  [ -d "$h" ] || { echo "  deleted before the window ended"; r=1; }
+  return $r
+}
+
+t_evidence_hold_expiry() {
+  local sd="$1" r=0 old new
+  begin; mkdir -p "$HOLD" "$T/outside/k"; chmod 700 "$HOLD"; echo keep > "$T/outside/k/f"
+  old="$(date -u -v-31d '+%Y%m%dT%H%M%SZ' 2>/dev/null || date -u -d '31 days ago' '+%Y%m%dT%H%M%SZ')"
+  new="$(date -u -v-29d '+%Y%m%dT%H%M%SZ' 2>/dev/null || date -u -d '29 days ago' '+%Y%m%dT%H%M%SZ')"
+  mkdir "$HOLD/$old-handoffs-i1" "$HOLD/$new-handoffs-i2" "$HOLD/notes" "$HOLD/99999999T999999Z-handoffs-i3"; echo x > "$HOLD/$old-handoffs-i1/f"
+  echo x > "$HOLD/$old-archived-a.jsonl"; echo l > "$HOLD/$old-handoffs-i1.files.tsv"; ln -s "$T/outside/k" "$HOLD/$old-handoffs-i4"
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=shadow
+  [ -d "$HOLD/$old-handoffs-i1" ] || { echo "  shadow deleted from the holding area"; r=1; }
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply
+  [ ! -e "$HOLD/$old-handoffs-i1" ] && [ ! -e "$HOLD/$old-archived-a.jsonl" ] || { echo "  an entry past the window stayed"; r=1; }
+  [ -d "$HOLD/$new-handoffs-i2" ] || { echo "  an entry inside the window was deleted"; r=1; }
+  [ -f "$HOLD/$old-handoffs-i1.files.tsv" ] || { echo "  the file list of a deleted entry is gone"; r=1; }
+  [ -d "$HOLD/notes" ] && [ -d "$HOLD/99999999T999999Z-handoffs-i3" ] || { echo "  a name without a readable date was deleted"; r=1; }
+  [ -L "$HOLD/$old-handoffs-i4" ] && [ -f "$T/outside/k/f" ] || { echo "  a symlink was followed or removed"; r=1; }
+  has 'rule=evidence mode=apply candidates=2 .* removed=2 held=0' || { echo "  the report does not count the deletions"; r=1; }
+  return $r
+}
+
+t_evidence_hold_unusable_keeps() {
+  local sd="$1" r=0 H
+  begin; H="$T/handoffs"; mkdir -p "$H/i100" "$HOLD"; echo x > "$H/i100/f"; age "$H" 20; printf '100\n' > "$T/gh.closed"; chmod 777 "$HOLD"
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H"
+  [ -f "$H/i100/f" ] || { echo "  moved into a holding area others can write, or deleted"; r=1; }
+  has 'rule=evidence .*holding area' || { echo "  nothing in the log"; r=1; }
+  chmod 700 "$HOLD"
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H" CC_DJ_RET_EVIDENCE_HOLD_DIR="$H/held"
+  [ -f "$H/i100/f" ] && [ ! -e "$H/held" ] || { echo "  used or made a holding area inside a root it cleans"; r=1; }
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H"
+  [ ! -e "$H/i100" ] || { echo "  control: not moved with a usable holding area"; r=1; }
+  return $r
+}
+
 t_evidence_gh_failure() {
   local sd="$1" r=0 H
   begin; H="$T/handoffs"; mkdir -p "$H/i100"; echo x > "$H/i100/f"; age "$H" 20
@@ -659,8 +885,8 @@ t_bad_mode_is_shadow() {
 t_defaults() {
   local sd="$1" r=0 out
   begin
-  out="$(env HOME="$FH" CC_DJ_CONFIG=/dev/null bash -c 'unset CC_RW_DISK_ACT_GB; . "$1"; echo "$CC_DJ_RET_GCLOUD_MODE $CC_DJ_RET_RELEASE_MODE $CC_DJ_RET_GOCACHE_MODE $CC_DJ_RET_SCRATCH_MODE $CC_DJ_RET_PROJECTS_MODE $CC_DJ_RET_EVIDENCE_MODE $CC_DJ_RET_DEV_MODE $CC_DJ_RET_GOCACHE_ACT_GB $CC_DJ_RET_GCLOUD_DAYS $CC_DJ_RET_RELEASE_KEEP $CC_DJ_RET_SCRATCH_DAYS $CC_DJ_RET_PROJECTS_DAYS $CC_DJ_RET_EVIDENCE_DAYS $CC_DJ_RET_DEV_MIN_AGE_HOURS $CC_DJ_RET_CODEX_DAYS"' _ "$sd/disk-janitor.sh" 2>&1)"
-  [ "$out" = "apply apply apply shadow shadow shadow shadow 40 14 5 3 7 7 168 0" ] || { echo "  defaults are: $out"; r=1; }
+  out="$(env HOME="$FH" CC_DJ_CONFIG=/dev/null bash -c 'unset CC_RW_DISK_ACT_GB; . "$1"; echo "$CC_DJ_RET_GCLOUD_MODE $CC_DJ_RET_RELEASE_MODE $CC_DJ_RET_GOCACHE_MODE $CC_DJ_RET_SCRATCH_MODE $CC_DJ_RET_PROJECTS_MODE $CC_DJ_RET_EVIDENCE_MODE $CC_DJ_RET_DEV_MODE $CC_DJ_RET_GOCACHE_ACT_GB $CC_DJ_RET_GCLOUD_DAYS $CC_DJ_RET_RELEASE_KEEP $CC_DJ_RET_SCRATCH_DAYS $CC_DJ_RET_PROJECTS_DAYS $CC_DJ_RET_EVIDENCE_DAYS $CC_DJ_RET_DEV_MIN_AGE_HOURS $CC_DJ_RET_CODEX_DAYS $CC_DJ_RET_EVIDENCE_HOLD_DAYS ${CC_DJ_RET_EVIDENCE_HOLD_DIR#"$HOME"/}"' _ "$sd/disk-janitor.sh" 2>&1)"
+  [ "$out" = "apply apply apply shadow shadow shadow shadow 40 14 5 3 7 7 168 0 30 .cc-reaper/held" ] || { echo "  defaults are: $out"; r=1; }
   out="$(env HOME="$FH" CC_DJ_CONFIG=/dev/null CC_RW_DISK_ACT_GB=33 bash -c '. "$1"; echo "$CC_DJ_RET_GOCACHE_ACT_GB"' _ "$sd/disk-janitor.sh" 2>&1)"
   [ "$out" = 33 ] || { echo "  go-cache threshold does not follow CC_RW_DISK_ACT_GB ($out)"; r=1; }
   return $r
@@ -856,7 +1082,13 @@ t_codex() {
   codexrun "$sd" shadow
   [ -d "$C/worktrees/clean" ] && [ -f "$x/a.jsonl" ] && [ -d "$h/2026-11-01-a" ] || { echo "  shadow removed"; r=1; }
   has 'rule=evidence mode=shadow candidates=4 bytes=[1-9]' || { echo "  shadow should list helmway a, worktree clean, a.jsonl, dir1"; r=1; }
-  grep -q 'rule=evidence WOULD-REMOVE .*/worktrees/clean [0-9]* clean, every commit is on a remote' "$T/spot.log" || { echo "  no per-worktree line with the reason"; r=1; }
+  grep -q "rule=evidence WOULD-REMOVE .*/worktrees/clean [0-9]* clean, every commit is on a remote (repo at $C1)" "$T/spot.log" || { echo "  no per-worktree line with the reason"; r=1; }
+  # What a reference names stays, whatever its kind.
+  mkdir "$T/refs"; echo "worktrees/clean/repo/bin/tool archived_sessions/a.jsonl" > "$T/refs/f"
+  codexrun "$sd" apply CC_DJ_RET_EVIDENCE_REFS="$T/refs" CC_DJ_RET_EVIDENCE_HOLD_DIR="$T/hold0" CC_DJ_RET_HELMWAY_DIR="$T/none/helmway"
+  [ -d "$C/worktrees/clean" ] && [ -f "$x/a.jsonl" ] || { echo "  a worktree or an archived session a file names was taken"; r=1; }
+  [ ! -d "$x/dir1" ] || { echo "  control: an entry no file names stayed"; r=1; }
+  mkdir "$x/dir1"; echo x > "$x/dir1/x.jsonl"
   # Nothing is aged: the files above were written a moment ago.
   codexrun "$sd" apply
   [ ! -d "$h/2026-11-01-a" ] || { echo "  helmway-evidence of a closed issue survived (no age applies)"; r=1; }
@@ -874,7 +1106,8 @@ t_codex() {
   [ -L "$x/lnk" ] && [ -f "$T/outside/f" ] || { echo "  a symlink in archived_sessions was followed or removed"; r=1; }
   [ -f "$C/auth.json" ] && [ -f "$C/config.toml" ] && [ -f "$C/packages/p/f" ] && [ -f "$C/plugins/q/f" ] \
     && [ -f "$C/state.sqlite" ] && [ -f "$C/sessions/rollout.jsonl" ] || { echo "  something outside the three roots was touched"; r=1; }
-  has 'rule=evidence mode=apply candidates=4 .* removed=4' || { echo "  apply report wrong"; r=1; }
+  [ -d "$(held worktrees-clean)/repo" ] || { echo "  a clean worktree was deleted, not held"; r=1; }
+  has 'rule=evidence mode=apply candidates=4 .* removed=0 held=4' || { echo "  apply report wrong"; r=1; }
   : > "$T/dj.log"; codexrun "$sd" apply
   has 'candidates=0 .* removed=0' || { echo "  second run is not a no-op"; r=1; }
   return $r
@@ -1125,7 +1358,7 @@ t_codex_linked_worktrees() {
 
 CASES="t_subagents t_subagents_settings t_subagents_root_symlink t_subagents_gate t_prune_parents t_evidence_year_names t_evidence_weak_keeps t_codex_linked_worktrees t_gcloud t_gcloud_root_symlink t_gcloud_default_apply t_release t_scratch t_scratch_unknown_keeps
 t_scratch_lsof_unknown_keeps t_scratch_default_shadow t_projects t_projects_default_shadow t_gocache
-t_evidence t_evidence_gh_failure t_dev t_dev_sigkill t_dev_young_keeps t_dev_active_worktree_keeps
+t_evidence t_evidence_keeps_programs t_evidence_keeps_referenced t_evidence_refs_unknown_keeps t_evidence_hold t_evidence_hold_expiry t_evidence_hold_unusable_keeps t_evidence_units t_evidence_odd_names_and_late_changes t_evidence_gh_failure t_dev t_dev_sigkill t_dev_young_keeps t_dev_active_worktree_keeps
 t_dev_merged_worktree_stops t_dev_primary_keeps t_dev_live_session_keeps t_dev_claude_ancestor_keeps
 t_dev_never_kill_keeps t_dev_unknown_keeps t_dev_match_default t_report_forces_shadow t_bad_mode_is_shadow t_defaults t_remove_guards
 t_wired_into_check t_retention_off t_root_mode t_root_uid t_safe_rmtree t_swap_after_listing t_codex t_codex_lsof_unknown_keeps t_evidence_date_names t_codex_days t_codex_worktree_shapes t_evidence_bare_names t_evidence_bare_numbers_keep t_evidence_default_shadow t_codex_nested_repo"
@@ -1199,6 +1432,56 @@ mutant "evidence: open issue does not keep" $H '        if still:' '        if F
 mutant "evidence: a directory naming no issue goes" $H '        if not strong:' '        if False:' t_evidence t_evidence_bare_numbers_keep
 mutant "evidence: recent files do not keep" $H '                if days_of(kind) > 0 and newest_within(p, days_of(kind) * 86400):' '                if False:' t_evidence
 mutant "evidence: unknown issue state counts as closed" $H 'closed = closed_issues(a.repo, a.gh, a.limit)' 'closed = closed_issues(a.repo, a.gh, a.limit) or set(range(10**6))' t_evidence_gh_failure
+mutant "evidence: a program does not keep" $H '        if program:' '        if False:' t_evidence_keeps_programs
+mutant "evidence: a data file counts as a program" $H 'if stat.S_ISREG(st.st_mode) and st.st_mode & 0o111:' 'if stat.S_ISREG(st.st_mode):' t_evidence_keeps_programs
+mutant "evidence: a script counts as a program" $H 'if f.read(4) in PROGRAM_MAGIC:' 'if f.read(4):' t_evidence_keeps_programs
+mutant "evidence: a reference does not keep" $H 'if unread or e[2] in named:' 'if unread:' t_evidence_keeps_referenced t_codex
+mutant "evidence: an unread reference does not keep" $H 'if unread or e[2] in named:' 'if e[2] in named:' t_evidence_refs_unknown_keeps
+mutant "evidence: a longer name keeps a shorter one" $H 'b")(?![A-Za-z0-9_-])"' 'b")"' t_evidence_keeps_referenced
+mutant "evidence: a directory keeps itself" $H 'if real in seen or real in paths:' 'if real in seen:' t_evidence_keeps_referenced
+mutant "evidence: worktrees and archived sessions are not looked up" $H 'references([e[2] for e in cands + units], a.ref, deadline)' 'references([e[2] for e in cands], a.ref, deadline)' t_codex
+mutant "evidence: a missing reference is passed over" $H '            raise OSError("no file or directory %s" % ref)' '            pass' t_evidence_refs_unknown_keeps
+mutant "evidence: an unread reference is not in the log" $H 'print("ERR\tcannot read every reference (%s); every entry is kept" % e)' 'pass' t_evidence_refs_unknown_keeps
+mutant "evidence: the default references are not read" $J '{ [ -e "$_cc_dj_ref" ] || [ -L "$_cc_dj_ref" ]; } &&' 'false &&' t_evidence_refs_unknown_keeps
+mutant "evidence: a default that does not exist is configured" $J '{ [ -e "$_cc_dj_ref" ] || [ -L "$_cc_dj_ref" ]; } &&' 'true &&' t_evidence_refs_unknown_keeps
+mutant "evidence: a default that leads nowhere is left out" $J ' || [ -L "$_cc_dj_ref" ]' '' t_evidence_refs_unknown_keeps
+mutant "evidence: an empty setting reads no reference" $J '-z "${CC_DJ_RET_EVIDENCE_REFS:-}"' '-z "${CC_DJ_RET_EVIDENCE_REFS+set}"' t_evidence_refs_unknown_keeps
+mutant "evidence: where a symlink leads is not looked at" $H '            if os.path.islink(f):' '            if False:' t_evidence_keeps_referenced
+mutant "evidence: where a directory symlink leads is not looked at" $H '                    read(os.path.join(dirpath, d))' '                    pass' t_evidence_keeps_referenced
+mutant "evidence: the budget is not looked at inside a file" $H '        while tail or more:
+            spend()' '        while tail or more:' t_evidence_units
+mutant "evidence: the list is not synced" $H '            os.fsync(f.fileno())' '            pass' t_evidence_units
+mutant "evidence: the list is synced before it is written" $H '            f.flush()' '            pass' t_evidence_units
+mutant "evidence: the holding area is made before its place is checked" $H '    real = os.path.realpath(path)
+    if any(' '    os.makedirs(path, exist_ok=True)
+    real = os.path.realpath(path)
+    if any(' t_evidence_hold_unusable_keeps
+mutant "evidence: only the first read of a file counts" $H '        while tail or more:' '        if tail or more:' t_evidence_keeps_referenced
+mutant "evidence: reads do not overlap" $H 'tail = text[-overlap:] if more else b""' 'tail = b""' t_evidence_keeps_referenced
+mutant "evidence: a name cut by a read counts" $H 'if m.end() < len(text) or not more:' 'if True:' t_evidence_keeps_referenced
+mutant "evidence: a symlinked directory is not read" $H 'if os.path.islink(os.path.join(dirpath, d)):' 'if False:' t_evidence_keeps_referenced
+mutant "evidence: a looping link stops the rule" $H 'if e.errno not in (errno.ENOENT, errno.ELOOP):' 'if e.errno != errno.ENOENT:' t_evidence_keeps_referenced
+mutant "evidence: escaped names are missed" $H 'for form in {name, re.sub(r"([^\w./-])", r"\\\1", name), urllib.parse.quote(name)}:' 'for form in {name}:' t_evidence_keeps_referenced
+mutant "evidence: the time budget is not checked" $H '        if time.time() >= deadline:
+            raise OSError("time budget spent")' '        if False:
+            raise OSError("time budget spent")' t_evidence_units
+mutant "evidence: a failed move leaves its list" $H '        os.unlink(listing)' '        pass' t_evidence_units
+mutant "evidence: the open holding area is not checked again" $H 'if not trusted_stat(os.fstat(afd)):' 'if False:' t_evidence_units
+mutant "evidence: a name that breaks a line is taken" $H 'if not n.isprintable() or n.endswith(HELD_LIST):' 'if n.endswith(HELD_LIST):' t_evidence_odd_names_and_late_changes
+mutant "evidence: a name that reads as a list is taken" $H 'if not n.isprintable() or n.endswith(HELD_LIST):' 'if not n.isprintable():' t_evidence_odd_names_and_late_changes
+mutant "evidence: a file name breaks its list" $H 'rel if rel.isprintable() else ascii(rel)' 'rel' t_evidence_odd_names_and_late_changes
+mutant "evidence: a program that came late is taken" $H 'changed = program_in(p) is not None' 'changed = False' t_evidence_odd_names_and_late_changes
+mutant "evidence: a linked directory is not in the list" $H 'sorted(filenames + [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))])' 'sorted(filenames)' t_evidence_hold
+mutant "evidence: node_modules is read" $H 'REF_SKIP_DIRS = (".git", "node_modules")' 'REF_SKIP_DIRS = (".git",)' t_evidence_keeps_referenced
+mutant "evidence: entries are deleted, not held" $H 'target = hold(root, p, area, kind, label)' 'target = (safe_rmtree if os.path.isdir(p) else safe_unlink)(root, p)' t_evidence_hold
+mutant "evidence: held entries go at once" $H 'if time.time() - since > days * 86400:' 'if time.time() - since > -5:' t_evidence_hold t_evidence_hold_expiry
+mutant "evidence: held entries never go" $H 'if time.time() - since > days * 86400:' 'if False:' t_evidence_hold_expiry
+mutant "evidence: the file list goes with its entry" $H 'if not m or n.endswith(HELD_LIST) or os.path.islink(p):' 'if not m or os.path.islink(p):' t_evidence_hold_expiry
+M2_OLD='if not trusted_stat(os.fstat(afd)):' M2_NEW='if False:' mutant "evidence: the holding area may be writable by others" $H '        raise OSError("it is a symlink, or not owned by us / writable by others")' '        pass' t_evidence_hold_unusable_keeps
+mutant "evidence: the holding area may lie in a cleaned root" $H 'if any(real == r or real.startswith(r + "/") for r in roots):' 'if False:' t_evidence_hold_unusable_keeps
+mutant "evidence: shadow deletes from the holding area" $H '        if not apply:
+            print("WOULD-REMOVE\t%s\t%d\t%s" % (p, b, why))
+            continue' '        pass' t_evidence_hold_expiry
 mutant "evidence: default mode is apply" $J 'CC_DJ_RET_EVIDENCE_MODE:-shadow' 'CC_DJ_RET_EVIDENCE_MODE:-apply' t_evidence_default_shadow t_defaults
 # F1 issue names
 mutant "evidence: the old entry regex reads a date as an issue" $H 'ENTRY_ISSUE = re.compile(r"^(?:i|issue-?|#)" + _NUM)' 'ENTRY_ISSUE = re.compile(r"^(?:i)?(\d{3,6})(?:[-_.]|$)")' t_evidence_date_names
