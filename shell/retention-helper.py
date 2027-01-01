@@ -29,6 +29,7 @@ right before the action; they print one line per item and a last `SUMMARY` line.
 import argparse
 import calendar
 import errno
+import io
 import json
 import os
 import re
@@ -208,9 +209,9 @@ def program_in(path):
 
 def references(paths, refs, deadline):
     """{path: file} for each of `paths` that a file under `refs` names as <parent>/<name>, plain, with
-    backslashes, or percent-encoded. The paths themselves are not read, so none keeps itself or
-    another. Every file is read whole and a symlinked directory once; a missing reference, an error
-    or a spent budget raises."""
+    backslashes, or percent-encoded, or that a symlink there leads to. The paths themselves are not
+    read, so none keeps itself or another. Every file is read whole and a symlinked directory once;
+    a missing reference, an error or a spent budget raises."""
     def stop(e):
         if e.errno != errno.ENOENT:
             raise e
@@ -226,9 +227,14 @@ def references(paths, refs, deadline):
     overlap = max(len(parent) + len(w) for parent, names in forms.items() for w in names) + 1
     found, seen = {}, set()
 
+    def spend():
+        if time.time() >= deadline:
+            raise OSError("time budget spent")
+
     def scan(h, f):
         tail, more = b"", h.read(REF_CHUNK)
         while tail or more:
+            spend()
             chunk, more = more, h.read(REF_CHUNK)
             text = tail + chunk
             tail = text[-overlap:] if more else b""
@@ -239,9 +245,10 @@ def references(paths, refs, deadline):
                             found.setdefault(p, f)
 
     def read(f):
-        if time.time() >= deadline:
-            raise OSError("time budget spent")
+        spend()
         try:
+            if os.path.islink(f):
+                scan(io.BytesIO(os.fsencode("%s\n%s\n" % (os.readlink(f), os.path.realpath(f)))), f)
             if f not in paths and stat.S_ISREG(os.stat(f).st_mode):
                 with open(f, "rb") as h:
                     scan(h, f)
@@ -261,15 +268,15 @@ def references(paths, refs, deadline):
                 read(os.path.join(dirpath, n))
             for d in dirnames:
                 if os.path.islink(os.path.join(dirpath, d)):
+                    read(os.path.join(dirpath, d))
                     walk(os.path.realpath(os.path.join(dirpath, d)))
 
     for ref in refs:
+        if not os.path.isdir(ref) and not os.path.isfile(ref):
+            raise OSError("no file or directory %s" % ref)
+        read(ref)
         if os.path.isdir(ref):
             walk(os.path.realpath(ref))
-        elif os.path.isfile(ref):
-            read(ref)
-        else:
-            raise OSError("no file or directory %s" % ref)
     return found
 
 
@@ -589,6 +596,7 @@ def codex_worktree_verdict(top):
             found.append(d)
     if not found:
         return False, "holds no git worktree"
+    heads = []
     for d in found:
         g = os.path.join(d, ".git")
         if os.path.islink(g):
@@ -614,7 +622,11 @@ def codex_worktree_verdict(top):
             return False, "cannot count the commits outside the remotes in %s" % d
         if int(out) != 0:
             return False, "%s commits in %s are on no remote" % (out, d)
-    return True, "clean, every commit is on a remote"
+        rc, out = git_ro(d, "rev-parse", "HEAD")
+        if rc != 0:
+            return False, "cannot read HEAD in %s" % d
+        heads.append("%s at %s" % (os.path.basename(d), out))
+    return True, "clean, every commit is on a remote (%s)" % ", ".join(heads)
 
 
 def codex_archived_verdict(p):

@@ -494,7 +494,7 @@ t_evidence_keeps_programs() {
 t_evidence_keeps_referenced() {
   local sd="$1" r=0 H R n
   begin; H="$T/handoffs"; R="$T/refs"; mkdir -p "$R/sub" "$R/node_modules" "$R/.git" "$T/elsewhere"
-  for n in 100 101 101-old 102 103 104 105 106 107 "108 a" "109 b"; do mkdir -p "$H/i$n"; echo x > "$H/i$n/f"; done
+  for n in 100 101 101-old 102 103 104 105 106 107 "108 a" "109 b" 110 111; do mkdir -p "$H/i$n"; echo x > "$H/i$n/f"; done
   echo "see ~/handoffs/i100/receipt.json" > "$R/sub/doc.md"
   echo "handoffs/i101-old, handoffs/i1020 and handoffs/i102_b are other directories" > "$R/a.txt"
   echo "handoffs/i103" > "$H/i103/self.md"; echo "handoffs/i104" > "$R/node_modules/x.js"
@@ -510,7 +510,8 @@ open(sys.argv[1], "wb").write(text)
 PY
   echo "handoffs/i107" > "$T/elsewhere/h.sh"; ln -s "$T/elsewhere" "$R/linked"; ln -s "$R" "$R/sub/up"; ln -s loop "$R/loop"; ln -s "$T/none/x" "$R/dangling"
   printf '%s\n' 'cat handoffs/i108\ a/f' 'file:///x/handoffs/i109%20b/f' > "$R/escaped.txt"
-  age "$H" 20; printf '100\n101\n102\n103\n104\n105\n106\n107\n108\n109\n' > "$T/gh.closed"
+  ln -s "$H/i110/f" "$R/hook.sh"; ln -s "$H/i111" "$R/tools"
+  age "$H" 20; printf '%s\n' 100 101 102 103 104 105 106 107 108 109 110 111 > "$T/gh.closed"
   run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H" CC_DJ_RET_EVIDENCE_REFS="$R:$T/one.conf:$H"
   [ -d "$H/i100" ] || { echo "  a directory a document names was taken"; r=1; }
   [ -d "$H/i101-old" ] || { echo "  a directory a text file names was taken"; r=1; }
@@ -519,6 +520,7 @@ PY
   [ -d "$H/i106" ] || { echo "  a name across the edge of a read was missed"; r=1; }
   [ -d "$H/i107" ] || { echo "  a symlinked directory was not read"; r=1; }
   [ -d "$H/i108 a" ] && [ -d "$H/i109 b" ] || { echo "  an escaped name was missed"; r=1; }
+  [ -d "$H/i110" ] && [ -d "$H/i111" ] || { echo "  a directory a symlink leads to was taken"; r=1; }
   [ ! -d "$H/i103" ] || { echo "  a directory kept itself"; r=1; }
   [ ! -d "$H/i104" ] || { echo "  node_modules was read"; r=1; }
   grep -q 'KEEP .*i100 [1-9][0-9]* named in .*/refs/sub/doc.md' "$T/spot.log" || { echo "  no KEEP line with the size and the file"; r=1; }
@@ -545,6 +547,12 @@ t_evidence_refs_unknown_keeps() {
   BASE_ENV=("${BASE_ENV[@]/CC_DJ_RET_EVIDENCE_REFS=*/UNSET=1}")
   run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H"
   [ -d "$H/i100" ] && grep -q 'KEEP .*i100 .*named in .*CLAUDE.md' "$T/spot.log" || { echo "  a default reference was not read"; r=1; }
+  : > "$T/spot.log"; run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H" CC_DJ_RET_EVIDENCE_REFS=
+  [ -d "$H/i100" ] && grep -q 'KEEP .*i100 .*named in .*CLAUDE.md' "$T/spot.log" || { echo "  an empty setting turned the references off"; r=1; }
+  # A default that is a link to nothing is there, and cannot be read.
+  echo none > "$FH/.claude/CLAUDE.md"; ln -s "$T/none/x" "$FH/.claude/settings.json"
+  run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H"
+  [ -d "$H/i100" ] && has 'rule=evidence cannot read every reference (no file or directory .*settings.json)' || { echo "  a default that leads nowhere was passed over"; r=1; }
   return $r
 }
 
@@ -566,6 +574,18 @@ except OSError:
     pass
 if rh.references([p], [t + "/refs"], time.time() + 60) != {}:
     errs.append("control: a reference where there is none")
+class Clock:
+    now = 0
+    def time(self):
+        self.now += 1
+        return self.now
+real_time, rh.time, real_chunk, rh.REF_CHUNK = rh.time, Clock(), rh.REF_CHUNK, 1
+try:
+    rh.references([p], [t + "/refs/f"], 4)
+    errs.append("the budget is not looked at inside a file")
+except OSError:
+    pass
+rh.time, rh.REF_CHUNK = real_time, real_chunk
 def exdev(*a, **k):
     raise OSError(errno.EXDEV, "Cross-device link")
 rename, os.rename = os.rename, exdev
@@ -584,8 +604,18 @@ try:
 except OSError:
     pass
 os.chmod(t + "/area", 0o700)
+steps, fsync = [], os.fsync
+def synced(fd):
+    steps.append("sync %d" % (os.fstat(fd).st_size > 0))
+    fsync(fd)
+def renamed(*a, **k):
+    steps.append("move")
+    return rename(*a, **k)
+os.fsync, os.rename = synced, renamed
 if not os.path.isfile(rh.hold(t + "/root", p, t + "/area", "handoffs", "why") + "/f"):
     errs.append("control: the move failed")
+if steps != ["sync 1", "move"]:
+    errs.append("the whole list is not on disk before the move: %s" % steps)
 print("; ".join(errs) if errs else "OK")
 PY
 )"
@@ -661,7 +691,7 @@ t_evidence_hold_unusable_keeps() {
   has 'rule=evidence .*holding area' || { echo "  nothing in the log"; r=1; }
   chmod 700 "$HOLD"
   run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H" CC_DJ_RET_EVIDENCE_HOLD_DIR="$H/held"
-  [ -f "$H/i100/f" ] || { echo "  used a holding area inside a root it cleans"; r=1; }
+  [ -f "$H/i100/f" ] && [ ! -e "$H/held" ] || { echo "  used or made a holding area inside a root it cleans"; r=1; }
   run "$sd" CC_DJ_RET_EVIDENCE_MODE=apply CC_DJ_RET_HANDOFFS_DIR="$H"
   [ ! -e "$H/i100" ] || { echo "  control: not moved with a usable holding area"; r=1; }
   return $r
@@ -1052,7 +1082,7 @@ t_codex() {
   codexrun "$sd" shadow
   [ -d "$C/worktrees/clean" ] && [ -f "$x/a.jsonl" ] && [ -d "$h/2026-11-01-a" ] || { echo "  shadow removed"; r=1; }
   has 'rule=evidence mode=shadow candidates=4 bytes=[1-9]' || { echo "  shadow should list helmway a, worktree clean, a.jsonl, dir1"; r=1; }
-  grep -q 'rule=evidence WOULD-REMOVE .*/worktrees/clean [0-9]* clean, every commit is on a remote' "$T/spot.log" || { echo "  no per-worktree line with the reason"; r=1; }
+  grep -q "rule=evidence WOULD-REMOVE .*/worktrees/clean [0-9]* clean, every commit is on a remote (repo at $C1)" "$T/spot.log" || { echo "  no per-worktree line with the reason"; r=1; }
   # What a reference names stays, whatever its kind.
   mkdir "$T/refs"; echo "worktrees/clean/repo/bin/tool archived_sessions/a.jsonl" > "$T/refs/f"
   codexrun "$sd" apply CC_DJ_RET_EVIDENCE_REFS="$T/refs" CC_DJ_RET_EVIDENCE_HOLD_DIR="$T/hold0" CC_DJ_RET_HELMWAY_DIR="$T/none/helmway"
@@ -1412,9 +1442,21 @@ mutant "evidence: a directory keeps itself" $H 'if real in seen or real in paths
 mutant "evidence: worktrees and archived sessions are not looked up" $H 'references([e[2] for e in cands + units], a.ref, deadline)' 'references([e[2] for e in cands], a.ref, deadline)' t_codex
 mutant "evidence: a missing reference is passed over" $H '            raise OSError("no file or directory %s" % ref)' '            pass' t_evidence_refs_unknown_keeps
 mutant "evidence: an unread reference is not in the log" $H 'print("ERR\tcannot read every reference (%s); every entry is kept" % e)' 'pass' t_evidence_refs_unknown_keeps
-mutant "evidence: the default references are not read" $J '[ -e "$_cc_dj_ref" ] &&' 'false &&' t_evidence_refs_unknown_keeps
-mutant "evidence: a default that does not exist is configured" $J '[ -e "$_cc_dj_ref" ] &&' 'true &&' t_evidence_refs_unknown_keeps
-mutant "evidence: only the first read of a file counts" $H 'while tail or more:' 'if tail or more:' t_evidence_keeps_referenced
+mutant "evidence: the default references are not read" $J '{ [ -e "$_cc_dj_ref" ] || [ -L "$_cc_dj_ref" ]; } &&' 'false &&' t_evidence_refs_unknown_keeps
+mutant "evidence: a default that does not exist is configured" $J '{ [ -e "$_cc_dj_ref" ] || [ -L "$_cc_dj_ref" ]; } &&' 'true &&' t_evidence_refs_unknown_keeps
+mutant "evidence: a default that leads nowhere is left out" $J ' || [ -L "$_cc_dj_ref" ]' '' t_evidence_refs_unknown_keeps
+mutant "evidence: an empty setting reads no reference" $J '-z "${CC_DJ_RET_EVIDENCE_REFS:-}"' '-z "${CC_DJ_RET_EVIDENCE_REFS+set}"' t_evidence_refs_unknown_keeps
+mutant "evidence: where a symlink leads is not looked at" $H '            if os.path.islink(f):' '            if False:' t_evidence_keeps_referenced
+mutant "evidence: where a directory symlink leads is not looked at" $H '                    read(os.path.join(dirpath, d))' '                    pass' t_evidence_keeps_referenced
+mutant "evidence: the budget is not looked at inside a file" $H '        while tail or more:
+            spend()' '        while tail or more:' t_evidence_units
+mutant "evidence: the list is not synced" $H '            os.fsync(f.fileno())' '            pass' t_evidence_units
+mutant "evidence: the list is synced before it is written" $H '            f.flush()' '            pass' t_evidence_units
+mutant "evidence: the holding area is made before its place is checked" $H '    real = os.path.realpath(path)
+    if any(' '    os.makedirs(path, exist_ok=True)
+    real = os.path.realpath(path)
+    if any(' t_evidence_hold_unusable_keeps
+mutant "evidence: only the first read of a file counts" $H '        while tail or more:' '        if tail or more:' t_evidence_keeps_referenced
 mutant "evidence: reads do not overlap" $H 'tail = text[-overlap:] if more else b""' 'tail = b""' t_evidence_keeps_referenced
 mutant "evidence: a name cut by a read counts" $H 'if m.end() < len(text) or not more:' 'if True:' t_evidence_keeps_referenced
 mutant "evidence: a symlinked directory is not read" $H 'if os.path.islink(os.path.join(dirpath, d)):' 'if False:' t_evidence_keeps_referenced

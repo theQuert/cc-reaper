@@ -22,10 +22,10 @@
   program stays, and so does every entry that a file under `CC_DJ_RET_EVIDENCE_REFS` names (the `KEEP` line gives its
   size and the reason). The rest, archived sessions and clean worktrees included, moves to
   `CC_DJ_RET_EVIDENCE_HOLD_DIR` (`~/.cc-reaper/held`) beside a list of its files and is deleted there after
-  `CC_DJ_RET_EVIDENCE_HOLD_DAYS` (30). To put one back, `mv` it and name it in a reference file, or the next run
-  moves it again. A reference that is missing or cannot be read whole, or a holding area that cannot be used, keeps
-  everything and says so in the log. The report line gains `held=<n>`; disk space comes back only when an entry
-  leaves the holding area.
+  `CC_DJ_RET_EVIDENCE_HOLD_DAYS` (30). To put one back, `mv` it and name it in a reference file, or the next run moves
+  it again; a linked worktree may come back as files only, so its list names the commit. A reference that is missing
+  or cannot be read whole, or a holding area that cannot be used, keeps everything and says so in the log. The report
+  line gains `held=<n>`; disk space comes back only when an entry leaves the holding area.
 - **`cc-reaper-monitor.sh`: a process the monitor will not signal costs no process (stima-api #14336).** The scan
   ran seven `awk` and up to seven `grep` for every line of the process table and a `ps` plus a `grep` for every
   orphan group leader: about 17,000 process starts a run on a host with 592 processes and 350 leaders, every

@@ -195,10 +195,10 @@ CC_DJ_RET_EVIDENCE_DAYS="${CC_DJ_RET_EVIDENCE_DAYS:-7}"
 CC_DJ_RET_EVIDENCE_REPO="${CC_DJ_RET_EVIDENCE_REPO:-theQuert/stima-api}"
 CC_DJ_RET_EVIDENCE_HOLD_DIR="${CC_DJ_RET_EVIDENCE_HOLD_DIR:-$HOME/.cc-reaper/held}"
 CC_DJ_RET_EVIDENCE_HOLD_DAYS="${CC_DJ_RET_EVIDENCE_HOLD_DAYS:-30}"
-if [ -z "${CC_DJ_RET_EVIDENCE_REFS+set}" ]; then    # the defaults that exist; a configured one that does not keeps everything
+if [ -z "${CC_DJ_RET_EVIDENCE_REFS:-}" ]; then    # the defaults that exist; a configured one that does not keeps everything
   CC_DJ_RET_EVIDENCE_REFS=""
   for _cc_dj_ref in "$HOME/.claude/CLAUDE.md" "$HOME/.claude/settings.json" "$HOME/.claude/hooks" "$HOME/Library/LaunchAgents"; do
-    [ -e "$_cc_dj_ref" ] && CC_DJ_RET_EVIDENCE_REFS="$CC_DJ_RET_EVIDENCE_REFS:$_cc_dj_ref"
+    { [ -e "$_cc_dj_ref" ] || [ -L "$_cc_dj_ref" ]; } && CC_DJ_RET_EVIDENCE_REFS="$CC_DJ_RET_EVIDENCE_REFS:$_cc_dj_ref"
   done
   unset _cc_dj_ref
 fi
