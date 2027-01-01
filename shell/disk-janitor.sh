@@ -105,7 +105,9 @@ Environment:
                         _INTERVAL_SECONDS), EVIDENCE (shadow; helmway-evidence dirs of closed issues, handoffs i<N> dirs of closed
                         issues quiet _DAYS, 7; ~/.codex/worktrees entries that are clean with every commit
                         on a remote and ~/.codex/archived_sessions entries, none held by a process; _CODEX_DAYS, 0,
-                        is the age for ~/.codex paths), DEV (shadow; dev servers 168 h old in a merged
+                        is the age for ~/.codex paths. An issue's directory that holds a compiled program stays,
+                        and so does what a file under _REFS names; the rest moves to _HOLD_DIR, ~/.cc-reaper/held, and is deleted there
+                        after _HOLD_DAYS, 30), DEV (shadow; dev servers 168 h old in a merged
                         or idle worktree with no live Claude owner). CC_DJ_RET_BUDGET_SECONDS bounds a run.
   CC_DJ_GROWTH_TARGETS  Growth targets for --check (default: ~/.cc-reaper/growth-targets.tsv)
   CC_DJ_GROWTH_INTERVAL_HOURS / _BUDGET_SECONDS / _WINDOW_HOURS / _ALERT_GB / _KEY_TIMEOUT
@@ -193,7 +195,13 @@ CC_DJ_RET_EVIDENCE_DAYS="${CC_DJ_RET_EVIDENCE_DAYS:-7}"
 CC_DJ_RET_EVIDENCE_REPO="${CC_DJ_RET_EVIDENCE_REPO:-theQuert/stima-api}"
 CC_DJ_RET_EVIDENCE_HOLD_DIR="${CC_DJ_RET_EVIDENCE_HOLD_DIR:-$HOME/.cc-reaper/held}"
 CC_DJ_RET_EVIDENCE_HOLD_DAYS="${CC_DJ_RET_EVIDENCE_HOLD_DAYS:-30}"
-CC_DJ_RET_EVIDENCE_REFS="${CC_DJ_RET_EVIDENCE_REFS:-$HOME/.claude/CLAUDE.md:$HOME/.claude/settings.json:$HOME/.claude/hooks:$HOME/Library/LaunchAgents}"
+if [ -z "${CC_DJ_RET_EVIDENCE_REFS+set}" ]; then    # the defaults that exist; a configured one that does not keeps everything
+  CC_DJ_RET_EVIDENCE_REFS=""
+  for _cc_dj_ref in "$HOME/.claude/CLAUDE.md" "$HOME/.claude/settings.json" "$HOME/.claude/hooks" "$HOME/Library/LaunchAgents"; do
+    [ -e "$_cc_dj_ref" ] && CC_DJ_RET_EVIDENCE_REFS="$CC_DJ_RET_EVIDENCE_REFS:$_cc_dj_ref"
+  done
+  unset _cc_dj_ref
+fi
 CC_DJ_RET_CODEX_DAYS="${CC_DJ_RET_CODEX_DAYS:-0}"
 CC_DJ_RET_HELMWAY_DIR="${CC_DJ_RET_HELMWAY_DIR:-$HOME/.codex/helmway-evidence}"
 CC_DJ_RET_CODEX_WORKTREES_DIR="${CC_DJ_RET_CODEX_WORKTREES_DIR:-$HOME/.codex/worktrees}"
@@ -1083,11 +1091,12 @@ _cc_dj_alert() {
 #                    CC_RW_DISK_ACT_GB, 40) and no run in CC_DJ_RET_GOCACHE_INTERVAL_SECONDS (86400)
 #   evidence         ~/handoffs/i<N>* quiet for CC_DJ_RET_EVIDENCE_DAYS (7) and ~/.codex/helmway-evidence/*
 #                    (no age: CC_DJ_RET_CODEX_DAYS, 0), whose every named issue is CLOSED (one gh read per
-#                    run), that hold no compiled program and that no file of CC_DJ_RET_EVIDENCE_REFS
-#                    (colon-separated files and directories) names; ~/.codex/worktrees/* clean with every commit on a remote; ~/.codex/archived_sessions/*
-#                    (never an sqlite file); the last two only when no process holds anything in them.
-#                    A worktree is deleted; the rest moves to CC_DJ_RET_EVIDENCE_HOLD_DIR with a list of
-#                    its files and is deleted there after CC_DJ_RET_EVIDENCE_HOLD_DAYS (30).
+#                    run) and that hold no compiled program; ~/.codex/worktrees/* clean with every commit
+#                    on a remote; ~/.codex/archived_sessions/* (never an sqlite file); the last two only
+#                    when no process holds anything in them. What a file of CC_DJ_RET_EVIDENCE_REFS
+#                    (colon-separated files and directories) names stays. The rest moves to
+#                    CC_DJ_RET_EVIDENCE_HOLD_DIR with a list of its files and is deleted there after
+#                    CC_DJ_RET_EVIDENCE_HOLD_DAYS (30).
 #                    Nothing else under ~/.codex is a root: auth.json, config.toml, packages, plugins, sessions.
 #   dev-processes    next dev / proxy.mjs / ... running CC_DJ_RET_DEV_MIN_AGE_HOURS (168)+ in a merged
 #                    or idle worktree whose Claude session is gone; SIGTERM, then SIGKILL
